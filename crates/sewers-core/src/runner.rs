@@ -1,0 +1,302 @@
+//! The contract between the scheduler and the things that execute tasks.
+//!
+//! A runner crate implements [`TaskRunner`] for one `type:` value and owns
+//! that type's config schema. The [`RunnerRegistry`] maps types to runners;
+//! it validates configs when a DAG is loaded and dispatches at run time.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::fs::File;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use crate::dag::{DagError, DagSpec};
+
+/// A runner's own settings: everything in a task's `run:` block except `type`.
+pub type RunConfig = serde_json::Map<String, serde_json::Value>;
+
+/// Future returned by [`TaskRunner::run`].
+pub type RunFuture<'a> = Pin<Box<dyn Future<Output = TaskOutcome> + Send + 'a>>;
+
+/// Per-attempt information handed to a runner.
+#[derive(Debug, Clone)]
+pub struct TaskContext {
+    pub run_id: String,
+    pub task_id: String,
+    pub try_number: u32,
+    pub timeout: Option<Duration>,
+    /// File that receives the attempt's combined stdout and stderr.
+    pub log_path: PathBuf,
+}
+
+impl TaskContext {
+    /// Variables exposed to every task, whatever its runner.
+    pub fn env(&self) -> [(&'static str, String); 3] {
+        [
+            ("SEWERS_RUN_ID", self.run_id.clone()),
+            ("SEWERS_TASK_ID", self.task_id.clone()),
+            ("SEWERS_TRY_NUMBER", self.try_number.to_string()),
+        ]
+    }
+
+    /// Creates (truncating) the attempt's log file and its directory.
+    pub fn create_log_file(&self) -> std::io::Result<File> {
+        if let Some(dir) = self.log_path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        File::create(&self.log_path)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskOutcome {
+    Success,
+    Failed(String),
+}
+
+/// A runner rejected a task's config.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct ConfigError(pub String);
+
+impl ConfigError {
+    pub fn new(reason: impl fmt::Display) -> Self {
+        Self(reason.to_string())
+    }
+}
+
+pub trait TaskRunner: Send + Sync + 'static {
+    /// The `type:` value this runner handles, e.g. `"process"`.
+    fn kind(&self) -> &'static str;
+
+    /// Validates and normalises a task's config when its DAG is loaded, e.g.
+    /// resolving relative paths against `base_dir`. The result is what gets
+    /// snapshotted and later passed to [`TaskRunner::run`].
+    fn prepare(&self, config: &mut RunConfig, base_dir: &Path) -> Result<(), ConfigError>;
+
+    /// Executes one attempt. Must not panic on bad config; report
+    /// [`TaskOutcome::Failed`] instead.
+    fn run<'a>(&'a self, config: &'a RunConfig, ctx: &'a TaskContext) -> RunFuture<'a>;
+}
+
+/// Deserialises a runner's typed config.
+pub fn parse_config<T: DeserializeOwned>(config: &RunConfig) -> Result<T, ConfigError> {
+    serde_json::from_value(serde_json::Value::Object(config.clone())).map_err(ConfigError::new)
+}
+
+/// Serialises a typed config back into a [`RunConfig`] (after normalising).
+pub fn to_config<T: Serialize>(config: &T) -> RunConfig {
+    match serde_json::to_value(config) {
+        Ok(serde_json::Value::Object(map)) => map,
+        _ => panic!("runner configs must serialise to a map"),
+    }
+}
+
+/// Makes `path` absolute relative to `base` if it is relative.
+pub fn resolve_path(path: &mut PathBuf, base: &Path) {
+    if path.is_relative() {
+        *path = base.join(&*path);
+    }
+}
+
+/// `type: empty`: does nothing and succeeds; useful as a join point. Always
+/// registered.
+pub struct EmptyRunner;
+
+impl TaskRunner for EmptyRunner {
+    fn kind(&self) -> &'static str {
+        "empty"
+    }
+
+    fn prepare(&self, config: &mut RunConfig, _: &Path) -> Result<(), ConfigError> {
+        match config.keys().next() {
+            None => Ok(()),
+            Some(key) => Err(ConfigError::new(format!(
+                "`empty` takes no settings, got `{key}`"
+            ))),
+        }
+    }
+
+    fn run<'a>(&'a self, _: &'a RunConfig, _: &'a TaskContext) -> RunFuture<'a> {
+        Box::pin(std::future::ready(TaskOutcome::Success))
+    }
+}
+
+/// Maps `type:` values to runners.
+#[derive(Clone)]
+pub struct RunnerRegistry {
+    runners: HashMap<&'static str, Arc<dyn TaskRunner>>,
+}
+
+impl Default for RunnerRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RunnerRegistry {
+    /// A registry containing only [`EmptyRunner`].
+    pub fn new() -> Self {
+        let mut registry = Self {
+            runners: HashMap::new(),
+        };
+        registry.register(EmptyRunner);
+        registry
+    }
+
+    /// Adds `runner`, replacing any runner already registered for its type.
+    pub fn register(&mut self, runner: impl TaskRunner) -> &mut Self {
+        self.runners.insert(runner.kind(), Arc::new(runner));
+        self
+    }
+
+    pub fn get(&self, kind: &str) -> Option<&Arc<dyn TaskRunner>> {
+        self.runners.get(kind)
+    }
+
+    /// Registered types, sorted.
+    pub fn kinds(&self) -> Vec<&'static str> {
+        let mut kinds: Vec<_> = self.runners.keys().copied().collect();
+        kinds.sort_unstable();
+        kinds
+    }
+
+    /// Has each task's runner validate and normalise its config.
+    pub fn prepare(&self, spec: &mut DagSpec, base_dir: &Path) -> Result<(), DagError> {
+        for task in &mut spec.tasks {
+            let runner = self.lookup(&task.id, &task.run.kind)?;
+            runner
+                .prepare(&mut task.run.config, base_dir)
+                .map_err(|e| DagError::InvalidRunConfig {
+                    task: task.id.clone(),
+                    kind: task.run.kind.clone(),
+                    reason: e.0,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Checks that every task's runner type is registered, e.g. before
+    /// resuming a stored snapshot with a differently configured binary.
+    pub fn check(&self, spec: &DagSpec) -> Result<(), DagError> {
+        for task in &spec.tasks {
+            self.lookup(&task.id, &task.run.kind)?;
+        }
+        Ok(())
+    }
+
+    fn lookup(&self, task: &str, kind: &str) -> Result<&Arc<dyn TaskRunner>, DagError> {
+        self.get(kind).ok_or_else(|| DagError::UnknownRunner {
+            task: task.to_owned(),
+            kind: kind.to_owned(),
+            known: self.kinds().join(", "),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dag::Dag;
+
+    struct Named(&'static str, &'static str);
+
+    impl TaskRunner for Named {
+        fn kind(&self) -> &'static str {
+            self.0
+        }
+        fn prepare(&self, config: &mut RunConfig, _: &Path) -> Result<(), ConfigError> {
+            config.insert("prepared_by".into(), self.1.into());
+            Ok(())
+        }
+        fn run<'a>(&'a self, _: &'a RunConfig, _: &'a TaskContext) -> RunFuture<'a> {
+            Box::pin(std::future::ready(TaskOutcome::Failed(self.1.into())))
+        }
+    }
+
+    fn ctx() -> TaskContext {
+        TaskContext {
+            run_id: "r".into(),
+            task_id: "t".into(),
+            try_number: 1,
+            timeout: None,
+            log_path: PathBuf::from("/nonexistent/t.log"),
+        }
+    }
+
+    fn spec(yaml: &str) -> DagSpec {
+        serde_yaml_ng::from_str(yaml).unwrap()
+    }
+
+    #[tokio::test]
+    async fn empty_runner_is_built_in() {
+        let reg = RunnerRegistry::new();
+        assert_eq!(reg.kinds(), ["empty"]);
+        let empty = reg.get("empty").unwrap();
+        assert_eq!(
+            empty.run(&RunConfig::new(), &ctx()).await,
+            TaskOutcome::Success
+        );
+        assert!(reg.get("process").is_none());
+    }
+
+    #[tokio::test]
+    async fn register_adds_and_replaces_by_kind() {
+        let mut reg = RunnerRegistry::new();
+        reg.register(Named("x", "first")).register(Named("y", "y"));
+        reg.register(Named("x", "second"));
+        assert_eq!(reg.kinds(), ["empty", "x", "y"]);
+        let out = reg.get("x").unwrap().run(&RunConfig::new(), &ctx()).await;
+        assert_eq!(out, TaskOutcome::Failed("second".into()));
+    }
+
+    #[test]
+    fn prepare_delegates_to_each_tasks_runner() {
+        let mut reg = RunnerRegistry::new();
+        reg.register(Named("x", "x-runner"));
+        let mut s = spec(
+            "name: d\ntasks:\n  - { id: a, run: { type: x } }\n  - { id: b, run: { type: empty } }\n",
+        );
+        reg.prepare(&mut s, Path::new("/")).unwrap();
+        assert_eq!(s.tasks[0].run.config["prepared_by"], "x-runner");
+        assert!(s.tasks[1].run.config.is_empty());
+    }
+
+    #[test]
+    fn check_reports_unknown_types() {
+        let s = spec("name: d\ntasks:\n  - { id: a, run: { type: x } }\n");
+        let err = RunnerRegistry::new().check(&s).unwrap_err();
+        assert!(
+            matches!(err, DagError::UnknownRunner { ref kind, .. } if kind == "x"),
+            "{err}"
+        );
+        let mut reg = RunnerRegistry::new();
+        reg.register(Named("x", "x"));
+        reg.check(&s).unwrap();
+        // A registry-free structural load still works for stored snapshots.
+        Dag::from_spec(s).unwrap();
+    }
+
+    #[test]
+    fn parse_config_reports_the_bad_field() {
+        #[derive(serde::Deserialize, Debug)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct C {
+            n: u32,
+        }
+        let mut cfg = RunConfig::new();
+        cfg.insert("n".into(), "nope".into());
+        let err = parse_config::<C>(&cfg).unwrap_err();
+        assert!(err.0.contains("invalid type"), "{err}");
+        cfg.clear();
+        cfg.insert("m".into(), 1.into());
+        assert!(parse_config::<C>(&cfg).unwrap_err().0.contains("`m`"));
+    }
+}

@@ -1,0 +1,232 @@
+//! The executable [`MetadataStore`] contract. Every store implementation
+//! runs [`run_all`] from its own tests:
+//!
+//! ```ignore
+//! #[tokio::test]
+//! async fn conforms() {
+//!     sewers_core::conformance::run_all(|| MyStore::open_temp()).await;
+//! }
+//! ```
+//!
+//! Each case gets a fresh store from the factory and panics on violation.
+
+use std::path::Path;
+
+use crate::dag::{Dag, DagSpec};
+use crate::runner::RunnerRegistry;
+use crate::state::{RunState, TaskState};
+use crate::store::{MetadataStore, RunRecord, StoreError, TaskInstance, dag_hash};
+
+/// Runs every conformance case, each against a fresh store from `fresh`.
+pub async fn run_all<S: MetadataStore>(mut fresh: impl FnMut() -> S) {
+    creates_and_reads_runs(fresh()).await;
+    rejects_duplicate_runs(fresh()).await;
+    identical_dags_share_one_snapshot(fresh()).await;
+    isolates_task_instances_per_run(fresh()).await;
+    commit_batch_writes_all_or_nothing(fresh()).await;
+    commit_batch_rejects_unknown_tasks(fresh()).await;
+    tracks_active_runs(fresh()).await;
+    lists_runs_oldest_first(fresh()).await;
+    unknown_runs_are_reported(fresh()).await;
+}
+
+/// A two-task DAG (`a` -> `b`) of `empty` tasks named `name`.
+pub fn two_task_dag(name: &str) -> DagSpec {
+    let yaml = format!(
+        "name: {name}\ntasks:\n  - {{ id: a, run: {{ type: empty }} }}\n  - {{ id: b, depends_on: [a], run: {{ type: empty }} }}\n"
+    );
+    Dag::from_yaml_str(&yaml, Path::new("/"), &RunnerRegistry::new())
+        .expect("valid DAG")
+        .spec()
+        .clone()
+}
+
+fn with_state(task: &str, state: TaskState, try_number: u32) -> TaskInstance {
+    let mut ti = TaskInstance::new(task);
+    ti.state = state;
+    ti.try_number = try_number;
+    ti
+}
+
+async fn creates_and_reads_runs(store: impl MetadataStore) {
+    let dag = two_task_dag("one");
+    let created = store.create_run("r1", &dag).await.unwrap();
+    assert_eq!(created.run_id, "r1");
+    assert_eq!(created.dag_name, "one");
+    assert_eq!(created.dag_hash, dag_hash(&dag));
+    assert_eq!(created.state, RunState::Running);
+    assert_eq!(created.ended_at, None);
+    assert_eq!(store.get_run("r1").await.unwrap(), Some(created));
+
+    let tis = store.task_instances("r1").await.unwrap();
+    assert_eq!(tis.keys().collect::<Vec<_>>(), ["a", "b"]);
+    assert_eq!(tis["a"], TaskInstance::new("a"));
+}
+
+async fn rejects_duplicate_runs(store: impl MetadataStore) {
+    store.create_run("r1", &two_task_dag("one")).await.unwrap();
+    let err = store
+        .create_run("r1", &two_task_dag("other"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, StoreError::DuplicateRun(ref id) if id == "r1"),
+        "{err}"
+    );
+    assert_eq!(store.get_run("r1").await.unwrap().unwrap().dag_name, "one");
+}
+
+async fn identical_dags_share_one_snapshot(store: impl MetadataStore) {
+    let r1 = store.create_run("r1", &two_task_dag("one")).await.unwrap();
+    let r2 = store.create_run("r2", &two_task_dag("one")).await.unwrap();
+    let r3 = store
+        .create_run("r3", &two_task_dag("other"))
+        .await
+        .unwrap();
+    assert_eq!(r1.dag_hash, r2.dag_hash);
+    assert_ne!(r1.dag_hash, r3.dag_hash);
+    assert_eq!(
+        store.dag_snapshot(&r1.dag_hash).await.unwrap(),
+        Some(two_task_dag("one"))
+    );
+    assert_eq!(
+        store.dag_snapshot(&r3.dag_hash).await.unwrap(),
+        Some(two_task_dag("other"))
+    );
+    assert_eq!(store.dag_snapshot("no-such-hash").await.unwrap(), None);
+}
+
+async fn isolates_task_instances_per_run(store: impl MetadataStore) {
+    // "r1" is a prefix of "r10": prefix/range scans must not bleed across.
+    store.create_run("r1", &two_task_dag("one")).await.unwrap();
+    store.create_run("r10", &two_task_dag("ten")).await.unwrap();
+    store
+        .commit_batch(
+            "r10",
+            vec![(TaskState::Pending, with_state("a", TaskState::Queued, 0))],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.task_instances("r1").await.unwrap()["a"].state,
+        TaskState::Pending
+    );
+    assert_eq!(store.task_instances("r10").await.unwrap().len(), 2);
+    assert!(store.task_instances("nope").await.unwrap().is_empty());
+}
+
+async fn commit_batch_writes_all_or_nothing(store: impl MetadataStore) {
+    store.create_run("r1", &two_task_dag("one")).await.unwrap();
+    let a = with_state("a", TaskState::Running, 1);
+    store
+        .commit_batch(
+            "r1",
+            vec![
+                (TaskState::Pending, a.clone()),
+                (TaskState::Pending, with_state("b", TaskState::Queued, 0)),
+            ],
+        )
+        .await
+        .unwrap();
+    let tis = store.task_instances("r1").await.unwrap();
+    assert_eq!(tis["a"], a);
+    assert_eq!(tis["b"].state, TaskState::Queued);
+
+    // `b` is no longer pending, so the whole batch is rejected.
+    let err = store
+        .commit_batch(
+            "r1",
+            vec![
+                (TaskState::Running, with_state("a", TaskState::Success, 1)),
+                (TaskState::Pending, with_state("b", TaskState::Running, 1)),
+            ],
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, StoreError::Conflict { ref task, expected: TaskState::Pending, actual: TaskState::Queued, .. } if task == "b"),
+        "{err}"
+    );
+    let tis = store.task_instances("r1").await.unwrap();
+    assert_eq!(
+        tis["a"].state,
+        TaskState::Running,
+        "first write rolled back"
+    );
+    assert_eq!(tis["b"].state, TaskState::Queued);
+}
+
+async fn commit_batch_rejects_unknown_tasks(store: impl MetadataStore) {
+    store.create_run("r1", &two_task_dag("one")).await.unwrap();
+    let err = store
+        .commit_batch(
+            "r1",
+            vec![
+                (TaskState::Pending, with_state("a", TaskState::Queued, 0)),
+                (TaskState::Pending, with_state("zzz", TaskState::Queued, 0)),
+            ],
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, StoreError::UnknownTask { ref task, .. } if task == "zzz"),
+        "{err}"
+    );
+    assert_eq!(
+        store.task_instances("r1").await.unwrap()["a"].state,
+        TaskState::Pending
+    );
+}
+
+async fn tracks_active_runs(store: impl MetadataStore) {
+    store.create_run("r1", &two_task_dag("one")).await.unwrap();
+    store.create_run("r2", &two_task_dag("one")).await.unwrap();
+    let ids = |runs: Vec<RunRecord>| runs.into_iter().map(|r| r.run_id).collect::<Vec<_>>();
+    assert_eq!(ids(store.active_runs().await.unwrap()), ["r1", "r2"]);
+
+    let done = store.set_run_state("r1", RunState::Success).await.unwrap();
+    assert_eq!(done.state, RunState::Success);
+    assert!(done.ended_at.is_some());
+    assert_eq!(store.get_run("r1").await.unwrap(), Some(done));
+    assert_eq!(ids(store.active_runs().await.unwrap()), ["r2"]);
+    assert_eq!(store.list_runs().await.unwrap().len(), 2);
+}
+
+async fn lists_runs_oldest_first(store: impl MetadataStore) {
+    for id in ["c", "a", "b"] {
+        store.create_run(id, &two_task_dag("one")).await.unwrap();
+        // Distinct creation timestamps.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let ids: Vec<_> = store
+        .list_runs()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.run_id)
+        .collect();
+    assert_eq!(ids, ["c", "a", "b"]);
+}
+
+async fn unknown_runs_are_reported(store: impl MetadataStore) {
+    assert_eq!(store.get_run("nope").await.unwrap(), None);
+    let err = store
+        .set_run_state("nope", RunState::Failed)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, StoreError::UnknownRun(ref id) if id == "nope"),
+        "{err}"
+    );
+    let err = store
+        .commit_batch(
+            "nope",
+            vec![(TaskState::Pending, with_state("a", TaskState::Queued, 0))],
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, StoreError::UnknownRun(ref id) if id == "nope"),
+        "commit_batch: {err}"
+    );
+}

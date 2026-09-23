@@ -1,0 +1,156 @@
+//! An in-memory [`MetadataStore`] for tests and embedding.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
+
+use chrono::Utc;
+
+use crate::dag::DagSpec;
+use crate::state::{RunState, TaskState};
+use crate::store::{MetadataStore, RunRecord, StoreError, TaskInstance};
+
+/// Non-durable [`MetadataStore`]; clones share the same data.
+#[derive(Clone, Default)]
+pub struct MemoryStore {
+    inner: Arc<Mutex<Inner>>,
+}
+
+#[derive(Default)]
+struct Inner {
+    runs: BTreeMap<String, RunRecord>,
+    tasks: BTreeMap<String, BTreeMap<String, TaskInstance>>,
+    dags: HashMap<String, DagSpec>,
+    active: BTreeSet<String>,
+}
+
+impl MemoryStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        // A panic while holding the lock can only come from a bug in this
+        // file; the data is still consistent because every method validates
+        // before it mutates.
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+fn oldest_first(mut runs: Vec<RunRecord>) -> Vec<RunRecord> {
+    runs.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    runs
+}
+
+impl MetadataStore for MemoryStore {
+    async fn create_run(&self, run_id: &str, dag: &DagSpec) -> Result<RunRecord, StoreError> {
+        let mut db = self.lock();
+        if db.runs.contains_key(run_id) {
+            return Err(StoreError::DuplicateRun(run_id.to_owned()));
+        }
+        let record = RunRecord::new(run_id, dag);
+        db.dags
+            .entry(record.dag_hash.clone())
+            .or_insert_with(|| dag.clone());
+        db.tasks.insert(
+            run_id.to_owned(),
+            dag.tasks
+                .iter()
+                .map(|t| (t.id.clone(), TaskInstance::new(&t.id)))
+                .collect(),
+        );
+        db.active.insert(run_id.to_owned());
+        db.runs.insert(run_id.to_owned(), record.clone());
+        Ok(record)
+    }
+
+    async fn get_run(&self, run_id: &str) -> Result<Option<RunRecord>, StoreError> {
+        Ok(self.lock().runs.get(run_id).cloned())
+    }
+
+    async fn list_runs(&self) -> Result<Vec<RunRecord>, StoreError> {
+        Ok(oldest_first(self.lock().runs.values().cloned().collect()))
+    }
+
+    async fn active_runs(&self) -> Result<Vec<RunRecord>, StoreError> {
+        let db = self.lock();
+        Ok(oldest_first(
+            db.active
+                .iter()
+                .filter_map(|id| db.runs.get(id).cloned())
+                .collect(),
+        ))
+    }
+
+    async fn dag_snapshot(&self, hash: &str) -> Result<Option<DagSpec>, StoreError> {
+        Ok(self.lock().dags.get(hash).cloned())
+    }
+
+    async fn task_instances(
+        &self,
+        run_id: &str,
+    ) -> Result<BTreeMap<String, TaskInstance>, StoreError> {
+        Ok(self.lock().tasks.get(run_id).cloned().unwrap_or_default())
+    }
+
+    async fn commit_batch(
+        &self,
+        run_id: &str,
+        writes: Vec<(TaskState, TaskInstance)>,
+    ) -> Result<(), StoreError> {
+        let mut db = self.lock();
+        let unknown = |task: &str| StoreError::UnknownTask {
+            run: run_id.to_owned(),
+            task: task.to_owned(),
+        };
+        let tasks = db
+            .tasks
+            .get_mut(run_id)
+            .ok_or_else(|| StoreError::UnknownRun(run_id.to_owned()))?;
+        // Validate everything first so a rejected batch writes nothing.
+        for (expected, ti) in &writes {
+            let actual = tasks
+                .get(&ti.task_id)
+                .ok_or_else(|| unknown(&ti.task_id))?
+                .state;
+            if actual != *expected {
+                return Err(StoreError::Conflict {
+                    run: run_id.to_owned(),
+                    task: ti.task_id.clone(),
+                    expected: *expected,
+                    actual,
+                });
+            }
+        }
+        for (_, ti) in writes {
+            tasks.insert(ti.task_id.clone(), ti);
+        }
+        Ok(())
+    }
+
+    async fn set_run_state(&self, run_id: &str, state: RunState) -> Result<RunRecord, StoreError> {
+        let mut db = self.lock();
+        let run = db
+            .runs
+            .get_mut(run_id)
+            .ok_or_else(|| StoreError::UnknownRun(run_id.to_owned()))?;
+        run.state = state;
+        run.ended_at = state.is_terminal().then(Utc::now);
+        let record = run.clone();
+        if state.is_terminal() {
+            db.active.remove(run_id);
+        } else {
+            db.active.insert(run_id.to_owned());
+        }
+        Ok(record)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn passes_the_store_conformance_suite() {
+        crate::conformance::run_all(MemoryStore::new).await;
+    }
+}

@@ -1,0 +1,32 @@
+//! Core of the sewers scheduler: everything that is independent of *how*
+//! tasks run and *where* state is stored.
+//!
+//! * [`dag`]: YAML definitions validated into a `petgraph` DAG.
+//! * [`state`]: explicit task/run state machines.
+//! * [`trigger`]: Airflow-style trigger rules.
+//! * [`runner`]: the [`TaskRunner`] trait and the [`RunnerRegistry`] that
+//!   maps a task's `type:` to a runner.
+//! * [`store`]: persisted records and the [`MetadataStore`] trait, with an
+//!   in-memory implementation ([`MemoryStore`]).
+//!
+//! This crate performs no async I/O and does not depend on tokio.
+
+pub mod dag;
+mod memory;
+pub mod runner;
+pub mod state;
+pub mod store;
+pub mod trigger;
+
+#[cfg(any(test, feature = "testing"))]
+pub mod conformance;
+
+pub use dag::{Dag, DagError, DagSpec, RunSpec, TaskDefaults, TaskSpec};
+pub use memory::MemoryStore;
+pub use runner::{
+    ConfigError, EmptyRunner, RunConfig, RunFuture, RunnerRegistry, TaskContext, TaskOutcome,
+    TaskRunner,
+};
+pub use state::{RunState, TaskState};
+pub use store::{MetadataStore, RunRecord, StoreError, TaskInstance, dag_hash};
+pub use trigger::{Readiness, TriggerRule, UpstreamCounts};

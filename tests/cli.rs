@@ -62,3 +62,52 @@ fn validate_reports_schedule() {
     assert!(text.contains("schedule: 0 3 * * *"), "{text}");
     assert!(text.contains("next run:"), "{text}");
 }
+
+#[cfg(feature = "wasm")]
+#[test]
+fn wasm_compile_cache_is_opt_in() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("m.wat"),
+        r#"(module (memory (export "memory") 1) (func (export "_start")))"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("w.yaml"),
+        "name: w\ntasks:\n  - { id: t, run: { type: wasm, module: m.wat } }\n",
+    )
+    .unwrap();
+
+    let out = sewers(dir.path()).args(["run", "w.yaml"]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!dir.path().join("wasm-cache").exists());
+
+    let out = sewers(dir.path())
+        .args(["run", "w.yaml"])
+        .env("SEWERS_WASM_CACHE", dir.path().join("wasm-cache"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let cached = walk(&dir.path().join("wasm-cache"));
+    assert!(cached > 0, "compile cache is empty");
+}
+
+#[cfg(feature = "wasm")]
+fn walk(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .map(|e| e.unwrap().path())
+                .map(|p| if p.is_dir() { walk(&p) } else { 1 })
+                .sum()
+        })
+        .unwrap_or(0)
+}

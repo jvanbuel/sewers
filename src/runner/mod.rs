@@ -57,9 +57,17 @@ pub struct Runners {
 
 impl Runners {
     pub fn new() -> anyhow::Result<Self> {
+        Self::with_wasm_cache(None)
+    }
+
+    /// Like [`Runners::new`], caching compiled Wasm under `dir` when given.
+    /// Ignored when built without the `wasm` feature.
+    pub fn with_wasm_cache(dir: Option<&std::path::Path>) -> anyhow::Result<Self> {
+        #[cfg(not(feature = "wasm"))]
+        let _ = dir;
         Ok(Self {
             #[cfg(feature = "wasm")]
-            wasm: WasmRunner::new()?,
+            wasm: WasmRunner::with_cache_dir(dir)?,
         })
     }
 

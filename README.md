@@ -75,13 +75,17 @@ does not depend on the YAML file on disk.
 
 ## Wasm sandboxing
 
-- **Compile once**: modules are compiled on first use and cached; each attempt
-  only instantiates a fresh `Store`.
+- **Compile and link once**: modules are compiled and linked (`InstancePre`)
+  on first use and cached per file contents (editing the file invalidates the
+  entry); each attempt only instantiates a fresh `Store`. With `--wasm-cache
+  <dir>` (env `SEWERS_WASM_CACHE`) compiled code also survives restarts.
 - **WASI capabilities are opt-in**: only the declared `args`, `env` and
   `preopens` (optionally read-only) are visible; nothing is inherited, and
   there is no network access.
 - **CPU**: `fuel` gives a deterministic instruction budget; `timeout_secs` is
-  enforced with epoch interruption (10 ms granularity). Either traps the
+  enforced with epoch interruption (10 ms granularity). Fuel metering is
+  costly (a tight loop ran ~3x slower), so only tasks that set `fuel` run on
+  the metered engine. Either traps the
   guest without killing any OS thread.
 - **Memory**: `max_memory_mb` caps linear memory through a `StoreLimits`
   resource limiter; `memory.grow` past the cap fails in the guest.

@@ -19,6 +19,9 @@ struct Cli {
     /// Directory for per-attempt task logs.
     #[arg(long, global = true, env = "SEWERS_LOGS", default_value = "logs")]
     logs: PathBuf,
+    /// Directory for caching compiled Wasm modules across runs (off if unset).
+    #[arg(long, global = true, env = "SEWERS_WASM_CACHE")]
+    wasm_cache: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -69,9 +72,9 @@ fn main() -> ExitCode {
 }
 
 async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
-    match cli.command {
+    match &cli.command {
         Command::Validate { dag } => {
-            let dag = Dag::from_yaml_file(&dag)?;
+            let dag = Dag::from_yaml_file(dag)?;
             println!("DAG `{}` is valid ({} tasks)", dag.name(), dag.len());
             if let Some(schedule) = &dag.spec().schedule {
                 println!("schedule: {schedule} (UTC)");
@@ -90,12 +93,12 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Graph { dag } => {
-            print!("{}", Dag::from_yaml_file(&dag)?.to_dot());
+            print!("{}", Dag::from_yaml_file(dag)?.to_dot());
             Ok(ExitCode::SUCCESS)
         }
         Command::Run { dag } => {
-            let dag = Dag::from_yaml_file(&dag)?;
-            let sched = scheduler(&cli.db, &cli.logs)?;
+            let dag = Dag::from_yaml_file(dag)?;
+            let sched = scheduler(&cli)?;
             let run_id = sched.create_run(&dag).await?;
             println!("run {run_id}");
             drive(&sched, &run_id).await
@@ -108,7 +111,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             for dag in dags.iter().filter(|d| d.spec().schedule.is_none()) {
                 tracing::warn!(dag = %dag.name(), "no schedule; it will never fire");
             }
-            let daemon = Daemon::new(scheduler(&cli.db, &cli.logs)?, dags)?;
+            let daemon = Daemon::new(scheduler(&cli)?, dags)?;
             daemon
                 .run(async {
                     let _ = tokio::signal::ctrl_c().await;
@@ -118,8 +121,8 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Resume { run_id } => {
-            let sched = scheduler(&cli.db, &cli.logs)?;
-            drive(&sched, &run_id).await
+            let sched = scheduler(&cli)?;
+            drive(&sched, run_id).await
         }
         Command::Status { run_id } => {
             let store = open_store(&cli.db)?;
@@ -136,13 +139,13 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 }
                 Some(run_id) => {
                     let run = store
-                        .get_run(&run_id)?
+                        .get_run(run_id)?
                         .with_context(|| format!("run `{run_id}` not found"))?;
                     let spec = store
                         .dag_snapshot(&run.dag_hash)?
                         .with_context(|| format!("DAG snapshot {} is missing", run.dag_hash))?;
                     let dag = Dag::from_spec(spec)?;
-                    let tis = store.task_instances(&run_id)?;
+                    let tis = store.task_instances(run_id)?;
                     println!("run {run_id}: {}", run.state);
                     for task in dag.topological_order() {
                         let ti = &tis[task];
@@ -168,11 +171,11 @@ fn open_store(path: &Path) -> anyhow::Result<Store> {
     Store::open(path).with_context(|| format!("cannot open metadata db {}", path.display()))
 }
 
-fn scheduler(db: &Path, logs: &Path) -> anyhow::Result<Scheduler> {
+fn scheduler(cli: &Cli) -> anyhow::Result<Scheduler> {
     Ok(Scheduler::new(
-        open_store(db)?,
-        Arc::new(Runners::new()?),
-        logs,
+        open_store(&cli.db)?,
+        Arc::new(Runners::with_wasm_cache(cli.wasm_cache.as_deref())?),
+        &cli.logs,
     ))
 }
 

@@ -17,7 +17,7 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo clippy --all-targets --no-default-features -- -D warnings
-      - run: cargo test
-      - run: cargo test --no-default-features
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy -p sewers --all-targets --no-default-features -- -D warnings
+      - run: cargo test --workspace
+      - run: cargo test -p sewers --no-default-features

@@ -11,10 +11,10 @@
 
 ```sh
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo clippy --all-targets --no-default-features -- -D warnings
-cargo test
-cargo test --no-default-features
+cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy -p sewers --all-targets --no-default-features -- -D warnings
+cargo test --workspace
+cargo test -p sewers --no-default-features
 ```
 
 ## Layout

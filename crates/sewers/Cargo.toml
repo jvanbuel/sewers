@@ -1,0 +1,36 @@
+[package]
+name = "sewers"
+description = "An event-driven, Airflow-inspired DAG scheduler with process and WebAssembly task runners"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+croner.workspace = true
+petgraph.workspace = true
+redb.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "process", "signal", "io-util"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+wasmtime = { workspace = true, optional = true }
+wasmtime-wasi = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[features]
+default = ["wasm"]
+wasm = ["dep:wasmtime", "dep:wasmtime-wasi"]
+
+[dev-dependencies]
+tempfile.workspace = true

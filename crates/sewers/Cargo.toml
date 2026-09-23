@@ -11,26 +11,23 @@ publish.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true
-croner.workspace = true
-petgraph.workspace = true
-redb.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-serde_yaml_ng.workspace = true
-sha2.workspace = true
+sewers-core = { path = "../sewers-core" }
+sewers-runner-process = { path = "../sewers-runner-process", optional = true }
+sewers-runner-wasm = { path = "../sewers-runner-wasm", optional = true }
+sewers-scheduler = { path = "../sewers-scheduler" }
+sewers-store-redb = { path = "../sewers-store-redb" }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "process", "signal", "io-util"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
-wasmtime = { workspace = true, optional = true }
-wasmtime-wasi = { workspace = true, optional = true }
-
-[target.'cfg(unix)'.dependencies]
-libc.workspace = true
 
 [features]
-default = ["wasm"]
-wasm = ["dep:wasmtime", "dep:wasmtime-wasi"]
+default = ["process", "wasm"]
+process = ["dep:sewers-runner-process"]
+wasm = ["dep:sewers-runner-wasm"]
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+libc.workspace = true

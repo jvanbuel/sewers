@@ -1,7 +1,8 @@
 # Proposal: split `sewers` into a workspace of crates
 
-Status: **proposal**, not implemented. Numbers and file references are from
-commit `d651747`.
+Status: **implemented**. See [As implemented](#as-implemented) for where the
+result differs from the proposal. Numbers and file references in the
+"Why split" section are from commit `d651747`, before the split.
 
 ## Why split
 
@@ -289,10 +290,43 @@ that the split is mechanical.
 - Faster incremental builds: editing the scheduler no longer recompiles
   against wasmtime.
 
-## Decisions needed
+## Decisions
 
-1. Open `RunSpec { kind, config }` (recommended) or keep the closed enum?
-2. Keep `sewers` as the facade/CLI crate name, or publish the CLI separately
-   as `sewers-cli`?
-3. Publish to crates.io, or keep crates workspace-internal for now
-   (`publish = false`)?
+1. Open `RunSpec { kind, config }`: **yes**.
+2. `sewers` stays the facade + CLI crate name: **yes**.
+3. Crates stay internal for now: **yes**, `publish = false` workspace-wide.
+
+## As implemented
+
+Where the result differs from the proposal above:
+
+- **Migration order.** Instead of refactoring inside the single crate first,
+  the repo became a one-member workspace, then each new crate was built next
+  to the old code (depending only on `sewers-core`), and finally `sewers`
+  switched to facade + CLI and its copies were deleted. That kept every
+  commit green and let the compiler enforce each boundary as it appeared.
+- **`Dag::from_spec` takes no registry.** It only validates structure, so
+  stored snapshots and `status` don't need runners. Runner configs are
+  validated by `Dag::from_yaml_*(…, &RunnerRegistry)` at load time, and
+  `Scheduler::drive` calls `RunnerRegistry::check` before touching a run.
+  A run whose runner type isn't compiled in fails with
+  `SchedulerError::Dag(DagError::UnknownRunner { .. })` and is left untouched.
+- **YAML is not a feature flag** on `sewers-core`; the dependency is small.
+- **redb is not optional** in the `sewers` facade: the CLI always needs a
+  store. The `process` and `wasm` runner features are, and
+  `default_runners()` is the only code that reads them.
+- **Errors.** `SchedulerError` has `SnapshotMissing` and folds unknown runner
+  types into `Dag(DagError::UnknownRunner)`; it has no `DriverPanicked`,
+  because the daemon now attributes a panicked driver to its run, frees the
+  DAG for later ticks and keeps serving.
+- **Layering check** is `scripts/check-layering.sh`, run in CI and listed in
+  `CLAUDE.md`.
+
+Found and fixed along the way, each test-first:
+
+- A panicking runner killed its task without reporting, so the run waited
+  forever. Each attempt now runs in its own task; a panic becomes a failed
+  attempt (`sewers-scheduler`,
+  `a_panicking_runner_fails_the_task_instead_of_hanging_the_run`).
+- `commit_batch` on an unknown run reported `UnknownTask` with an empty task
+  name; the conformance suite now requires `UnknownRun`.

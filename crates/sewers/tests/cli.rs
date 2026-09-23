@@ -18,7 +18,7 @@ fn serve_fires_scheduled_runs_until_interrupted() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("tick.yaml"),
-        "name: tick\nschedule: \"* * * * * *\"\ntasks:\n  - { id: t, run: { type: process, command: [\"true\"] } }\n",
+        "name: tick\nschedule: \"* * * * * *\"\ntasks:\n  - { id: t, run: { type: empty } }\n",
     )
     .unwrap();
 
@@ -50,7 +50,7 @@ fn validate_reports_schedule() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("d.yaml"),
-        "name: d\nschedule: \"0 3 * * *\"\ntasks:\n  - { id: t, run: { type: process, command: [\"true\"] } }\n",
+        "name: d\nschedule: \"0 3 * * *\"\ntasks:\n  - { id: t, run: { type: empty } }\n",
     )
     .unwrap();
     let out = sewers(dir.path())

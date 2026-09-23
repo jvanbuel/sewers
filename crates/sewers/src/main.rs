@@ -5,9 +5,10 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use clap::{Parser, Subcommand};
-use sewers::daemon::Daemon;
-use sewers::runner::Runners;
-use sewers::{Dag, RunState, Scheduler, Store};
+use sewers::{
+    Daemon, Dag, DefaultRunnerOptions, MetadataStore, RedbStore, RunState, RunnerRegistry,
+    Scheduler, default_runners,
+};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
@@ -72,9 +73,12 @@ fn main() -> ExitCode {
 }
 
 async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
+    let runners = default_runners(DefaultRunnerOptions {
+        wasm_cache_dir: cli.wasm_cache.clone(),
+    })?;
     match &cli.command {
         Command::Validate { dag } => {
-            let dag = Dag::from_yaml_file(dag)?;
+            let dag = Dag::from_yaml_file(dag, &runners)?;
             println!("DAG `{}` is valid ({} tasks)", dag.name(), dag.len());
             if let Some(schedule) = &dag.spec().schedule {
                 println!("schedule: {schedule} (UTC)");
@@ -93,12 +97,12 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Graph { dag } => {
-            print!("{}", Dag::from_yaml_file(dag)?.to_dot());
+            print!("{}", Dag::from_yaml_file(dag, &runners)?.to_dot());
             Ok(ExitCode::SUCCESS)
         }
         Command::Run { dag } => {
-            let dag = Dag::from_yaml_file(dag)?;
-            let sched = scheduler(&cli)?;
+            let dag = Dag::from_yaml_file(dag, &runners)?;
+            let sched = scheduler(&cli, runners)?;
             let run_id = sched.create_run(&dag).await?;
             println!("run {run_id}");
             drive(&sched, &run_id).await
@@ -106,12 +110,14 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Command::Serve { dags } => {
             let dags = dags
                 .iter()
-                .map(|p| Dag::from_yaml_file(p).with_context(|| format!("{}", p.display())))
+                .map(|p| {
+                    Dag::from_yaml_file(p, &runners).with_context(|| format!("{}", p.display()))
+                })
                 .collect::<anyhow::Result<Vec<_>>>()?;
             for dag in dags.iter().filter(|d| d.spec().schedule.is_none()) {
                 tracing::warn!(dag = %dag.name(), "no schedule; it will never fire");
             }
-            let daemon = Daemon::new(scheduler(&cli)?, dags)?;
+            let daemon = Daemon::new(scheduler(&cli, runners)?, dags)?;
             daemon
                 .run(async {
                     let _ = tokio::signal::ctrl_c().await;
@@ -121,14 +127,14 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Resume { run_id } => {
-            let sched = scheduler(&cli)?;
+            let sched = scheduler(&cli, runners)?;
             drive(&sched, run_id).await
         }
         Command::Status { run_id } => {
             let store = open_store(&cli.db)?;
             match run_id {
                 None => {
-                    for run in store.list_runs()? {
+                    for run in store.list_runs().await? {
                         println!(
                             "{:<8} {}  {}",
                             run.state.to_string(),
@@ -139,13 +145,15 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 }
                 Some(run_id) => {
                     let run = store
-                        .get_run(run_id)?
+                        .get_run(run_id)
+                        .await?
                         .with_context(|| format!("run `{run_id}` not found"))?;
                     let spec = store
-                        .dag_snapshot(&run.dag_hash)?
+                        .dag_snapshot(&run.dag_hash)
+                        .await?
                         .with_context(|| format!("DAG snapshot {} is missing", run.dag_hash))?;
                     let dag = Dag::from_spec(spec)?;
-                    let tis = store.task_instances(run_id)?;
+                    let tis = store.task_instances(run_id).await?;
                     println!("run {run_id}: {}", run.state);
                     for task in dag.topological_order() {
                         let ti = &tis[task];
@@ -167,19 +175,19 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     }
 }
 
-fn open_store(path: &Path) -> anyhow::Result<Store> {
-    Store::open(path).with_context(|| format!("cannot open metadata db {}", path.display()))
+fn open_store(path: &Path) -> anyhow::Result<RedbStore> {
+    RedbStore::open(path).with_context(|| format!("cannot open metadata db {}", path.display()))
 }
 
-fn scheduler(cli: &Cli) -> anyhow::Result<Scheduler> {
+fn scheduler(cli: &Cli, runners: RunnerRegistry) -> anyhow::Result<Scheduler<RedbStore>> {
     Ok(Scheduler::new(
         open_store(&cli.db)?,
-        Arc::new(Runners::with_wasm_cache(cli.wasm_cache.as_deref())?),
+        Arc::new(runners),
         &cli.logs,
     ))
 }
 
-async fn drive(sched: &Scheduler, run_id: &str) -> anyhow::Result<ExitCode> {
+async fn drive(sched: &Scheduler<RedbStore>, run_id: &str) -> anyhow::Result<ExitCode> {
     tokio::select! {
         state = sched.drive(run_id) => {
             let state = state?;

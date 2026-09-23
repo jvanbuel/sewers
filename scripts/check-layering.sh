@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Fails if a crate depends (non-dev) on something its layer must not see.
+# See docs/design/crate-split.md.
+set -euo pipefail
+
+forbid() {
+    local crate=$1 pattern=$2
+    local hits
+    hits=$(cargo tree -p "$crate" -e normal --prefix none --quiet | grep -E "^($pattern) " | sort -u || true)
+    if [[ -n $hits ]]; then
+        echo "error: $crate must not depend on:" >&2
+        echo "$hits" >&2
+        return 1
+    fi
+    echo "ok: $crate"
+}
+
+status=0
+forbid sewers-core 'tokio|redb|wasmtime|libc|clap' || status=1
+forbid sewers-scheduler 'redb|wasmtime|libc|clap' || status=1
+for runner in sewers-runner-process sewers-runner-wasm sewers-store-redb; do
+    forbid "$runner" 'sewers-scheduler|clap' || status=1
+done
+exit $status

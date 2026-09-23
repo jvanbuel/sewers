@@ -91,8 +91,9 @@ does not depend on the YAML file on disk.
   resource limiter; `memory.grow` past the cap fails in the guest.
 
 `.wasm` binaries (e.g. built with `--target wasm32-wasip1`) and `.wat` text
-modules are both accepted. The runner is behind the default `wasm` cargo
-feature; `--no-default-features` builds a process-only scheduler.
+modules are both accepted. The `sewers` crate's `process` and `wasm`
+features (both default) choose which runners are compiled in; a DAG using a
+runner that isn't compiled in is rejected when it is loaded.
 
 ## DAG format
 
@@ -156,13 +157,13 @@ Every task also sees `SEWERS_RUN_ID`, `SEWERS_TASK_ID` and
 ## Usage
 
 ```sh
-cargo run -- validate examples/etl/etl.yaml   # check + print execution order
-cargo run -- graph examples/etl/etl.yaml | dot -Tsvg > etl.svg
-cargo run -- run examples/etl/etl.yaml        # create a run and execute it
-cargo run -- status                           # list runs
-cargo run -- status <run_id>                  # task instances of one run
-cargo run -- resume <run_id>                  # continue after a crash / Ctrl-C
-cargo run -- serve dags/*.yaml                # fire runs on each DAG's schedule
+cargo run -p sewers -- validate examples/etl/etl.yaml   # check + print execution order
+cargo run -p sewers -- graph examples/etl/etl.yaml | dot -Tsvg > etl.svg
+cargo run -p sewers -- run examples/etl/etl.yaml        # create a run and execute it
+cargo run -p sewers -- status                           # list runs
+cargo run -p sewers -- status <run_id>                  # task instances of one run
+cargo run -p sewers -- resume <run_id>                  # continue after a crash / Ctrl-C
+cargo run -p sewers -- serve dags/*.yaml                # fire runs on each DAG's schedule
 ```
 
 ### `serve`
@@ -181,16 +182,35 @@ controls log verbosity.
 
 ## Layout
 
-| Module | Responsibility |
+A Cargo workspace; the scheduler depends only on `sewers-core`, never on a
+storage backend or runner (enforced by `scripts/check-layering.sh`).
+
+| Crate | Responsibility |
 | --- | --- |
-| `src/dag.rs` | YAML schema, validation, petgraph DAG |
-| `src/state.rs` | Task/run state machines and legal transitions |
-| `src/trigger.rs` | Trigger rules |
-| `src/store.rs` | redb-backed runs and task instances |
-| `src/runner/` | Process runner and wasmtime runner |
-| `src/scheduler.rs` | The event loop: readiness, concurrency, retries, recovery |
-| `src/daemon.rs` | `serve`: cron schedules and resuming unfinished runs |
-| `src/main.rs` | CLI |
+| `sewers-core` | DAG model and validation, state machine, trigger rules, the `TaskRunner` / `MetadataStore` traits, `MemoryStore` |
+| `sewers-scheduler` | Event loop (readiness, concurrency, retries, recovery) and the cron `Daemon` |
+| `sewers-store-redb` | Embedded redb `MetadataStore` |
+| `sewers-runner-process` | `type: process` |
+| `sewers-runner-wasm` | `type: wasm` (wasmtime) |
+| `sewers` | Re-exports, `default_runners()`, and the `sewers` CLI |
+
+### Embedding and extending
+
+```rust
+use std::sync::Arc;
+use sewers::{default_runners, Dag, DefaultRunnerOptions, MemoryStore, Scheduler};
+
+let mut runners = default_runners(DefaultRunnerOptions::default())?;
+runners.register(MyDockerRunner::new()); // any `impl TaskRunner` with its own `type:`
+let dag = Dag::from_yaml_file("dags/etl.yaml", &runners)?;
+let sched = Scheduler::new(MemoryStore::new(), Arc::new(runners), "logs");
+let (run_id, state) = sched.trigger(&dag).await?;
+```
+
+A runner owns its config: everything in `run:` besides `type` is handed to
+its `prepare()` when the DAG is loaded (to validate and resolve paths) and
+to `run()` for each attempt. A store implementation should pass
+`sewers_core::conformance::run_all` (feature `testing`).
 
 ## Not yet implemented
 
@@ -199,4 +219,5 @@ controls log verbosity.
 - After a `kill -9` of the scheduler itself, task processes that were
   running are not killed (timeouts and Ctrl-C do kill the whole process group).
 - Multiple scheduler processes sharing one database (redb takes an exclusive
-  file lock; a Postgres/sqlx store would be the path there).
+  file lock). The path there is a `sewers-store-postgres` crate implementing
+  `MetadataStore`; no scheduler changes needed.

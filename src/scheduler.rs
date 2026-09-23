@@ -18,6 +18,7 @@ use crate::dag::Dag;
 use crate::runner::{Runners, TaskContext, TaskOutcome};
 use crate::state::{RunState, TaskState};
 use crate::store::{RunRecord, Store, StoreError, TaskInstance};
+use crate::trigger::Readiness;
 
 #[derive(Debug)]
 enum Event {
@@ -204,29 +205,34 @@ impl RunDriver {
     /// Promotes `pending` tasks whose upstreams are resolved, then starts
     /// `queued` tasks while concurrency slots are free.
     async fn schedule_ready(&mut self) -> anyhow::Result<()> {
-        // Topological order means a single pass propagates upstream failures
-        // all the way down.
+        // Topological order means a single pass propagates skips and upstream
+        // failures all the way down.
         let order: Vec<String> = self.dag.topological_order().map(str::to_owned).collect();
         for task_id in &order {
             if self.instances[task_id].state != TaskState::Pending {
                 continue;
             }
-            let mut all_success = true;
-            let mut any_failed = false;
-            for up in self.dag.upstream(task_id) {
-                match self.instances[up].state {
-                    TaskState::Success => {}
-                    TaskState::Failed | TaskState::UpstreamFailed => any_failed = true,
-                    _ => all_success = false,
+            let upstream: Vec<TaskState> = self
+                .dag
+                .upstream(task_id)
+                .map(|up| self.instances[up].state)
+                .collect();
+            let rule = self.dag.task(task_id).expect("task exists").trigger_rule;
+            match rule.evaluate(&upstream) {
+                Readiness::Wait => {}
+                Readiness::Run => self.transition(task_id, TaskState::Queued, |_| {}).await?,
+                Readiness::Skip => {
+                    self.transition(task_id, TaskState::Skipped, |ti| {
+                        ti.ended_at = Some(Utc::now());
+                    })
+                    .await?
                 }
-            }
-            if any_failed {
-                self.transition(task_id, TaskState::UpstreamFailed, |ti| {
-                    ti.ended_at = Some(Utc::now());
-                })
-                .await?;
-            } else if all_success {
-                self.transition(task_id, TaskState::Queued, |_| {}).await?;
+                Readiness::UpstreamFailed => {
+                    self.transition(task_id, TaskState::UpstreamFailed, |ti| {
+                        ti.ended_at = Some(Utc::now());
+                    })
+                    .await?
+                }
             }
         }
 
@@ -331,14 +337,16 @@ impl RunDriver {
     }
 
     async fn finalize(&mut self) -> anyhow::Result<RunState> {
-        let state = if self
+        // Skipped tasks (e.g. an unneeded failure alert) don't fail the run;
+        // any failed task does, even if cleanup tasks ran afterwards.
+        let failed = self
             .instances
             .values()
-            .all(|ti| ti.state == TaskState::Success)
-        {
-            RunState::Success
-        } else {
+            .any(|ti| matches!(ti.state, TaskState::Failed | TaskState::UpstreamFailed));
+        let state = if failed {
             RunState::Failed
+        } else {
+            RunState::Success
         };
         let run_id = self.run_id.clone();
         self.sched

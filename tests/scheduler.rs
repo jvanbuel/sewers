@@ -47,6 +47,14 @@ impl Env {
     }
 }
 
+fn ruled_task(id: &str, deps: &[&str], rule: &str, script: &str) -> String {
+    format!(
+        "  - id: {id}\n    depends_on: [{}]\n    trigger_rule: {rule}\n    run: {{ type: process, cwd: ., command: [sh, -c, {:?}] }}\n",
+        deps.join(", "),
+        script
+    )
+}
+
 fn sh_task(id: &str, deps: &[&str], script: &str) -> String {
     format!(
         "  - id: {id}\n    depends_on: [{}]\n    run: {{ type: process, cwd: ., command: [sh, -c, {:?}] }}\n",
@@ -289,4 +297,78 @@ tasks:
     )
     .unwrap();
     assert_eq!(log, "hi\n");
+}
+
+#[tokio::test]
+async fn cleanup_and_alert_tasks_run_after_failure() {
+    let env = Env::new();
+    let yaml = format!(
+        "name: rules\ntasks:\n{}{}{}{}",
+        sh_task("work", &[], "exit 1"),
+        sh_task("publish", &["work"], "true"),
+        ruled_task("cleanup", &["work"], "all_done", "touch cleaned"),
+        ruled_task("alert", &["work"], "one_failed", "touch alerted"),
+    );
+    let (run_id, state) = env.sched.trigger(&env.dag(&yaml)).await.unwrap();
+    assert_eq!(state, RunState::Failed, "the work task still failed");
+    assert_eq!(
+        env.state_of(&run_id, "publish").0,
+        TaskState::UpstreamFailed
+    );
+    assert_eq!(env.state_of(&run_id, "cleanup").0, TaskState::Success);
+    assert_eq!(env.state_of(&run_id, "alert").0, TaskState::Success);
+    assert!(env.path().join("cleaned").exists());
+    assert!(env.path().join("alerted").exists());
+}
+
+#[tokio::test]
+async fn unneeded_alert_is_skipped_and_run_succeeds() {
+    let env = Env::new();
+    let yaml = format!(
+        "name: rules\ntasks:\n{}{}{}{}",
+        sh_task("work", &[], "true"),
+        ruled_task("alert", &["work"], "one_failed", "touch alerted"),
+        // Skips propagate through all_success but not through none_failed.
+        sh_task("after_alert", &["alert"], "true"),
+        ruled_task(
+            "report",
+            &["alert", "work"],
+            "none_failed",
+            "touch reported"
+        ),
+    );
+    let (run_id, state) = env.sched.trigger(&env.dag(&yaml)).await.unwrap();
+    assert_eq!(state, RunState::Success);
+    assert_eq!(env.state_of(&run_id, "alert"), (TaskState::Skipped, 0));
+    assert_eq!(
+        env.state_of(&run_id, "after_alert"),
+        (TaskState::Skipped, 0)
+    );
+    assert_eq!(env.state_of(&run_id, "report").0, TaskState::Success);
+    assert!(!env.path().join("alerted").exists());
+    assert!(env.path().join("reported").exists());
+}
+
+#[tokio::test]
+async fn one_success_fires_without_waiting_for_slow_siblings() {
+    let env = Env::new();
+    // `fast` succeeds immediately; `slow` waits until `first` has run.
+    let yaml = format!(
+        "name: race\ntasks:\n{}{}{}",
+        sh_task("fast", &[], "true"),
+        sh_task(
+            "slow",
+            &[],
+            "for i in $(seq 50); do [ -f first.done ] && exit 0; sleep 0.1; done; exit 1"
+        ),
+        ruled_task(
+            "first",
+            &["fast", "slow"],
+            "one_success",
+            "touch first.done"
+        ),
+    );
+    let (run_id, state) = env.sched.trigger(&env.dag(&yaml)).await.unwrap();
+    assert_eq!(state, RunState::Success);
+    assert_eq!(env.state_of(&run_id, "first").0, TaskState::Success);
 }

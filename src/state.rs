@@ -23,11 +23,16 @@ pub enum TaskState {
     Failed,
     /// Never ran because an upstream task failed.
     UpstreamFailed,
+    /// Never ran because its trigger rule could no longer be met.
+    Skipped,
 }
 
 impl TaskState {
     pub fn is_terminal(self) -> bool {
-        matches!(self, Self::Success | Self::Failed | Self::UpstreamFailed)
+        matches!(
+            self,
+            Self::Success | Self::Failed | Self::UpstreamFailed | Self::Skipped
+        )
     }
 
     pub fn can_transition_to(self, next: Self) -> bool {
@@ -36,6 +41,7 @@ impl TaskState {
             (self, next),
             (Pending, Queued)
                 | (Pending, UpstreamFailed)
+                | (Pending, Skipped)
                 | (Queued, Running)
                 // Crash recovery: a task that was queued but never started.
                 | (Queued, Pending)
@@ -57,6 +63,7 @@ impl fmt::Display for TaskState {
             Self::Success => "success",
             Self::Failed => "failed",
             Self::UpstreamFailed => "upstream_failed",
+            Self::Skipped => "skipped",
         })
     }
 }
@@ -90,7 +97,7 @@ mod tests {
     use super::TaskState::*;
     use super::*;
 
-    const ALL: [TaskState; 7] = [
+    const ALL: [TaskState; 8] = [
         Pending,
         Queued,
         Running,
@@ -98,6 +105,7 @@ mod tests {
         Success,
         Failed,
         UpstreamFailed,
+        Skipped,
     ];
 
     #[test]
@@ -122,5 +130,14 @@ mod tests {
         }
         assert!(!Pending.can_transition_to(Running));
         assert!(!Running.can_transition_to(Queued));
+    }
+
+    #[test]
+    fn pending_tasks_can_be_skipped() {
+        assert!(Pending.can_transition_to(Skipped));
+        assert!(Skipped.is_terminal());
+        for from in [Queued, Running, UpForRetry] {
+            assert!(!from.can_transition_to(Skipped), "{from}");
+        }
     }
 }

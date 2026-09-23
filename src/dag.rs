@@ -13,6 +13,12 @@ use petgraph::dot::{Config, Dot};
 use petgraph::graph::{DiGraph, NodeIndex};
 use serde::{Deserialize, Serialize};
 
+use crate::trigger::TriggerRule;
+
+fn is_default<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
+}
+
 fn default_max_active_tasks() -> usize {
     16
 }
@@ -56,6 +62,9 @@ pub struct TaskSpec {
     pub retry_delay_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
+    /// When the task may run given its upstreams' outcomes.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub trigger_rule: TriggerRule,
     pub run: RunnerSpec,
 }
 
@@ -481,5 +490,37 @@ tasks:
         let dot = parse(DIAMOND).unwrap().to_dot();
         assert!(dot.starts_with("digraph"));
         assert!(dot.contains("\"d\""));
+    }
+
+    #[test]
+    fn parses_trigger_rules() {
+        let dag = parse(
+            r#"
+name: rules
+tasks:
+  - { id: a, run: { type: process, command: ["true"] } }
+  - { id: cleanup, depends_on: [a], trigger_rule: all_done, run: { type: process, command: ["true"] } }
+  - { id: alert, depends_on: [a], trigger_rule: one_failed, run: { type: process, command: ["true"] } }
+"#,
+        )
+        .unwrap();
+        assert_eq!(dag.task("a").unwrap().trigger_rule, TriggerRule::AllSuccess);
+        assert_eq!(
+            dag.task("cleanup").unwrap().trigger_rule,
+            TriggerRule::AllDone
+        );
+        assert_eq!(
+            dag.task("alert").unwrap().trigger_rule,
+            TriggerRule::OneFailed
+        );
+
+        let bad = parse(
+            r#"
+name: rules
+tasks:
+  - { id: a, trigger_rule: sometimes, run: { type: process, command: ["true"] } }
+"#,
+        );
+        assert!(matches!(bad, Err(DagError::Yaml(_))));
     }
 }

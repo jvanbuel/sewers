@@ -3,6 +3,7 @@
 //!
 //! * [`dag`]: YAML definitions validated into a `petgraph` DAG.
 //! * [`state`]: explicit task/run state machines.
+//! * [`trigger`]: Airflow-style trigger rules.
 //! * [`store`]: durable, transactional metadata in `redb`.
 //! * [`runner`]: process and (feature `wasm`) wasmtime task runners.
 //! * [`scheduler`]: the tokio event loop tying them together.
@@ -12,6 +13,7 @@ pub mod runner;
 pub mod scheduler;
 pub mod state;
 pub mod store;
+pub mod trigger;
 
 pub use dag::{Dag, DagSpec};
 pub use scheduler::Scheduler;

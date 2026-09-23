@@ -47,7 +47,8 @@ opposite:
 pending ──► queued ──► running ──► success
    │                      ├──────► failed
    │                      └──────► up_for_retry ──(retry delay)──► queued
-   └──► upstream_failed
+   ├──► upstream_failed
+   └──► skipped
 
 recovery only: queued ──► pending
 ```
@@ -99,6 +100,7 @@ tasks:
 
   - id: transform
     depends_on: [extract]
+    trigger_rule: all_success                 # the default; see below
     run:
       type: wasm
       module: transform.wasm                  # relative to the YAML file
@@ -109,6 +111,24 @@ tasks:
       preopens:
         - { host: data, guest: /data, read_only: true }
 ```
+
+### Trigger rules
+
+`trigger_rule` decides when a task may run from its direct upstreams' states.
+When a rule can no longer be met the task becomes `upstream_failed` (if an
+upstream failed) or `skipped`.
+
+| Rule | Runs when | Otherwise |
+| --- | --- | --- |
+| `all_success` (default) | all upstreams succeeded | `upstream_failed` on any failure, `skipped` on any skip |
+| `all_done` | all upstreams finished, any outcome (cleanup) | — |
+| `one_success` | any upstream succeeded (doesn't wait for the rest) | once all done: `upstream_failed` if any failed, else `skipped` |
+| `one_failed` | any upstream failed (alerting) | `skipped` once all done |
+| `none_failed` | all finished and none failed (skips OK) | `upstream_failed` |
+| `all_failed` | all upstreams failed | `skipped` |
+
+A run fails if any task is `failed` or `upstream_failed`; `skipped` tasks
+don't fail it.
 
 Every task also sees `SEWERS_RUN_ID`, `SEWERS_TASK_ID` and
 `SEWERS_TRY_NUMBER`. Combined stdout/stderr of each attempt goes to
@@ -135,6 +155,7 @@ controls log verbosity.
 | --- | --- |
 | `src/dag.rs` | YAML schema, validation, petgraph DAG |
 | `src/state.rs` | Task/run state machines and legal transitions |
+| `src/trigger.rs` | Trigger rules |
 | `src/store.rs` | redb-backed runs and task instances |
 | `src/runner/` | Process runner and wasmtime runner |
 | `src/scheduler.rs` | The event loop: readiness, concurrency, retries, recovery |
@@ -143,7 +164,6 @@ controls log verbosity.
 ## Not yet implemented
 
 - Cron/interval schedules (runs are triggered explicitly today).
-- Trigger rules other than "all upstreams succeeded".
 - After a `kill -9` of the scheduler itself, task processes that were
   running are not killed (timeouts and Ctrl-C do kill the whole process group).
 - Multiple scheduler processes sharing one database (redb takes an exclusive

@@ -1771,6 +1771,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "sewers-scheduler"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "sewers-core",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "sewers-store-redb"
 version = "0.1.0"
 dependencies = [

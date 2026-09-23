@@ -1,0 +1,361 @@
+//! `type: process`: runs a task as an OS process.
+//!
+//! ```yaml
+//! run:
+//!   type: process
+//!   command: [sh, -c, "echo hi"]   # argv; no implicit shell
+//!   env: { REGION: eu }
+//!   cwd: work                      # relative to the DAG file
+//! ```
+//!
+//! Each task leads its own process group, so a timeout or cancellation kills
+//! everything it spawned, not just the direct child.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use serde::{Deserialize, Serialize};
+use sewers_core::runner::{parse_config, resolve_path, to_config};
+use sewers_core::{ConfigError, RunConfig, RunFuture, TaskContext, TaskOutcome, TaskRunner};
+use tokio::process::Command;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessConfig {
+    /// Program followed by its arguments. Not interpreted by a shell.
+    pub command: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
+}
+
+/// The `process` runner.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ProcessRunner;
+
+impl TaskRunner for ProcessRunner {
+    fn kind(&self) -> &'static str {
+        "process"
+    }
+
+    fn prepare(&self, config: &mut RunConfig, base_dir: &Path) -> Result<(), ConfigError> {
+        let mut spec: ProcessConfig = parse_config(config)?;
+        if spec.command.is_empty() {
+            return Err(ConfigError::new("`command` must not be empty"));
+        }
+        if let Some(cwd) = &mut spec.cwd {
+            resolve_path(cwd, base_dir);
+        }
+        *config = to_config(&spec);
+        Ok(())
+    }
+
+    fn run<'a>(&'a self, config: &'a RunConfig, ctx: &'a TaskContext) -> RunFuture<'a> {
+        Box::pin(async move {
+            match parse_config::<ProcessConfig>(config) {
+                Ok(spec) => run_process(&spec, ctx).await,
+                Err(e) => TaskOutcome::Failed(format!("invalid process config: {e}")),
+            }
+        })
+    }
+}
+
+/// Runs `spec.command` as a child process, killing its whole process group
+/// if the attempt times out or is cancelled.
+async fn run_process(spec: &ProcessConfig, ctx: &TaskContext) -> TaskOutcome {
+    let log = match ctx.create_log_file() {
+        Ok(f) => f,
+        Err(e) => return TaskOutcome::Failed(format!("cannot open log file: {e}")),
+    };
+    let stderr = match log.try_clone() {
+        Ok(f) => f,
+        Err(e) => return TaskOutcome::Failed(format!("cannot open log file: {e}")),
+    };
+
+    let (program, args) = spec
+        .command
+        .split_first()
+        .expect("prepare() rejects empty commands");
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .envs(&spec.env)
+        .envs(ctx.env())
+        .stdin(Stdio::null())
+        .stdout(log)
+        .stderr(stderr)
+        .kill_on_drop(true);
+    if let Some(cwd) = &spec.cwd {
+        cmd.current_dir(cwd);
+    }
+    // Lead a new process group so timeouts and cancellation can take down
+    // everything the task spawned, not just the direct child.
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return TaskOutcome::Failed(format!("failed to spawn `{program}`: {e}")),
+    };
+
+    // Kills the group if this future is dropped (timeout or cancellation)
+    // before the child has been reaped.
+    let mut group = GroupKillGuard(child.id());
+
+    let status = match ctx.timeout {
+        Some(limit) => match tokio::time::timeout(limit, child.wait()).await {
+            Ok(status) => status,
+            Err(_) => {
+                group.kill();
+                let _ = child.kill().await;
+                return TaskOutcome::Failed(format!("timed out after {}s", limit.as_secs_f64()));
+            }
+        },
+        None => child.wait().await,
+    };
+    // The leader is reaped: its pgid may be reused, and processes the task
+    // deliberately left running on success are not ours to kill.
+    group.disarm();
+
+    match status {
+        Ok(s) if s.success() => TaskOutcome::Success,
+        Ok(s) => TaskOutcome::Failed(format!("process exited with {s}")),
+        Err(e) => TaskOutcome::Failed(format!("failed to wait for process: {e}")),
+    }
+}
+
+struct GroupKillGuard(Option<u32>);
+
+impl GroupKillGuard {
+    fn kill(&mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.0.take().and_then(|p| libc::pid_t::try_from(p).ok()) {
+            // SAFETY: plain syscall; a negative pid targets the process group.
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for GroupKillGuard {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    fn cfg(yaml: &str) -> RunConfig {
+        serde_yaml_ng::from_str(yaml).unwrap()
+    }
+
+    #[test]
+    fn prepare_resolves_cwd_and_keeps_absolute_paths() {
+        let mut c = cfg("command: [\"true\"]\ncwd: work\n");
+        ProcessRunner.prepare(&mut c, Path::new("/dags")).unwrap();
+        assert_eq!(
+            parse_config::<ProcessConfig>(&c).unwrap().cwd.unwrap(),
+            Path::new("/dags/work")
+        );
+
+        let mut c = cfg("command: [\"true\"]\ncwd: /abs\n");
+        ProcessRunner.prepare(&mut c, Path::new("/dags")).unwrap();
+        assert_eq!(
+            parse_config::<ProcessConfig>(&c).unwrap().cwd.unwrap(),
+            Path::new("/abs")
+        );
+    }
+
+    #[test]
+    fn prepare_rejects_bad_configs() {
+        for (yaml, needle) in [
+            ("command: []\n", "empty"),
+            ("command: [\"true\"]\ncmd: x\n", "`cmd`"),
+            ("env: {}\n", "command"),
+        ] {
+            let err = ProcessRunner
+                .prepare(&mut cfg(yaml), Path::new("/"))
+                .unwrap_err();
+            assert!(err.0.contains(needle), "{yaml:?}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn run_reports_invalid_config_instead_of_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = ProcessRunner
+            .run(&cfg("command: 3\n"), &ctx(dir.path(), None))
+            .await;
+        assert!(
+            matches!(out, TaskOutcome::Failed(ref m) if m.contains("invalid")),
+            "{out:?}"
+        );
+    }
+
+    fn ctx(dir: &std::path::Path, timeout: Option<Duration>) -> TaskContext {
+        TaskContext {
+            run_id: "run-1".into(),
+            task_id: "t".into(),
+            try_number: 2,
+            timeout,
+            log_path: dir.join("t.log"),
+        }
+    }
+
+    fn sh(script: &str) -> ProcessConfig {
+        ProcessConfig {
+            command: vec!["sh".into(), "-c".into(), script.into()],
+            env: [("GREETING".to_string(), "hi".to_string())].into(),
+            cwd: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn captures_output_and_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx(dir.path(), None);
+        let out = run_process(
+            &sh("echo $GREETING $SEWERS_TASK_ID $SEWERS_TRY_NUMBER; echo oops >&2"),
+            &c,
+        )
+        .await;
+        assert_eq!(out, TaskOutcome::Success);
+        let log = std::fs::read_to_string(&c.log_path).unwrap();
+        assert!(log.contains("hi t 2"), "{log}");
+        assert!(log.contains("oops"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn reports_nonzero_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = run_process(&sh("exit 3"), &ctx(dir.path(), None)).await;
+        assert!(matches!(out, TaskOutcome::Failed(m) if m.contains('3')));
+    }
+
+    #[tokio::test]
+    async fn enforces_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = Instant::now();
+        let out = run_process(
+            &ProcessConfig {
+                command: vec!["sleep".into(), "30".into()],
+                env: Default::default(),
+                cwd: None,
+            },
+            &ctx(dir.path(), Some(Duration::from_millis(200))),
+        )
+        .await;
+        assert!(matches!(out, TaskOutcome::Failed(m) if m.contains("timed out")));
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    /// True while `pid` exists and is not a zombie awaiting reaping.
+    #[cfg(target_os = "linux")]
+    fn alive(pid: u32) -> bool {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            // Field 3 is the state; the command name before it is parenthesised.
+            Ok(stat) => !stat
+                .rsplit_once(')')
+                .is_some_and(|(_, rest)| rest.trim_start().starts_with(['Z', 'X'])),
+            Err(_) => false,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn wait_for_pid_file(path: &std::path::Path) -> u32 {
+        for _ in 0..100 {
+            if let Ok(s) = std::fs::read_to_string(path)
+                && let Ok(pid) = s.trim().parse()
+            {
+                return pid;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("{} never appeared", path.display());
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn assert_dies(pid: u32) {
+        for _ in 0..100 {
+            if !alive(pid) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("grandchild {pid} survived");
+    }
+
+    /// A shell that backgrounds a long-lived grandchild and records its pid.
+    #[cfg(target_os = "linux")]
+    fn spawns_grandchild(dir: &std::path::Path) -> ProcessConfig {
+        ProcessConfig {
+            command: vec![
+                "sh".into(),
+                "-c".into(),
+                "sleep 30 & echo $! > grandchild.pid; wait".into(),
+            ],
+            env: Default::default(),
+            cwd: Some(dir.to_owned()),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn timeout_kills_grandchildren() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = run_process(
+            &spawns_grandchild(dir.path()),
+            &ctx(dir.path(), Some(Duration::from_millis(300))),
+        )
+        .await;
+        assert!(matches!(out, TaskOutcome::Failed(ref m) if m.contains("timed out")));
+        let pid = wait_for_pid_file(&dir.path().join("grandchild.pid")).await;
+        assert_dies(pid).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancellation_kills_grandchildren() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = spawns_grandchild(dir.path());
+        let c = ctx(dir.path(), None);
+        let task = tokio::spawn(async move { run_process(&spec, &c).await });
+        let pid = wait_for_pid_file(&dir.path().join("grandchild.pid")).await;
+        // Dropping the runner future (e.g. scheduler shutdown) must not leak the tree.
+        task.abort();
+        let _ = task.await;
+        assert_dies(pid).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn successful_task_leaves_background_processes_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        // Detaches a daemon and exits 0; only timeouts/cancellation kill the group.
+        let spec = ProcessConfig {
+            command: vec![
+                "sh".into(),
+                "-c".into(),
+                "sleep 2 >/dev/null 2>&1 & echo $! > daemon.pid".into(),
+            ],
+            env: Default::default(),
+            cwd: Some(dir.path().to_owned()),
+        };
+        assert_eq!(
+            run_process(&spec, &ctx(dir.path(), None)).await,
+            TaskOutcome::Success
+        );
+        let pid = wait_for_pid_file(&dir.path().join("daemon.pid")).await;
+        assert!(alive(pid));
+    }
+}

@@ -1,0 +1,21 @@
+[package]
+name = "sewers-runner-process"
+description = "Runs sewers tasks as OS processes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+sewers-core = { path = "../sewers-core" }
+tokio = { workspace = true, features = ["process", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt", "macros"] }
+serde_yaml_ng.workspace = true

@@ -1743,6 +1743,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "sewers-runner-process"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_yaml_ng",
+ "sewers-core",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "sha2"
 version = "0.10.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"

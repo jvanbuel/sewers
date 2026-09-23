@@ -70,6 +70,13 @@ pub enum StoreError {
     DuplicateRun(String),
     #[error("task `{task}` not found in run `{run}`")]
     UnknownTask { run: String, task: String },
+    #[error("task `{task}` in run `{run}` is {actual}, expected {expected}")]
+    Conflict {
+        run: String,
+        task: String,
+        expected: TaskState,
+        actual: TaskState,
+    },
     #[error("illegal transition for task `{task}` in run `{run}`: {from} -> {to}")]
     IllegalTransition {
         run: String,
@@ -177,6 +184,45 @@ impl Store {
             out.insert(task.to_owned(), serde_json::from_str(raw.value())?);
         }
         Ok(out)
+    }
+
+    /// Writes several task instances of one run in a single transaction.
+    ///
+    /// Each entry carries the state the caller believes is persisted; if any
+    /// differs (a lost update), nothing is written. Legality of the state
+    /// changes themselves is checked by the caller, step by step.
+    pub fn commit_batch(
+        &self,
+        run_id: &str,
+        writes: &[(TaskState, TaskInstance)],
+    ) -> Result<(), StoreError> {
+        let txn = db!(self.db.begin_write())?;
+        {
+            let mut tasks = db!(txn.open_table(TASKS))?;
+            for (expected, ti) in writes {
+                let key = (run_id, ti.task_id.as_str());
+                let actual = match db!(tasks.get(key))? {
+                    Some(raw) => serde_json::from_str::<TaskInstance>(raw.value())?.state,
+                    None => {
+                        return Err(StoreError::UnknownTask {
+                            run: run_id.to_owned(),
+                            task: ti.task_id.clone(),
+                        });
+                    }
+                };
+                if actual != *expected {
+                    // Dropping the uncommitted transaction discards earlier writes.
+                    return Err(StoreError::Conflict {
+                        run: run_id.to_owned(),
+                        task: ti.task_id.clone(),
+                        expected: *expected,
+                        actual,
+                    });
+                }
+                db!(tasks.insert(key, serde_json::to_string(ti)?.as_str()))?;
+            }
+        }
+        db!(txn.commit())
     }
 
     /// Moves a task to `to`, applying `update` to the instance, in a single
@@ -307,5 +353,53 @@ tasks:
         let finished = store.set_run_state("r1", RunState::Success).unwrap();
         assert!(finished.ended_at.is_some());
         assert_eq!(store.list_runs().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn commit_batch_writes_all_or_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("m.redb")).unwrap();
+        store.create_run(&record("r1", spec("one"))).unwrap();
+
+        let mut a = TaskInstance::new("a");
+        a.state = TaskState::Running;
+        a.try_number = 1;
+        let mut b = TaskInstance::new("b");
+        b.state = TaskState::Queued;
+        store
+            .commit_batch(
+                "r1",
+                &[(TaskState::Pending, a.clone()), (TaskState::Pending, b)],
+            )
+            .unwrap();
+        let tis = store.task_instances("r1").unwrap();
+        assert_eq!(
+            (tis["a"].state, tis["a"].try_number),
+            (TaskState::Running, 1)
+        );
+        assert_eq!(tis["b"].state, TaskState::Queued);
+
+        // `b` is no longer pending, so the whole batch is rejected.
+        let mut a2 = a.clone();
+        a2.state = TaskState::Success;
+        let mut b2 = TaskInstance::new("b");
+        b2.state = TaskState::Running;
+        let err = store
+            .commit_batch("r1", &[(TaskState::Running, a2), (TaskState::Pending, b2)])
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Conflict { .. }), "{err}");
+        let tis = store.task_instances("r1").unwrap();
+        assert_eq!(
+            tis["a"].state,
+            TaskState::Running,
+            "first write rolled back"
+        );
+        assert_eq!(tis["b"].state, TaskState::Queued);
+
+        let unknown = TaskInstance::new("zzz");
+        assert!(matches!(
+            store.commit_batch("r1", &[(TaskState::Pending, unknown)]),
+            Err(StoreError::UnknownTask { .. })
+        ));
     }
 }

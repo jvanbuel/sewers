@@ -81,6 +81,8 @@ pub enum RunnerSpec {
     Process(ProcessSpec),
     /// Run a WASI (preview 1) command module inside wasmtime.
     Wasm(WasmSpec),
+    /// Does nothing and succeeds; useful as a join point or placeholder.
+    Empty,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -319,6 +321,29 @@ impl Dag {
         })
     }
 
+    /// Position of `id` in `spec().tasks`; the index-based accessors below
+    /// use these positions so hot loops can work on `Vec`s instead of maps.
+    pub fn position(&self, id: &str) -> Option<usize> {
+        self.index.get(id).map(|&n| self.graph[n])
+    }
+
+    /// Positions of the direct upstreams of the task at `pos`.
+    pub fn upstream_positions(&self, pos: usize) -> impl Iterator<Item = usize> + '_ {
+        self.neighbor_positions(pos, Direction::Incoming)
+    }
+
+    /// Positions of the direct downstreams of the task at `pos`.
+    pub fn downstream_positions(&self, pos: usize) -> impl Iterator<Item = usize> + '_ {
+        self.neighbor_positions(pos, Direction::Outgoing)
+    }
+
+    fn neighbor_positions(&self, pos: usize, dir: Direction) -> impl Iterator<Item = usize> + '_ {
+        // Nodes are added in spec order, so node index == position.
+        self.graph
+            .neighbors_directed(NodeIndex::new(pos), dir)
+            .map(|n| self.graph[n])
+    }
+
     /// Graphviz rendering of the dependency graph.
     pub fn to_dot(&self) -> String {
         let labelled = self
@@ -348,6 +373,7 @@ fn resolve_paths(spec: &mut DagSpec, base: &Path) {
                     resolve(cwd);
                 }
             }
+            RunnerSpec::Empty => {}
             RunnerSpec::Wasm(w) => {
                 resolve(&mut w.module);
                 for pre in &mut w.preopens {
@@ -586,5 +612,31 @@ tasks:
                 "{bad:?} was accepted"
             );
         }
+    }
+
+    #[test]
+    fn parses_empty_tasks() {
+        let dag = parse("name: e\ntasks:\n  - { id: join, run: { type: empty } }\n").unwrap();
+        assert_eq!(dag.task("join").unwrap().run, RunnerSpec::Empty);
+    }
+
+    #[test]
+    fn index_accessors_agree_with_ids() {
+        let dag = parse(DIAMOND).unwrap();
+        let ids = |ps: Vec<usize>| {
+            let mut v: Vec<_> = ps
+                .into_iter()
+                .map(|p| dag.spec().tasks[p].id.as_str())
+                .collect();
+            v.sort();
+            v
+        };
+        let d = dag.position("d").unwrap();
+        assert_eq!(dag.spec().tasks[d].id, "d");
+        assert_eq!(ids(dag.upstream_positions(d).collect()), ["b", "c"]);
+        let a = dag.position("a").unwrap();
+        assert_eq!(ids(dag.downstream_positions(a).collect()), ["b", "c"]);
+        assert_eq!(dag.upstream_positions(a).count(), 0);
+        assert_eq!(dag.position("nope"), None);
     }
 }

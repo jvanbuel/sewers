@@ -65,6 +65,7 @@ impl Runners {
 
     pub async fn execute(&self, spec: &RunnerSpec, ctx: &TaskContext) -> TaskOutcome {
         match spec {
+            RunnerSpec::Empty => TaskOutcome::Success,
             RunnerSpec::Process(p) => run_process(p, ctx).await,
             #[cfg(feature = "wasm")]
             RunnerSpec::Wasm(w) => self.wasm.run(w, ctx).await,
@@ -73,5 +74,31 @@ impl Runners {
                 TaskOutcome::Failed("sewers was built without the `wasm` feature".into())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn empty_tasks_succeed_without_side_effects() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = TaskContext {
+            run_id: "r".into(),
+            task_id: "t".into(),
+            try_number: 1,
+            timeout: None,
+            log_path: dir.path().join("t.log"),
+        };
+        let runners = Runners::new().unwrap();
+        assert_eq!(
+            runners.execute(&RunnerSpec::Empty, &ctx).await,
+            TaskOutcome::Success
+        );
+        assert!(
+            !ctx.log_path.exists(),
+            "no log file for a task that runs nothing"
+        );
     }
 }

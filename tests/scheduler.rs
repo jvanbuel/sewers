@@ -372,3 +372,81 @@ async fn one_success_fires_without_waiting_for_slow_siblings() {
     assert_eq!(state, RunState::Success);
     assert_eq!(env.state_of(&run_id, "first").0, TaskState::Success);
 }
+
+// ---- Scaling: the loop's work must stay linear in DAG size. These count
+// work instead of timing it, so they are deterministic.
+
+fn empty_task(id: &str, deps: &[String]) -> String {
+    format!(
+        "  - id: {id}\n    depends_on: [{}]\n    run: {{ type: empty }}\n",
+        deps.join(", ")
+    )
+}
+
+async fn drive_new(env: &Env, yaml: &str) -> sewers::RunReport {
+    let dag = env.dag(yaml);
+    let run_id = env.sched.create_run(&dag).await.unwrap();
+    let report = env.sched.drive_with_stats(&run_id).await.unwrap();
+    assert_eq!(report.state, RunState::Success);
+    report
+}
+
+#[track_caller]
+fn assert_linear(report: &sewers::RunReport, tasks: u64, edges: u64) {
+    let budget = 3 * (tasks + edges) + 10;
+    assert!(
+        report.stats.tasks_examined <= budget,
+        "examined {} task slots for V={tasks}, E={edges} (budget {budget})",
+        report.stats.tasks_examined
+    );
+    // One commit per loop pass at most: the initial pass, one per task
+    // completion, and the final run state.
+    assert!(
+        report.stats.commits <= tasks + 2,
+        "{} commits for {tasks} tasks",
+        report.stats.commits
+    );
+}
+
+#[tokio::test]
+async fn long_chain_is_linear() {
+    let env = Env::new();
+    let n = 1_000;
+    let mut yaml = String::from("name: chain\ntasks:\n");
+    for i in 0..n {
+        let deps = if i == 0 {
+            vec![]
+        } else {
+            vec![format!("t{}", i - 1)]
+        };
+        yaml += &empty_task(&format!("t{i}"), &deps);
+    }
+    let report = drive_new(&env, &yaml).await;
+    assert_linear(&report, n, n - 1);
+}
+
+#[tokio::test]
+async fn wide_fan_out_with_limited_slots_is_linear() {
+    let env = Env::new();
+    let n = 3_000;
+    let mut yaml = String::from("name: fan\nmax_active_tasks: 8\ntasks:\n");
+    for i in 0..n {
+        yaml += &empty_task(&format!("t{i}"), &[]);
+    }
+    let report = drive_new(&env, &yaml).await;
+    assert_linear(&report, n, 0);
+}
+
+#[tokio::test]
+async fn wide_fan_in_is_linear() {
+    let env = Env::new();
+    let n = 3_000;
+    let mut yaml = String::from("name: join\ntasks:\n");
+    let ids: Vec<String> = (0..n).map(|i| format!("t{i}")).collect();
+    for id in &ids {
+        yaml += &empty_task(id, &[]);
+    }
+    yaml += &empty_task("join", &ids);
+    let report = drive_new(&env, &yaml).await;
+    assert_linear(&report, n + 1, n);
+}

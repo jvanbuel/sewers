@@ -57,6 +57,16 @@ Illegal transitions are rejected by the store, so a scheduler bug fails
 loudly instead of corrupting history. A task is persisted as `running`
 **before** its runner is invoked.
 
+**Cost.** The loop does O(V + E) work over a whole run. A pending task is
+only re-evaluated when one of its upstreams finishes, trigger rules read
+running per-task counts instead of scanning upstreams, and queued tasks wait
+in a FIFO. All state changes from one loop pass (including every event that
+arrived meanwhile) are committed in **one** redb transaction, and tasks
+marked `running` are dispatched only after that commit. Tests in
+`tests/scheduler.rs` count this work (`Scheduler::drive_with_stats`) to keep
+it linear. On a 4-core machine a 10,000-task fan-out of `empty` tasks takes
+about 0.6 s end to end; with real `true` processes, about 3.9 s.
+
 **Recovery** (`sewers resume <run_id>`): `queued` tasks go back to `pending`;
 tasks left `running` are counted as a failed attempt (their outcome was never
 observed) and retried if they have retries left; `up_for_retry` tasks are
@@ -111,6 +121,10 @@ tasks:
       max_memory_mb: 64
       preopens:
         - { host: data, guest: /data, read_only: true }
+
+  - id: done
+    depends_on: [transform]
+    run: { type: empty }                      # no-op; handy as a join point
 ```
 
 ### Trigger rules

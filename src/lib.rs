@@ -18,6 +18,6 @@ pub mod store;
 pub mod trigger;
 
 pub use dag::{Dag, DagSpec};
-pub use scheduler::Scheduler;
+pub use scheduler::{RunReport, RunStats, Scheduler};
 pub use state::{RunState, TaskState};
 pub use store::Store;

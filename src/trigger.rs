@@ -34,23 +34,63 @@ pub enum Readiness {
     UpstreamFailed,
 }
 
+/// Running tally of a task's upstream outcomes, updated as each upstream
+/// reaches a terminal state so rules are evaluated in O(1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UpstreamCounts {
+    pub succeeded: u32,
+    pub failed: u32,
+    pub skipped: u32,
+    pub unfinished: u32,
+}
+
+impl UpstreamCounts {
+    pub fn from_states(states: &[TaskState]) -> Self {
+        let mut counts = Self {
+            unfinished: states.len() as u32,
+            ..Self::default()
+        };
+        for &state in states.iter().filter(|s| s.is_terminal()) {
+            counts.finish(state);
+        }
+        counts
+    }
+
+    /// Records that one previously unfinished upstream ended in `state`.
+    pub fn finish(&mut self, state: TaskState) {
+        debug_assert!(state.is_terminal() && self.unfinished > 0);
+        self.unfinished -= 1;
+        match state {
+            TaskState::Success => self.succeeded += 1,
+            TaskState::Skipped => self.skipped += 1,
+            _ => self.failed += 1,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.succeeded + self.failed + self.skipped + self.unfinished == 0
+    }
+}
+
 impl TriggerRule {
     /// Decides from the current states of a task's direct upstreams.
     /// Tasks without upstreams always run.
     pub fn evaluate(self, upstream: &[TaskState]) -> Readiness {
+        self.decide(UpstreamCounts::from_states(upstream))
+    }
+
+    /// Same as [`TriggerRule::evaluate`], from precomputed counts.
+    pub fn decide(self, counts: UpstreamCounts) -> Readiness {
         use Readiness::*;
-        if upstream.is_empty() {
+        if counts.is_empty() {
             return Run;
         }
-        let (mut succeeded, mut failed, mut skipped, mut unfinished) = (0, 0, 0, 0);
-        for state in upstream {
-            match state {
-                TaskState::Success => succeeded += 1,
-                TaskState::Failed | TaskState::UpstreamFailed => failed += 1,
-                TaskState::Skipped => skipped += 1,
-                _ => unfinished += 1,
-            }
-        }
+        let UpstreamCounts {
+            succeeded,
+            failed,
+            skipped,
+            unfinished,
+        } = counts;
         let done = unfinished == 0;
         let otherwise = |ready: bool| if ready { Run } else { Wait };
         match self {
@@ -181,5 +221,33 @@ mod tests {
                 (&[S, F], Skip),
             ],
         );
+    }
+
+    #[test]
+    fn counts_agree_with_states_for_every_combination() {
+        let all = [P, R, RETRY, OK, F, UF, S];
+        let rules = [
+            AllSuccess, AllDone, OneSuccess, OneFailed, NoneFailed, AllFailed,
+        ];
+        for a in all {
+            for b in all {
+                for c in all {
+                    let states = [a, b, c];
+                    // Build incrementally, as the scheduler does.
+                    let mut counts = UpstreamCounts::from_states(&[P, P, P]);
+                    for s in states.into_iter().filter(|s| s.is_terminal()) {
+                        counts.finish(s);
+                    }
+                    assert_eq!(counts, UpstreamCounts::from_states(&states));
+                    for rule in rules {
+                        assert_eq!(
+                            rule.decide(counts),
+                            rule.evaluate(&states),
+                            "{rule:?} {states:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

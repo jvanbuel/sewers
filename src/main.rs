@@ -1,0 +1,163 @@
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Context as _;
+use clap::{Parser, Subcommand};
+use sewers::runner::Runners;
+use sewers::{Dag, RunState, Scheduler, Store};
+use tracing_subscriber::EnvFilter;
+
+#[derive(Parser)]
+#[command(version, about = "An event-driven, Airflow-inspired DAG scheduler")]
+struct Cli {
+    /// Metadata database (created if missing).
+    #[arg(long, global = true, env = "SEWERS_DB", default_value = "sewers.redb")]
+    db: PathBuf,
+    /// Directory for per-attempt task logs.
+    #[arg(long, global = true, env = "SEWERS_LOGS", default_value = "logs")]
+    logs: PathBuf,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Check a DAG file and print its tasks in execution order.
+    Validate { dag: PathBuf },
+    /// Print a DAG as Graphviz DOT.
+    Graph { dag: PathBuf },
+    /// Create a new run of a DAG and execute it to completion.
+    Run { dag: PathBuf },
+    /// Continue a run that was interrupted (e.g. by a crash or Ctrl-C).
+    Resume { run_id: String },
+    /// List runs, or show the task instances of one run.
+    Status { run_id: Option<String> },
+}
+
+fn main() -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .with_target(false)
+        .init();
+
+    let cli = Cli::parse();
+    let rt = match tokio::runtime::Runtime::new() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("error: cannot start runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let code = match rt.block_on(run(cli)) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            ExitCode::FAILURE
+        }
+    };
+    // Don't block exit on Wasm guests still executing after Ctrl-C.
+    rt.shutdown_timeout(Duration::from_secs(1));
+    code
+}
+
+async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
+    match cli.command {
+        Command::Validate { dag } => {
+            let dag = Dag::from_yaml_file(&dag)?;
+            println!("DAG `{}` is valid ({} tasks)", dag.name(), dag.len());
+            for (i, task) in dag.topological_order().enumerate() {
+                let deps: Vec<_> = dag.upstream(task).collect();
+                if deps.is_empty() {
+                    println!("{:>3}. {task}", i + 1);
+                } else {
+                    println!("{:>3}. {task}  <- {}", i + 1, deps.join(", "));
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Graph { dag } => {
+            print!("{}", Dag::from_yaml_file(&dag)?.to_dot());
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Run { dag } => {
+            let dag = Dag::from_yaml_file(&dag)?;
+            let sched = scheduler(&cli.db, &cli.logs)?;
+            let run_id = sched.create_run(&dag).await?;
+            println!("run {run_id}");
+            drive(&sched, &run_id).await
+        }
+        Command::Resume { run_id } => {
+            let sched = scheduler(&cli.db, &cli.logs)?;
+            drive(&sched, &run_id).await
+        }
+        Command::Status { run_id } => {
+            let store = open_store(&cli.db)?;
+            match run_id {
+                None => {
+                    for run in store.list_runs()? {
+                        println!(
+                            "{:<8} {}  {}",
+                            run.state.to_string(),
+                            run.created_at.format("%Y-%m-%d %H:%M:%S"),
+                            run.run_id
+                        );
+                    }
+                }
+                Some(run_id) => {
+                    let run = store
+                        .get_run(&run_id)?
+                        .with_context(|| format!("run `{run_id}` not found"))?;
+                    let dag = Dag::from_spec(run.dag)?;
+                    let tis = store.task_instances(&run_id)?;
+                    println!("run {run_id}: {}", run.state);
+                    for task in dag.topological_order() {
+                        let ti = &tis[task];
+                        print!(
+                            "  {:<16} {:<16} try {}",
+                            task,
+                            ti.state.to_string(),
+                            ti.try_number
+                        );
+                        if let Some(err) = &ti.last_error {
+                            print!("  ({err})");
+                        }
+                        println!();
+                    }
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn open_store(path: &Path) -> anyhow::Result<Store> {
+    Store::open(path).with_context(|| format!("cannot open metadata db {}", path.display()))
+}
+
+fn scheduler(db: &Path, logs: &Path) -> anyhow::Result<Scheduler> {
+    Ok(Scheduler::new(
+        open_store(db)?,
+        Arc::new(Runners::new()?),
+        logs,
+    ))
+}
+
+async fn drive(sched: &Scheduler, run_id: &str) -> anyhow::Result<ExitCode> {
+    tokio::select! {
+        state = sched.drive(run_id) => {
+            let state = state?;
+            println!("run {run_id} finished: {state}");
+            Ok(if state == RunState::Success { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+        }
+        _ = tokio::signal::ctrl_c() => {
+            // Every transition is already committed; just stop. In-flight
+            // child processes are killed when their handles drop.
+            eprintln!("interrupted; continue with `sewers resume {run_id}`");
+            Ok(ExitCode::from(130))
+        }
+    }
+}

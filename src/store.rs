@@ -1,0 +1,311 @@
+//! Durable run and task-instance metadata backed by `redb`.
+//!
+//! Every state change is committed in its own ACID write transaction *before*
+//! the scheduler acts on it (e.g. a task is marked `running` before its runner
+//! is invoked), so after a crash the store is an accurate record of what may
+//! have started and the scheduler can recover deterministically.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use chrono::{DateTime, Utc};
+use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use serde::{Deserialize, Serialize};
+
+use crate::dag::DagSpec;
+use crate::state::{RunState, TaskState};
+
+/// run_id -> JSON [`RunRecord`]
+const RUNS: TableDefinition<&str, &str> = TableDefinition::new("runs");
+/// (run_id, task_id) -> JSON [`TaskInstance`]
+const TASKS: TableDefinition<(&str, &str), &str> = TableDefinition::new("task_instances");
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunRecord {
+    pub run_id: String,
+    /// Snapshot of the definition this run executes, so a run can be resumed
+    /// even if the YAML on disk has since changed.
+    pub dag: DagSpec,
+    pub state: RunState,
+    pub created_at: DateTime<Utc>,
+    pub ended_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskInstance {
+    pub task_id: String,
+    pub state: TaskState,
+    /// Number of attempts started so far (1-based once running).
+    pub try_number: u32,
+    pub started_at: Option<DateTime<Utc>>,
+    pub ended_at: Option<DateTime<Utc>>,
+    pub last_error: Option<String>,
+    pub log_path: Option<PathBuf>,
+}
+
+impl TaskInstance {
+    pub fn new(task_id: impl Into<String>) -> Self {
+        Self {
+            task_id: task_id.into(),
+            state: TaskState::Pending,
+            try_number: 0,
+            started_at: None,
+            ended_at: None,
+            last_error: None,
+            log_path: None,
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("storage error: {0}")]
+    Db(#[from] redb::Error),
+    #[error("corrupt record: {0}")]
+    Serde(#[from] serde_json::Error),
+    #[error("run `{0}` not found")]
+    UnknownRun(String),
+    #[error("run `{0}` already exists")]
+    DuplicateRun(String),
+    #[error("task `{task}` not found in run `{run}`")]
+    UnknownTask { run: String, task: String },
+    #[error("illegal transition for task `{task}` in run `{run}`: {from} -> {to}")]
+    IllegalTransition {
+        run: String,
+        task: String,
+        from: TaskState,
+        to: TaskState,
+    },
+}
+
+macro_rules! db {
+    ($e:expr) => {
+        $e.map_err(|e| StoreError::Db(e.into()))
+    };
+}
+
+/// Cheaply cloneable handle to the metadata database.
+#[derive(Clone)]
+pub struct Store {
+    db: Arc<Database>,
+}
+
+impl Store {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let db = db!(Database::create(path))?;
+        // Create tables up front so read transactions never see them missing.
+        let txn = db!(db.begin_write())?;
+        db!(txn.open_table(RUNS))?;
+        db!(txn.open_table(TASKS))?;
+        db!(txn.commit())?;
+        Ok(Self { db: Arc::new(db) })
+    }
+
+    /// Atomically records a new run together with a `pending` instance for
+    /// each of its tasks.
+    pub fn create_run(&self, run: &RunRecord) -> Result<(), StoreError> {
+        let txn = db!(self.db.begin_write())?;
+        {
+            let mut runs = db!(txn.open_table(RUNS))?;
+            if db!(runs.get(run.run_id.as_str()))?.is_some() {
+                return Err(StoreError::DuplicateRun(run.run_id.clone()));
+            }
+            db!(runs.insert(run.run_id.as_str(), serde_json::to_string(run)?.as_str()))?;
+            let mut tasks = db!(txn.open_table(TASKS))?;
+            for task in &run.dag.tasks {
+                let ti = serde_json::to_string(&TaskInstance::new(&task.id))?;
+                db!(tasks.insert((run.run_id.as_str(), task.id.as_str()), ti.as_str()))?;
+            }
+        }
+        db!(txn.commit())
+    }
+
+    pub fn get_run(&self, run_id: &str) -> Result<Option<RunRecord>, StoreError> {
+        let txn = db!(self.db.begin_read())?;
+        let runs = db!(txn.open_table(RUNS))?;
+        let Some(raw) = db!(runs.get(run_id))? else {
+            return Ok(None);
+        };
+        Ok(Some(serde_json::from_str(raw.value())?))
+    }
+
+    /// All runs, oldest first.
+    pub fn list_runs(&self) -> Result<Vec<RunRecord>, StoreError> {
+        let txn = db!(self.db.begin_read())?;
+        let runs = db!(txn.open_table(RUNS))?;
+        let mut out = Vec::new();
+        for entry in db!(runs.iter())? {
+            let (_, raw) = db!(entry)?;
+            out.push(serde_json::from_str::<RunRecord>(raw.value())?);
+        }
+        out.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        Ok(out)
+    }
+
+    pub fn set_run_state(&self, run_id: &str, state: RunState) -> Result<RunRecord, StoreError> {
+        let txn = db!(self.db.begin_write())?;
+        let record = {
+            let mut runs = db!(txn.open_table(RUNS))?;
+            let mut record: RunRecord = match db!(runs.get(run_id))? {
+                Some(raw) => serde_json::from_str(raw.value())?,
+                None => return Err(StoreError::UnknownRun(run_id.to_owned())),
+            };
+            record.state = state;
+            record.ended_at = state.is_terminal().then(Utc::now);
+            db!(runs.insert(run_id, serde_json::to_string(&record)?.as_str()))?;
+            record
+        };
+        db!(txn.commit())?;
+        Ok(record)
+    }
+
+    /// Task instances of a run, keyed by task id.
+    pub fn task_instances(
+        &self,
+        run_id: &str,
+    ) -> Result<BTreeMap<String, TaskInstance>, StoreError> {
+        let txn = db!(self.db.begin_read())?;
+        let tasks = db!(txn.open_table(TASKS))?;
+        let mut out = BTreeMap::new();
+        for entry in db!(tasks.range((run_id, "")..))? {
+            let (key, raw) = db!(entry)?;
+            let (run, task) = key.value();
+            if run != run_id {
+                break;
+            }
+            out.insert(task.to_owned(), serde_json::from_str(raw.value())?);
+        }
+        Ok(out)
+    }
+
+    /// Moves a task to `to`, applying `update` to the instance, in a single
+    /// transaction. Fails without writing if the transition is illegal.
+    pub fn transition(
+        &self,
+        run_id: &str,
+        task_id: &str,
+        to: TaskState,
+        update: impl FnOnce(&mut TaskInstance),
+    ) -> Result<TaskInstance, StoreError> {
+        let txn = db!(self.db.begin_write())?;
+        let ti = {
+            let mut tasks = db!(txn.open_table(TASKS))?;
+            let mut ti: TaskInstance = match db!(tasks.get((run_id, task_id)))? {
+                Some(raw) => serde_json::from_str(raw.value())?,
+                None => {
+                    return Err(StoreError::UnknownTask {
+                        run: run_id.to_owned(),
+                        task: task_id.to_owned(),
+                    });
+                }
+            };
+            if !ti.state.can_transition_to(to) {
+                return Err(StoreError::IllegalTransition {
+                    run: run_id.to_owned(),
+                    task: task_id.to_owned(),
+                    from: ti.state,
+                    to,
+                });
+            }
+            ti.state = to;
+            update(&mut ti);
+            db!(tasks.insert((run_id, task_id), serde_json::to_string(&ti)?.as_str()))?;
+            ti
+        };
+        db!(txn.commit())?;
+        Ok(ti)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dag::Dag;
+
+    fn spec(name: &str) -> DagSpec {
+        Dag::from_yaml_str(
+            &format!(
+                r#"
+name: {name}
+tasks:
+  - {{ id: a, run: {{ type: process, command: ["true"] }} }}
+  - {{ id: b, depends_on: [a], run: {{ type: process, command: ["true"] }} }}
+"#
+            ),
+            Path::new("/"),
+        )
+        .unwrap()
+        .spec()
+        .clone()
+    }
+
+    fn record(run_id: &str, dag: DagSpec) -> RunRecord {
+        RunRecord {
+            run_id: run_id.into(),
+            dag,
+            state: RunState::Running,
+            created_at: Utc::now(),
+            ended_at: None,
+        }
+    }
+
+    #[test]
+    fn persists_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("meta.redb");
+        {
+            let store = Store::open(&path).unwrap();
+            store.create_run(&record("r1", spec("one"))).unwrap();
+            store
+                .transition("r1", "a", TaskState::Queued, |_| {})
+                .unwrap();
+            store
+                .transition("r1", "a", TaskState::Running, |ti| ti.try_number = 1)
+                .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let tis = store.task_instances("r1").unwrap();
+        assert_eq!(tis["a"].state, TaskState::Running);
+        assert_eq!(tis["a"].try_number, 1);
+        assert_eq!(tis["b"].state, TaskState::Pending);
+        assert_eq!(store.get_run("r1").unwrap().unwrap().dag.name, "one");
+    }
+
+    #[test]
+    fn rejects_illegal_transitions_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("m.redb")).unwrap();
+        store.create_run(&record("r1", spec("one"))).unwrap();
+        let err = store
+            .transition("r1", "a", TaskState::Success, |ti| ti.try_number = 9)
+            .unwrap_err();
+        assert!(matches!(err, StoreError::IllegalTransition { .. }));
+        let ti = &store.task_instances("r1").unwrap()["a"];
+        assert_eq!((ti.state, ti.try_number), (TaskState::Pending, 0));
+    }
+
+    #[test]
+    fn isolates_task_instances_per_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("m.redb")).unwrap();
+        // "r1" is a prefix of "r10"; range scans must not bleed across runs.
+        store.create_run(&record("r1", spec("one"))).unwrap();
+        store.create_run(&record("r10", spec("ten"))).unwrap();
+        store
+            .transition("r10", "a", TaskState::Queued, |_| {})
+            .unwrap();
+        assert_eq!(
+            store.task_instances("r1").unwrap()["a"].state,
+            TaskState::Pending
+        );
+        assert_eq!(store.task_instances("r10").unwrap().len(), 2);
+        assert!(matches!(
+            store.create_run(&record("r1", spec("one"))),
+            Err(StoreError::DuplicateRun(_))
+        ));
+        let finished = store.set_run_state("r1", RunState::Success).unwrap();
+        assert!(finished.ended_at.is_some());
+        assert_eq!(store.list_runs().unwrap().len(), 2);
+    }
+}

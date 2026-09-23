@@ -1,1 +1,151 @@
 # sewers
+
+An Airflow-inspired DAG scheduler in Rust, built as an **async, event-driven
+state machine** over a **petgraph** DAG with **durable redb metadata** and
+sandboxed **WebAssembly** (wasmtime) as well as native process task runners.
+
+```
+             ┌────────────────────────┐
+             │  DAG definition (YAML) │
+             └───────────┬────────────┘
+                         ▼
+             ┌────────────────────────┐
+             │  petgraph DAG engine   │
+             │ (validate, toposort)   │
+             └───────────┬────────────┘
+                         ▼
+             ┌────────────────────────┐
+             │  tokio scheduler loop  │◄──► redb metadata store
+             │  (mpsc events, no tick)│     (one ACID txn per transition)
+             └───────────┬────────────┘
+             ┌───────────┴────────────┐
+             ▼                        ▼
+   ┌───────────────────┐    ┌───────────────────┐
+   │ Wasm task runner  │    │ Process runner    │
+   │ wasmtime + WASI   │    │ tokio::process    │
+   │ fuel/epoch/memory │    │ timeout + kill    │
+   └───────────────────┘    └───────────────────┘
+```
+
+## Why not an ECS?
+
+An ECS (specs, bevy_ecs, hecs) optimises cache-friendly iteration over many
+uniform entities on a fixed frame tick. A workflow scheduler needs the
+opposite:
+
+| Scheduler need | ECS tendency | What sewers uses |
+| --- | --- | --- |
+| Graph relationships (upstream/downstream, cycle detection) | Flat archetype queries | `petgraph` `DiGraph` + `toposort` |
+| Mostly idle, woken by timers and completions | Continuous tick loop | `tokio::sync::mpsc`; the loop sleeps until an event arrives |
+| Crash-safe state | In-memory component arrays | `redb` write transaction per state transition |
+
+(`specs` is also unmaintained since Amethyst wound down.)
+
+## State machine
+
+```
+pending ──► queued ──► running ──► success
+   │                      ├──────► failed
+   │                      └──────► up_for_retry ──(retry delay)──► queued
+   └──► upstream_failed
+
+recovery only: queued ──► pending
+```
+
+Illegal transitions are rejected by the store, so a scheduler bug fails
+loudly instead of corrupting history. A task is persisted as `running`
+**before** its runner is invoked.
+
+**Recovery** (`sewers resume <run_id>`): `queued` tasks go back to `pending`;
+tasks left `running` are counted as a failed attempt (their outcome was never
+observed) and retried if they have retries left; `up_for_retry` tasks are
+re-queued immediately. Each run stores a snapshot of its DAG, so resuming
+does not depend on the YAML file on disk.
+
+## Wasm sandboxing
+
+- **Compile once**: modules are compiled on first use and cached; each attempt
+  only instantiates a fresh `Store`.
+- **WASI capabilities are opt-in**: only the declared `args`, `env` and
+  `preopens` (optionally read-only) are visible; nothing is inherited, and
+  there is no network access.
+- **CPU**: `fuel` gives a deterministic instruction budget; `timeout_secs` is
+  enforced with epoch interruption (10 ms granularity). Either traps the
+  guest without killing any OS thread.
+- **Memory**: `max_memory_mb` caps linear memory through a `StoreLimits`
+  resource limiter; `memory.grow` past the cap fails in the guest.
+
+`.wasm` binaries (e.g. built with `--target wasm32-wasip1`) and `.wat` text
+modules are both accepted. The runner is behind the default `wasm` cargo
+feature; `--no-default-features` builds a process-only scheduler.
+
+## DAG format
+
+```yaml
+name: etl
+max_active_tasks: 4          # per-run concurrency limit (default 16)
+defaults:                    # inherited unless a task overrides them
+  retries: 1
+  retry_delay_secs: 1
+  timeout_secs: 60
+
+tasks:
+  - id: extract
+    run:
+      type: process
+      command: [sh, -c, "echo extracting"]   # argv, no implicit shell
+      env: { REGION: eu }
+      cwd: work                               # relative to the YAML file
+
+  - id: transform
+    depends_on: [extract]
+    run:
+      type: wasm
+      module: transform.wasm                  # relative to the YAML file
+      args: [--verbose]
+      env: { STAGE: transform }
+      fuel: 10000000
+      max_memory_mb: 64
+      preopens:
+        - { host: data, guest: /data, read_only: true }
+```
+
+Every task also sees `SEWERS_RUN_ID`, `SEWERS_TASK_ID` and
+`SEWERS_TRY_NUMBER`. Combined stdout/stderr of each attempt goes to
+`<logs>/<run_id>/<task_id>/attempt-<n>.log`.
+
+## Usage
+
+```sh
+cargo run -- validate examples/etl/etl.yaml   # check + print execution order
+cargo run -- graph examples/etl/etl.yaml | dot -Tsvg > etl.svg
+cargo run -- run examples/etl/etl.yaml        # create a run and execute it
+cargo run -- status                           # list runs
+cargo run -- status <run_id>                  # task instances of one run
+cargo run -- resume <run_id>                  # continue after a crash / Ctrl-C
+```
+
+`--db` (default `sewers.redb`, env `SEWERS_DB`) and `--logs` (default `logs`,
+env `SEWERS_LOGS`) select where metadata and task logs live. `RUST_LOG`
+controls log verbosity.
+
+## Layout
+
+| Module | Responsibility |
+| --- | --- |
+| `src/dag.rs` | YAML schema, validation, petgraph DAG |
+| `src/state.rs` | Task/run state machines and legal transitions |
+| `src/store.rs` | redb-backed runs and task instances |
+| `src/runner/` | Process runner and wasmtime runner |
+| `src/scheduler.rs` | The event loop: readiness, concurrency, retries, recovery |
+| `src/main.rs` | CLI |
+
+## Not yet implemented
+
+- Cron/interval schedules (runs are triggered explicitly today).
+- Trigger rules other than "all upstreams succeeded".
+- Killing a process task's whole process group; only the direct child is
+  killed on timeout. After a `kill -9` of the scheduler itself, child
+  processes that were running are not reaped.
+- Multiple scheduler processes sharing one database (redb takes an exclusive
+  file lock; a Postgres/sqlx store would be the path there).

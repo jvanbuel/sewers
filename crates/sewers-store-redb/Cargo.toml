@@ -1,0 +1,21 @@
+[package]
+name = "sewers-store-redb"
+description = "Embedded redb MetadataStore for sewers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+chrono.workspace = true
+redb.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sewers-core = { path = "../sewers-core" }
+tokio = { workspace = true, features = ["rt"] }
+
+[dev-dependencies]
+sewers-core = { path = "../sewers-core", features = ["testing"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt", "macros"] }

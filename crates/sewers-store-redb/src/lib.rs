@@ -1,0 +1,382 @@
+//! Embedded [`MetadataStore`] backed by [redb](https://docs.rs/redb): a
+//! single file, ACID transactions, one writer process at a time (redb takes
+//! an exclusive file lock).
+//!
+//! redb is synchronous; each trait method runs its transaction on tokio's
+//! blocking pool, so it must be called from within a tokio runtime.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use chrono::Utc;
+use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use sewers_core::{
+    DagSpec, MetadataStore, RunRecord, RunState, StoreError, TaskInstance, TaskState,
+};
+
+/// run_id -> JSON [`RunRecord`]
+const RUNS: TableDefinition<&str, &str> = TableDefinition::new("runs");
+/// (run_id, task_id) -> JSON [`TaskInstance`]
+const TASKS: TableDefinition<(&str, &str), &str> = TableDefinition::new("task_instances");
+/// dag_hash -> JSON [`DagSpec`]
+const DAGS: TableDefinition<&str, &str> = TableDefinition::new("dag_snapshots");
+/// run_id -> () for every run that is not terminal yet
+const ACTIVE: TableDefinition<&str, ()> = TableDefinition::new("active_runs");
+
+macro_rules! db {
+    ($e:expr) => {
+        $e.map_err(|e| StoreError::backend(redb::Error::from(e)))
+    };
+}
+
+fn de<T: DeserializeOwned>(raw: &str) -> Result<T, StoreError> {
+    serde_json::from_str(raw).map_err(|e| StoreError::Corrupt(e.to_string()))
+}
+
+fn ser<T: Serialize + ?Sized>(value: &T) -> Result<String, StoreError> {
+    serde_json::to_string(value).map_err(|e| StoreError::Corrupt(e.to_string()))
+}
+
+/// Cheaply cloneable handle to a redb metadata database.
+#[derive(Clone)]
+pub struct RedbStore {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    db: Database,
+}
+
+impl RedbStore {
+    /// Opens (creating if needed) the database file at `path`.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let db = db!(Database::create(path))?;
+        // Create tables up front so read transactions never see them missing.
+        let txn = db!(db.begin_write())?;
+        db!(txn.open_table(RUNS))?;
+        db!(txn.open_table(TASKS))?;
+        db!(txn.open_table(DAGS))?;
+        db!(txn.open_table(ACTIVE))?;
+        db!(txn.commit())?;
+        Ok(Self {
+            inner: Arc::new(Inner { db }),
+        })
+    }
+
+    /// Number of distinct DAG snapshots stored.
+    pub fn snapshot_count(&self) -> Result<usize, StoreError> {
+        self.inner.snapshot_count()
+    }
+
+    async fn blocking<T, F>(&self, f: F) -> Result<T, StoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Inner) -> Result<T, StoreError> + Send + 'static,
+    {
+        let inner = self.inner.clone();
+        tokio::task::spawn_blocking(move || f(&inner))
+            .await
+            .map_err(StoreError::backend)?
+    }
+}
+
+impl MetadataStore for RedbStore {
+    async fn create_run(&self, run_id: &str, dag: &DagSpec) -> Result<RunRecord, StoreError> {
+        let (run_id, dag) = (run_id.to_owned(), dag.clone());
+        self.blocking(move |db| db.create_run(&run_id, &dag)).await
+    }
+
+    async fn get_run(&self, run_id: &str) -> Result<Option<RunRecord>, StoreError> {
+        let run_id = run_id.to_owned();
+        self.blocking(move |db| db.get_run(&run_id)).await
+    }
+
+    async fn list_runs(&self) -> Result<Vec<RunRecord>, StoreError> {
+        self.blocking(Inner::list_runs).await
+    }
+
+    async fn active_runs(&self) -> Result<Vec<RunRecord>, StoreError> {
+        self.blocking(Inner::active_runs).await
+    }
+
+    async fn dag_snapshot(&self, hash: &str) -> Result<Option<DagSpec>, StoreError> {
+        let hash = hash.to_owned();
+        self.blocking(move |db| db.dag_snapshot(&hash)).await
+    }
+
+    async fn task_instances(
+        &self,
+        run_id: &str,
+    ) -> Result<BTreeMap<String, TaskInstance>, StoreError> {
+        let run_id = run_id.to_owned();
+        self.blocking(move |db| db.task_instances(&run_id)).await
+    }
+
+    async fn commit_batch(
+        &self,
+        run_id: &str,
+        writes: Vec<(TaskState, TaskInstance)>,
+    ) -> Result<(), StoreError> {
+        let run_id = run_id.to_owned();
+        self.blocking(move |db| db.commit_batch(&run_id, &writes))
+            .await
+    }
+
+    async fn set_run_state(&self, run_id: &str, state: RunState) -> Result<RunRecord, StoreError> {
+        let run_id = run_id.to_owned();
+        self.blocking(move |db| db.set_run_state(&run_id, state))
+            .await
+    }
+}
+
+impl Inner {
+    /// Atomically records a new run of `dag` (state `running`) together with
+    /// a `pending` instance for each task, storing the DAG snapshot unless an
+    /// identical one already exists.
+    fn create_run(&self, run_id: &str, dag: &DagSpec) -> Result<RunRecord, StoreError> {
+        let run = RunRecord::new(run_id, dag);
+        let txn = db!(self.db.begin_write())?;
+        {
+            let mut runs = db!(txn.open_table(RUNS))?;
+            if db!(runs.get(run_id))?.is_some() {
+                return Err(StoreError::DuplicateRun(run_id.to_owned()));
+            }
+            db!(runs.insert(run_id, ser(&run)?.as_str()))?;
+            db!(db!(txn.open_table(ACTIVE))?.insert(run_id, ()))?;
+
+            let mut dags = db!(txn.open_table(DAGS))?;
+            if db!(dags.get(run.dag_hash.as_str()))?.is_none() {
+                db!(dags.insert(run.dag_hash.as_str(), ser(dag)?.as_str()))?;
+            }
+
+            let mut tasks = db!(txn.open_table(TASKS))?;
+            for task in &dag.tasks {
+                let ti = ser(&TaskInstance::new(&task.id))?;
+                db!(tasks.insert((run_id, task.id.as_str()), ti.as_str()))?;
+            }
+        }
+        db!(txn.commit())?;
+        Ok(run)
+    }
+
+    /// The DAG definition stored under `hash`.
+    fn dag_snapshot(&self, hash: &str) -> Result<Option<DagSpec>, StoreError> {
+        let txn = db!(self.db.begin_read())?;
+        let dags = db!(txn.open_table(DAGS))?;
+        let Some(raw) = db!(dags.get(hash))? else {
+            return Ok(None);
+        };
+        Ok(Some(de(raw.value())?))
+    }
+
+    /// Number of distinct DAG snapshots stored.
+    pub fn snapshot_count(&self) -> Result<usize, StoreError> {
+        let txn = db!(self.db.begin_read())?;
+        let dags = db!(txn.open_table(DAGS))?;
+        Ok(db!(dags.len())? as usize)
+    }
+
+    /// Runs that have not reached a terminal state, oldest first, read from
+    /// an index rather than by scanning every run.
+    fn active_runs(&self) -> Result<Vec<RunRecord>, StoreError> {
+        let txn = db!(self.db.begin_read())?;
+        let active = db!(txn.open_table(ACTIVE))?;
+        let runs = db!(txn.open_table(RUNS))?;
+        let mut out = Vec::new();
+        for entry in db!(active.iter())? {
+            let (run_id, _) = db!(entry)?;
+            if let Some(raw) = db!(runs.get(run_id.value()))? {
+                out.push(de::<RunRecord>(raw.value())?);
+            }
+        }
+        out.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        Ok(out)
+    }
+
+    fn get_run(&self, run_id: &str) -> Result<Option<RunRecord>, StoreError> {
+        let txn = db!(self.db.begin_read())?;
+        let runs = db!(txn.open_table(RUNS))?;
+        let Some(raw) = db!(runs.get(run_id))? else {
+            return Ok(None);
+        };
+        Ok(Some(de(raw.value())?))
+    }
+
+    /// All runs, oldest first.
+    fn list_runs(&self) -> Result<Vec<RunRecord>, StoreError> {
+        let txn = db!(self.db.begin_read())?;
+        let runs = db!(txn.open_table(RUNS))?;
+        let mut out = Vec::new();
+        for entry in db!(runs.iter())? {
+            let (_, raw) = db!(entry)?;
+            out.push(de::<RunRecord>(raw.value())?);
+        }
+        out.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        Ok(out)
+    }
+
+    fn set_run_state(&self, run_id: &str, state: RunState) -> Result<RunRecord, StoreError> {
+        let txn = db!(self.db.begin_write())?;
+        let record = {
+            let mut runs = db!(txn.open_table(RUNS))?;
+            let mut record: RunRecord = match db!(runs.get(run_id))? {
+                Some(raw) => de(raw.value())?,
+                None => return Err(StoreError::UnknownRun(run_id.to_owned())),
+            };
+            record.state = state;
+            record.ended_at = state.is_terminal().then(Utc::now);
+            db!(runs.insert(run_id, ser(&record)?.as_str()))?;
+            let mut active = db!(txn.open_table(ACTIVE))?;
+            if state.is_terminal() {
+                db!(active.remove(run_id))?;
+            } else {
+                db!(active.insert(run_id, ()))?;
+            }
+            record
+        };
+        db!(txn.commit())?;
+        Ok(record)
+    }
+
+    /// Task instances of a run, keyed by task id.
+    fn task_instances(&self, run_id: &str) -> Result<BTreeMap<String, TaskInstance>, StoreError> {
+        let txn = db!(self.db.begin_read())?;
+        let tasks = db!(txn.open_table(TASKS))?;
+        let mut out = BTreeMap::new();
+        for entry in db!(tasks.range((run_id, "")..))? {
+            let (key, raw) = db!(entry)?;
+            let (run, task) = key.value();
+            if run != run_id {
+                break;
+            }
+            out.insert(task.to_owned(), de(raw.value())?);
+        }
+        Ok(out)
+    }
+
+    /// Writes several task instances of one run in a single transaction.
+    ///
+    /// Each entry carries the state the caller believes is persisted; if any
+    /// differs (a lost update), nothing is written. Legality of the state
+    /// changes themselves is checked by the caller, step by step.
+    fn commit_batch(
+        &self,
+        run_id: &str,
+        writes: &[(TaskState, TaskInstance)],
+    ) -> Result<(), StoreError> {
+        let txn = db!(self.db.begin_write())?;
+        {
+            if db!(db!(txn.open_table(RUNS))?.get(run_id))?.is_none() {
+                return Err(StoreError::UnknownRun(run_id.to_owned()));
+            }
+            let mut tasks = db!(txn.open_table(TASKS))?;
+            for (expected, ti) in writes {
+                let key = (run_id, ti.task_id.as_str());
+                let actual = match db!(tasks.get(key))? {
+                    Some(raw) => de::<TaskInstance>(raw.value())?.state,
+                    None => {
+                        return Err(StoreError::UnknownTask {
+                            run: run_id.to_owned(),
+                            task: ti.task_id.clone(),
+                        });
+                    }
+                };
+                if actual != *expected {
+                    // Dropping the uncommitted transaction discards earlier writes.
+                    return Err(StoreError::Conflict {
+                        run: run_id.to_owned(),
+                        task: ti.task_id.clone(),
+                        expected: *expected,
+                        actual,
+                    });
+                }
+                db!(tasks.insert(key, ser(ti)?.as_str()))?;
+            }
+        }
+        db!(txn.commit())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use sewers_core::conformance::{self, two_task_dag};
+    use sewers_core::{Dag, RunnerRegistry};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn passes_the_store_conformance_suite() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = AtomicUsize::new(0);
+        conformance::run_all(|| {
+            let file = format!("{}.redb", n.fetch_add(1, Ordering::Relaxed));
+            RedbStore::open(dir.path().join(file)).unwrap()
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn persists_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("meta.redb");
+        {
+            let store = RedbStore::open(&path).unwrap();
+            store.create_run("r1", &two_task_dag("one")).await.unwrap();
+            let mut a = TaskInstance::new("a");
+            a.state = TaskState::Queued;
+            store
+                .commit_batch("r1", vec![(TaskState::Pending, a)])
+                .await
+                .unwrap();
+        }
+        let store = RedbStore::open(&path).unwrap();
+        let tis = store.task_instances("r1").await.unwrap();
+        assert_eq!(tis["a"].state, TaskState::Queued);
+        assert_eq!(tis["b"].state, TaskState::Pending);
+        let run = store.get_run("r1").await.unwrap().unwrap();
+        assert_eq!(
+            store.dag_snapshot(&run.dag_hash).await.unwrap(),
+            Some(two_task_dag("one"))
+        );
+    }
+
+    #[tokio::test]
+    async fn stores_each_snapshot_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RedbStore::open(dir.path().join("m.redb")).unwrap();
+        store.create_run("r1", &two_task_dag("one")).await.unwrap();
+        store.create_run("r2", &two_task_dag("one")).await.unwrap();
+        assert_eq!(store.snapshot_count().unwrap(), 1);
+        store.create_run("r3", &two_task_dag("two")).await.unwrap();
+        assert_eq!(store.snapshot_count().unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn run_records_stay_small_for_big_dags() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RedbStore::open(dir.path().join("m.redb")).unwrap();
+        let mut yaml = String::from("name: big\ntasks:\n");
+        for i in 0..5_000 {
+            yaml += &format!("  - {{ id: t{i}, run: {{ type: empty }} }}\n");
+        }
+        let big = Dag::from_yaml_str(&yaml, Path::new("/"), &RunnerRegistry::new())
+            .unwrap()
+            .spec()
+            .clone();
+        store.create_run("r1", &big).await.unwrap();
+
+        let txn = store.inner.db.begin_read().unwrap();
+        let runs = txn.open_table(RUNS).unwrap();
+        let raw = runs.get("r1").unwrap().unwrap();
+        assert!(
+            raw.value().len() < 512,
+            "run record is {} bytes",
+            raw.value().len()
+        );
+    }
+}

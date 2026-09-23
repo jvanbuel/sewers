@@ -44,11 +44,11 @@ impl Daemon {
 
         // With the store's file lock held, any `running` run is orphaned.
         let store = self.sched.store().clone();
-        let leftovers = tokio::task::spawn_blocking(move || store.list_runs()).await??;
-        for run in leftovers.into_iter().filter(|r| !r.state.is_terminal()) {
+        let leftovers = tokio::task::spawn_blocking(move || store.active_runs()).await??;
+        for run in leftovers {
             tracing::info!(run = %run.run_id, "resuming unfinished run");
-            active.insert(run.dag.name.clone());
-            self.spawn_driver(&mut drivers, run.dag.name, run.run_id);
+            active.insert(run.dag_name.clone());
+            self.spawn_driver(&mut drivers, run.dag_name, run.run_id);
         }
 
         let now = Utc::now();

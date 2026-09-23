@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::{Deserialize, Serialize};
 
 use crate::dag::DagSpec;
@@ -20,13 +20,19 @@ use crate::state::{RunState, TaskState};
 const RUNS: TableDefinition<&str, &str> = TableDefinition::new("runs");
 /// (run_id, task_id) -> JSON [`TaskInstance`]
 const TASKS: TableDefinition<(&str, &str), &str> = TableDefinition::new("task_instances");
+/// dag_hash -> JSON [`DagSpec`]
+const DAGS: TableDefinition<&str, &str> = TableDefinition::new("dag_snapshots");
+/// run_id -> () for every run that is not terminal yet
+const ACTIVE: TableDefinition<&str, ()> = TableDefinition::new("active_runs");
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunRecord {
     pub run_id: String,
-    /// Snapshot of the definition this run executes, so a run can be resumed
-    /// even if the YAML on disk has since changed.
-    pub dag: DagSpec,
+    pub dag_name: String,
+    /// Content hash of the DAG snapshot this run executes (see
+    /// [`Store::dag_snapshot`]), so a run can be resumed even if the YAML on
+    /// disk has since changed. Identical definitions share one snapshot.
+    pub dag_hash: String,
     pub state: RunState,
     pub created_at: DateTime<Utc>,
     pub ended_at: Option<DateTime<Utc>>,
@@ -92,6 +98,18 @@ macro_rules! db {
     };
 }
 
+/// Stable content hash of a DAG definition (SHA-256 of its JSON form).
+pub fn dag_hash(spec: &DagSpec) -> String {
+    use sha2::{Digest, Sha256};
+    // Field order is fixed by the struct definitions and maps are BTreeMaps,
+    // so the JSON form is canonical.
+    let json = serde_json::to_vec(spec).expect("DagSpec always serialises");
+    Sha256::digest(&json)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 /// Cheaply cloneable handle to the metadata database.
 #[derive(Clone)]
 pub struct Store {
@@ -105,27 +123,80 @@ impl Store {
         let txn = db!(db.begin_write())?;
         db!(txn.open_table(RUNS))?;
         db!(txn.open_table(TASKS))?;
+        db!(txn.open_table(DAGS))?;
+        db!(txn.open_table(ACTIVE))?;
         db!(txn.commit())?;
         Ok(Self { db: Arc::new(db) })
     }
 
-    /// Atomically records a new run together with a `pending` instance for
-    /// each of its tasks.
-    pub fn create_run(&self, run: &RunRecord) -> Result<(), StoreError> {
+    /// Atomically records a new run of `dag` (state `running`) together with
+    /// a `pending` instance for each task, storing the DAG snapshot unless an
+    /// identical one already exists.
+    pub fn create_run(&self, run_id: &str, dag: &DagSpec) -> Result<RunRecord, StoreError> {
+        let run = RunRecord {
+            run_id: run_id.to_owned(),
+            dag_name: dag.name.clone(),
+            dag_hash: dag_hash(dag),
+            state: RunState::Running,
+            created_at: Utc::now(),
+            ended_at: None,
+        };
         let txn = db!(self.db.begin_write())?;
         {
             let mut runs = db!(txn.open_table(RUNS))?;
-            if db!(runs.get(run.run_id.as_str()))?.is_some() {
-                return Err(StoreError::DuplicateRun(run.run_id.clone()));
+            if db!(runs.get(run_id))?.is_some() {
+                return Err(StoreError::DuplicateRun(run_id.to_owned()));
             }
-            db!(runs.insert(run.run_id.as_str(), serde_json::to_string(run)?.as_str()))?;
+            db!(runs.insert(run_id, serde_json::to_string(&run)?.as_str()))?;
+            db!(db!(txn.open_table(ACTIVE))?.insert(run_id, ()))?;
+
+            let mut dags = db!(txn.open_table(DAGS))?;
+            if db!(dags.get(run.dag_hash.as_str()))?.is_none() {
+                db!(dags.insert(run.dag_hash.as_str(), serde_json::to_string(dag)?.as_str()))?;
+            }
+
             let mut tasks = db!(txn.open_table(TASKS))?;
-            for task in &run.dag.tasks {
+            for task in &dag.tasks {
                 let ti = serde_json::to_string(&TaskInstance::new(&task.id))?;
-                db!(tasks.insert((run.run_id.as_str(), task.id.as_str()), ti.as_str()))?;
+                db!(tasks.insert((run_id, task.id.as_str()), ti.as_str()))?;
             }
         }
-        db!(txn.commit())
+        db!(txn.commit())?;
+        Ok(run)
+    }
+
+    /// The DAG definition stored under `hash`.
+    pub fn dag_snapshot(&self, hash: &str) -> Result<Option<DagSpec>, StoreError> {
+        let txn = db!(self.db.begin_read())?;
+        let dags = db!(txn.open_table(DAGS))?;
+        let Some(raw) = db!(dags.get(hash))? else {
+            return Ok(None);
+        };
+        Ok(Some(serde_json::from_str(raw.value())?))
+    }
+
+    /// Number of distinct DAG snapshots stored.
+    pub fn snapshot_count(&self) -> Result<usize, StoreError> {
+        let txn = db!(self.db.begin_read())?;
+        let dags = db!(txn.open_table(DAGS))?;
+        Ok(db!(dags.len())? as usize)
+    }
+
+    /// Runs that have not reached a terminal state, oldest first, read from
+    /// an index rather than by scanning every run.
+    pub fn active_runs(&self) -> Result<Vec<RunRecord>, StoreError> {
+        let txn = db!(self.db.begin_read())?;
+        let active = db!(txn.open_table(ACTIVE))?;
+        let runs = db!(txn.open_table(RUNS))?;
+        let mut out = Vec::new();
+        for entry in db!(active.iter())? {
+            let (run_id, _) = db!(entry)?;
+            if let Some(raw) = db!(runs.get(run_id.value()))? {
+                out.push(serde_json::from_str::<RunRecord>(raw.value())?);
+            }
+        }
+        out.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        Ok(out)
     }
 
     pub fn get_run(&self, run_id: &str) -> Result<Option<RunRecord>, StoreError> {
@@ -161,6 +232,12 @@ impl Store {
             record.state = state;
             record.ended_at = state.is_terminal().then(Utc::now);
             db!(runs.insert(run_id, serde_json::to_string(&record)?.as_str()))?;
+            let mut active = db!(txn.open_table(ACTIVE))?;
+            if state.is_terminal() {
+                db!(active.remove(run_id))?;
+            } else {
+                db!(active.insert(run_id, ()))?;
+            }
             record
         };
         db!(txn.commit())?;
@@ -286,23 +363,13 @@ tasks:
         .clone()
     }
 
-    fn record(run_id: &str, dag: DagSpec) -> RunRecord {
-        RunRecord {
-            run_id: run_id.into(),
-            dag,
-            state: RunState::Running,
-            created_at: Utc::now(),
-            ended_at: None,
-        }
-    }
-
     #[test]
     fn persists_across_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("meta.redb");
         {
             let store = Store::open(&path).unwrap();
-            store.create_run(&record("r1", spec("one"))).unwrap();
+            store.create_run("r1", &spec("one")).unwrap();
             store
                 .transition("r1", "a", TaskState::Queued, |_| {})
                 .unwrap();
@@ -315,14 +382,14 @@ tasks:
         assert_eq!(tis["a"].state, TaskState::Running);
         assert_eq!(tis["a"].try_number, 1);
         assert_eq!(tis["b"].state, TaskState::Pending);
-        assert_eq!(store.get_run("r1").unwrap().unwrap().dag.name, "one");
+        assert_eq!(store.get_run("r1").unwrap().unwrap().dag_name, "one");
     }
 
     #[test]
     fn rejects_illegal_transitions_without_writing() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("m.redb")).unwrap();
-        store.create_run(&record("r1", spec("one"))).unwrap();
+        store.create_run("r1", &spec("one")).unwrap();
         let err = store
             .transition("r1", "a", TaskState::Success, |ti| ti.try_number = 9)
             .unwrap_err();
@@ -336,8 +403,8 @@ tasks:
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("m.redb")).unwrap();
         // "r1" is a prefix of "r10"; range scans must not bleed across runs.
-        store.create_run(&record("r1", spec("one"))).unwrap();
-        store.create_run(&record("r10", spec("ten"))).unwrap();
+        store.create_run("r1", &spec("one")).unwrap();
+        store.create_run("r10", &spec("ten")).unwrap();
         store
             .transition("r10", "a", TaskState::Queued, |_| {})
             .unwrap();
@@ -347,7 +414,7 @@ tasks:
         );
         assert_eq!(store.task_instances("r10").unwrap().len(), 2);
         assert!(matches!(
-            store.create_run(&record("r1", spec("one"))),
+            store.create_run("r1", &spec("one")),
             Err(StoreError::DuplicateRun(_))
         ));
         let finished = store.set_run_state("r1", RunState::Success).unwrap();
@@ -359,7 +426,7 @@ tasks:
     fn commit_batch_writes_all_or_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("m.redb")).unwrap();
-        store.create_run(&record("r1", spec("one"))).unwrap();
+        store.create_run("r1", &spec("one")).unwrap();
 
         let mut a = TaskInstance::new("a");
         a.state = TaskState::Running;
@@ -401,5 +468,63 @@ tasks:
             store.commit_batch("r1", &[(TaskState::Pending, unknown)]),
             Err(StoreError::UnknownTask { .. })
         ));
+    }
+
+    #[test]
+    fn identical_dags_share_one_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("m.redb")).unwrap();
+        let r1 = store.create_run("r1", &spec("one")).unwrap();
+        let r2 = store.create_run("r2", &spec("one")).unwrap();
+        assert_eq!(r1.dag_hash, r2.dag_hash);
+        assert_eq!(r1.dag_hash, dag_hash(&spec("one")));
+        assert_eq!(store.snapshot_count().unwrap(), 1);
+
+        let r3 = store.create_run("r3", &spec("other")).unwrap();
+        assert_ne!(r3.dag_hash, r1.dag_hash);
+        assert_eq!(store.snapshot_count().unwrap(), 2);
+        assert_eq!(
+            store.dag_snapshot(&r1.dag_hash).unwrap().unwrap(),
+            spec("one")
+        );
+        assert_eq!(store.dag_snapshot("nope").unwrap(), None);
+        assert_eq!(store.get_run("r2").unwrap().unwrap(), r2);
+    }
+
+    #[test]
+    fn run_records_stay_small_for_big_dags() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("m.redb")).unwrap();
+        let mut yaml = String::from("name: big\ntasks:\n");
+        for i in 0..5_000 {
+            yaml += &format!("  - {{ id: t{i}, run: {{ type: empty }} }}\n");
+        }
+        let big = Dag::from_yaml_str(&yaml, Path::new("/"))
+            .unwrap()
+            .spec()
+            .clone();
+        store.create_run("r1", &big).unwrap();
+
+        let txn = store.db.begin_read().unwrap();
+        let runs = txn.open_table(RUNS).unwrap();
+        let raw = runs.get("r1").unwrap().unwrap();
+        assert!(
+            raw.value().len() < 512,
+            "run record is {} bytes",
+            raw.value().len()
+        );
+    }
+
+    #[test]
+    fn active_runs_are_indexed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("m.redb")).unwrap();
+        store.create_run("r1", &spec("one")).unwrap();
+        store.create_run("r2", &spec("one")).unwrap();
+        let ids = |runs: Vec<RunRecord>| runs.into_iter().map(|r| r.run_id).collect::<Vec<_>>();
+        assert_eq!(ids(store.active_runs().unwrap()), ["r1", "r2"]);
+        store.set_run_state("r1", RunState::Success).unwrap();
+        assert_eq!(ids(store.active_runs().unwrap()), ["r2"]);
+        assert_eq!(store.list_runs().unwrap().len(), 2);
     }
 }

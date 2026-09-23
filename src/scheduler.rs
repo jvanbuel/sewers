@@ -17,7 +17,7 @@ use tokio::sync::mpsc;
 use crate::dag::Dag;
 use crate::runner::{Runners, TaskContext, TaskOutcome};
 use crate::state::{RunState, TaskState};
-use crate::store::{RunRecord, Store, StoreError, TaskInstance};
+use crate::store::{Store, StoreError, TaskInstance};
 use crate::trigger::{Readiness, UpstreamCounts};
 
 #[derive(Debug)]
@@ -63,16 +63,13 @@ impl Scheduler {
 
     /// Records a new run of `dag` (all tasks `pending`) and returns its id.
     pub async fn create_run(&self, dag: &Dag) -> anyhow::Result<String> {
-        let now = Utc::now();
-        let run_id = format!("{}__{}", dag.name(), now.format("%Y%m%dT%H%M%S%.6fZ"));
-        let record = RunRecord {
-            run_id: run_id.clone(),
-            dag: dag.spec().clone(),
-            state: RunState::Running,
-            created_at: now,
-            ended_at: None,
-        };
-        self.blocking(move |s| s.create_run(&record)).await?;
+        let run_id = format!(
+            "{}__{}",
+            dag.name(),
+            Utc::now().format("%Y%m%dT%H%M%S%.6fZ")
+        );
+        let (id, spec) = (run_id.clone(), dag.spec().clone());
+        self.blocking(move |s| s.create_run(&id, &spec)).await?;
         Ok(run_id)
     }
 
@@ -96,7 +93,12 @@ impl Scheduler {
                 stats: RunStats::default(),
             });
         }
-        let dag = Dag::from_spec(record.dag).context("stored DAG snapshot is invalid")?;
+        let hash = record.dag_hash.clone();
+        let spec = self
+            .blocking(move |s| s.dag_snapshot(&hash))
+            .await?
+            .with_context(|| format!("DAG snapshot {} is missing", record.dag_hash))?;
+        let dag = Dag::from_spec(spec).context("stored DAG snapshot is invalid")?;
         let id = run_id.to_owned();
         let instances = self.blocking(move |s| s.task_instances(&id)).await?;
 

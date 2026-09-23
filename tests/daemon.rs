@@ -51,7 +51,7 @@ impl Env {
             .list_runs()
             .unwrap()
             .into_iter()
-            .filter(|r| r.dag.name == dag)
+            .filter(|r| r.dag_name == dag)
             .collect()
     }
 }

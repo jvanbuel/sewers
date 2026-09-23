@@ -138,7 +138,10 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     let run = store
                         .get_run(&run_id)?
                         .with_context(|| format!("run `{run_id}` not found"))?;
-                    let dag = Dag::from_spec(run.dag)?;
+                    let spec = store
+                        .dag_snapshot(&run.dag_hash)?
+                        .with_context(|| format!("DAG snapshot {} is missing", run.dag_hash))?;
+                    let dag = Dag::from_spec(spec)?;
                     let tis = store.task_instances(&run_id)?;
                     println!("run {run_id}: {}", run.state);
                     for task in dag.topological_order() {

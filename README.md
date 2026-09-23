@@ -144,8 +144,7 @@ controls log verbosity.
 
 - Cron/interval schedules (runs are triggered explicitly today).
 - Trigger rules other than "all upstreams succeeded".
-- Killing a process task's whole process group; only the direct child is
-  killed on timeout. After a `kill -9` of the scheduler itself, child
-  processes that were running are not reaped.
+- After a `kill -9` of the scheduler itself, task processes that were
+  running are not killed (timeouts and Ctrl-C do kill the whole process group).
 - Multiple scheduler processes sharing one database (redb takes an exclusive
   file lock; a Postgres/sqlx store would be the path there).

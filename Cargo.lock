@@ -1583,6 +1583,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "clap",
+ "libc",
  "petgraph 0.8.3",
  "redb",
  "serde",

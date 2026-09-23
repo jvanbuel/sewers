@@ -7,6 +7,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
+use chrono::{DateTime, Utc};
+use croner::Cron;
 use petgraph::Direction;
 use petgraph::algo::toposort;
 use petgraph::dot::{Config, Dot};
@@ -30,6 +32,9 @@ pub struct DagSpec {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// Cron expression (UTC) for `sewers serve`; 5 fields, or 6 with seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<String>,
     /// Upper bound on the number of tasks of a single run executing at once.
     #[serde(default = "default_max_active_tasks")]
     pub max_active_tasks: usize,
@@ -158,6 +163,8 @@ pub enum DagError {
     Cycle(String),
     #[error("task `{0}` has an empty process command")]
     EmptyCommand(String),
+    #[error("invalid schedule `{schedule}`: {reason}")]
+    InvalidSchedule { schedule: String, reason: String },
 }
 
 /// A validated DAG.
@@ -168,6 +175,7 @@ pub struct Dag {
     graph: DiGraph<usize, ()>,
     index: HashMap<String, NodeIndex>,
     topo: Vec<NodeIndex>,
+    cron: Option<Cron>,
 }
 
 impl Dag {
@@ -204,6 +212,16 @@ impl Dag {
         if spec.max_active_tasks == 0 {
             return Err(DagError::ZeroConcurrency);
         }
+        let cron = spec
+            .schedule
+            .as_deref()
+            .map(|expr| {
+                expr.parse::<Cron>().map_err(|e| DagError::InvalidSchedule {
+                    schedule: expr.to_owned(),
+                    reason: e.to_string(),
+                })
+            })
+            .transpose()?;
 
         let mut graph = DiGraph::with_capacity(spec.tasks.len(), spec.tasks.len());
         let mut index = HashMap::with_capacity(spec.tasks.len());
@@ -247,11 +265,17 @@ impl Dag {
             graph,
             index,
             topo,
+            cron,
         })
     }
 
     pub fn name(&self) -> &str {
         &self.spec.name
+    }
+
+    /// First scheduled time strictly after `t`, or `None` for unscheduled DAGs.
+    pub fn next_fire_after(&self, t: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        self.cron.as_ref()?.find_next_occurrence(&t, false).ok()
     }
 
     pub fn spec(&self) -> &DagSpec {
@@ -522,5 +546,45 @@ tasks:
 "#,
         );
         assert!(matches!(bad, Err(DagError::Yaml(_))));
+    }
+
+    fn scheduled(schedule: &str) -> Result<Dag, DagError> {
+        parse(&format!(
+            "name: s\nschedule: \"{schedule}\"\ntasks:\n  - {{ id: a, run: {{ type: process, command: [\"true\"] }} }}\n"
+        ))
+    }
+
+    fn utc(s: &str) -> DateTime<Utc> {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn computes_next_fire_times() {
+        let daily = scheduled("0 0 * * *").unwrap();
+        assert_eq!(
+            daily.next_fire_after(utc("2026-01-01T12:00:00Z")),
+            Some(utc("2026-01-02T00:00:00Z"))
+        );
+        // Strictly after: firing exactly on a boundary moves to the next one.
+        assert_eq!(
+            daily.next_fire_after(utc("2026-01-02T00:00:00Z")),
+            Some(utc("2026-01-03T00:00:00Z"))
+        );
+        let every_10s = scheduled("*/10 * * * * *").unwrap();
+        assert_eq!(
+            every_10s.next_fire_after(utc("2026-01-01T12:00:05Z")),
+            Some(utc("2026-01-01T12:00:10Z"))
+        );
+        assert_eq!(parse(DIAMOND).unwrap().next_fire_after(Utc::now()), None);
+    }
+
+    #[test]
+    fn rejects_invalid_schedules() {
+        for bad in ["every day", "61 * * * *", ""] {
+            assert!(
+                matches!(scheduled(bad), Err(DagError::InvalidSchedule { .. })),
+                "{bad:?} was accepted"
+            );
+        }
     }
 }

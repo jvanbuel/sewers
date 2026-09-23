@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use clap::{Parser, Subcommand};
+use sewers::daemon::Daemon;
 use sewers::runner::Runners;
 use sewers::{Dag, RunState, Scheduler, Store};
 use tracing_subscriber::EnvFilter;
@@ -30,6 +31,9 @@ enum Command {
     Graph { dag: PathBuf },
     /// Create a new run of a DAG and execute it to completion.
     Run { dag: PathBuf },
+    /// Fire runs of the given DAGs on their `schedule` until Ctrl-C, and
+    /// resume any unfinished runs in the database.
+    Serve { dags: Vec<PathBuf> },
     /// Continue a run that was interrupted (e.g. by a crash or Ctrl-C).
     Resume { run_id: String },
     /// List runs, or show the task instances of one run.
@@ -69,6 +73,12 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Command::Validate { dag } => {
             let dag = Dag::from_yaml_file(&dag)?;
             println!("DAG `{}` is valid ({} tasks)", dag.name(), dag.len());
+            if let Some(schedule) = &dag.spec().schedule {
+                println!("schedule: {schedule} (UTC)");
+                if let Some(next) = dag.next_fire_after(chrono::Utc::now()) {
+                    println!("next run: {next}");
+                }
+            }
             for (i, task) in dag.topological_order().enumerate() {
                 let deps: Vec<_> = dag.upstream(task).collect();
                 if deps.is_empty() {
@@ -89,6 +99,23 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let run_id = sched.create_run(&dag).await?;
             println!("run {run_id}");
             drive(&sched, &run_id).await
+        }
+        Command::Serve { dags } => {
+            let dags = dags
+                .iter()
+                .map(|p| Dag::from_yaml_file(p).with_context(|| format!("{}", p.display())))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            for dag in dags.iter().filter(|d| d.spec().schedule.is_none()) {
+                tracing::warn!(dag = %dag.name(), "no schedule; it will never fire");
+            }
+            let daemon = Daemon::new(scheduler(&cli.db, &cli.logs)?, dags)?;
+            daemon
+                .run(async {
+                    let _ = tokio::signal::ctrl_c().await;
+                    eprintln!("shutting down; unfinished runs resume on next start");
+                })
+                .await?;
+            Ok(ExitCode::SUCCESS)
         }
         Command::Resume { run_id } => {
             let sched = scheduler(&cli.db, &cli.logs)?;

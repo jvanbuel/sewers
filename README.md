@@ -84,6 +84,7 @@ feature; `--no-default-features` builds a process-only scheduler.
 
 ```yaml
 name: etl
+schedule: "0 3 * * *"        # cron, UTC; 6 fields to include seconds (optional)
 max_active_tasks: 4          # per-run concurrency limit (default 16)
 defaults:                    # inherited unless a task overrides them
   retries: 1
@@ -143,7 +144,18 @@ cargo run -- run examples/etl/etl.yaml        # create a run and execute it
 cargo run -- status                           # list runs
 cargo run -- status <run_id>                  # task instances of one run
 cargo run -- resume <run_id>                  # continue after a crash / Ctrl-C
+cargo run -- serve dags/*.yaml                # fire runs on each DAG's schedule
 ```
+
+### `serve`
+
+`serve` is event-driven like the run loop: it sleeps until the earliest cron
+fire time, a run finishing, or Ctrl-C. It keeps at most one active run per
+DAG (a tick that lands while the previous run is still going is skipped and
+logged) and does not catch up ticks missed while it was down. On start it
+resumes every unfinished run in the database. On Ctrl-C, in-flight runs stop
+where they are (process tasks' process groups are killed) and are resumed by
+the next `serve` or `resume`.
 
 `--db` (default `sewers.redb`, env `SEWERS_DB`) and `--logs` (default `logs`,
 env `SEWERS_LOGS`) select where metadata and task logs live. `RUST_LOG`
@@ -159,11 +171,13 @@ controls log verbosity.
 | `src/store.rs` | redb-backed runs and task instances |
 | `src/runner/` | Process runner and wasmtime runner |
 | `src/scheduler.rs` | The event loop: readiness, concurrency, retries, recovery |
+| `src/daemon.rs` | `serve`: cron schedules and resuming unfinished runs |
 | `src/main.rs` | CLI |
 
 ## Not yet implemented
 
-- Cron/interval schedules (runs are triggered explicitly today).
+- Backfill/catch-up of missed schedule ticks, and more than one concurrent
+  run per DAG under `serve`.
 - After a `kill -9` of the scheduler itself, task processes that were
   running are not killed (timeouts and Ctrl-C do kill the whole process group).
 - Multiple scheduler processes sharing one database (redb takes an exclusive

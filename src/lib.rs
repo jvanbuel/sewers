@@ -7,7 +7,9 @@
 //! * [`store`]: durable, transactional metadata in `redb`.
 //! * [`runner`]: process and (feature `wasm`) wasmtime task runners.
 //! * [`scheduler`]: the tokio event loop tying them together.
+//! * [`daemon`]: cron-scheduled runs for long-running deployments.
 
+pub mod daemon;
 pub mod dag;
 pub mod runner;
 pub mod scheduler;

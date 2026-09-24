@@ -296,15 +296,15 @@ async fn leases_are_exclusive_and_renewable(store: impl MetadataStore) {
 
 async fn expired_leases_can_be_taken_over(store: impl MetadataStore) {
     store.create_run("r1", &two_task_dag("one")).await.unwrap();
-    store
-        .acquire_lease("r1", "dead", Duration::from_millis(200))
-        .await
-        .unwrap();
+    // Long enough that a busy machine can't let it lapse before the next
+    // statement (200ms did on a CI runner).
+    let ttl = Duration::from_secs(1);
+    store.acquire_lease("r1", "dead", ttl).await.unwrap();
     assert!(matches!(
         store.acquire_lease("r1", "b", LONG).await,
         Err(StoreError::LeaseHeld { .. })
     ));
-    std::thread::sleep(Duration::from_millis(400));
+    std::thread::sleep(ttl + Duration::from_millis(500));
     let taken = store.acquire_lease("r1", "b", LONG).await.unwrap();
     assert_eq!(taken.owner, "b");
     // The old holder's renewal now fails: it has lost the run.

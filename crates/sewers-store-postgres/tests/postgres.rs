@@ -1,0 +1,237 @@
+//! Runs against a real server named by `SEWERS_TEST_POSTGRES_URL`, e.g.
+//! `postgresql://postgres@127.0.0.1:5432/sewers_test`. Every store gets its
+//! own schema, dropped at the end of the test. Without the variable the
+//! tests print a notice and pass, so `cargo test --workspace` works offline;
+//! CI sets it.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use sewers_core::conformance::{self, two_task_dag};
+use sewers_core::{
+    Dag, MetadataStore, RunState, RunnerRegistry, StoreError, TaskInstance, TaskState,
+};
+use sewers_store_postgres::PgStore;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::{AssertSqlSafe, PgPool};
+
+/// Hands out stores in fresh schemas and drops them all on `cleanup`.
+struct TestDb {
+    admin: PgPool,
+    base: PgConnectOptions,
+    prefix: String,
+    next: AtomicUsize,
+}
+
+impl TestDb {
+    async fn new() -> Option<Self> {
+        let Ok(url) = std::env::var("SEWERS_TEST_POSTGRES_URL") else {
+            eprintln!("skipping: SEWERS_TEST_POSTGRES_URL is not set");
+            return None;
+        };
+        let base: PgConnectOptions = url.parse().expect("valid SEWERS_TEST_POSTGRES_URL");
+        let admin = PgPoolOptions::new()
+            .max_connections(2)
+            .connect_with(base.clone())
+            .await
+            .expect("cannot connect to SEWERS_TEST_POSTGRES_URL");
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        Some(Self {
+            admin,
+            base,
+            prefix: format!("sewers_t{}_{nanos}", std::process::id()),
+            next: AtomicUsize::new(0),
+        })
+    }
+
+    /// A new, empty schema.
+    async fn schema(&self) -> String {
+        let schema = format!(
+            "{}_{}",
+            self.prefix,
+            self.next.fetch_add(1, Ordering::Relaxed)
+        );
+        sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+            .execute(&self.admin)
+            .await
+            .unwrap();
+        schema
+    }
+
+    /// A pool whose connections use `schema`.
+    async fn pool(&self, schema: &str) -> PgPool {
+        PgPoolOptions::new()
+            .max_connections(4)
+            .connect_with(self.base.clone().options([("search_path", schema)]))
+            .await
+            .unwrap()
+    }
+
+    async fn store(&self) -> PgStore {
+        let schema = self.schema().await;
+        PgStore::from_pool(self.pool(&schema).await).await.unwrap()
+    }
+
+    async fn cleanup(self) {
+        let schemas: Vec<String> =
+            sqlx::query_scalar("SELECT nspname FROM pg_namespace WHERE starts_with(nspname, $1)")
+                .bind(&self.prefix)
+                .fetch_all(&self.admin)
+                .await
+                .unwrap();
+        for schema in schemas {
+            sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+                .execute(&self.admin)
+                .await
+                .unwrap();
+        }
+    }
+}
+
+fn with_state(task: &str, state: TaskState, try_number: u32) -> TaskInstance {
+    let mut ti = TaskInstance::new(task);
+    ti.state = state;
+    ti.try_number = try_number;
+    ti
+}
+
+#[tokio::test]
+async fn passes_the_store_conformance_suite() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    conformance::run_all(|| db.store()).await;
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn migrations_are_idempotent_and_data_survives_reconnect() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let schema = db.schema().await;
+    let run = {
+        let store = PgStore::from_pool(db.pool(&schema).await).await.unwrap();
+        let run = store.create_run("r1", &two_task_dag("one")).await.unwrap();
+        let mut a = with_state("a", TaskState::Running, 1);
+        a.started_at = Some(chrono::Utc::now());
+        a.log_path = Some("/logs/r1/a/attempt-1.log".into());
+        a.last_error = Some("previous attempt failed".into());
+        store
+            .commit_batch("r1", vec![(TaskState::Pending, a)])
+            .await
+            .unwrap();
+        store.pool().close().await;
+        run
+    };
+
+    // A second "process": new pool, migrations run again (no-op).
+    let store = PgStore::from_pool(db.pool(&schema).await).await.unwrap();
+    assert_eq!(store.get_run("r1").await.unwrap(), Some(run.clone()));
+    let a = &store.task_instances("r1").await.unwrap()["a"];
+    assert_eq!((a.state, a.try_number), (TaskState::Running, 1));
+    assert!(a.started_at.is_some());
+    assert_eq!(
+        a.log_path.as_deref(),
+        Some("/logs/r1/a/attempt-1.log".as_ref())
+    );
+    assert_eq!(a.last_error.as_deref(), Some("previous attempt failed"));
+    assert_eq!(
+        store.dag_snapshot(&run.dag_hash).await.unwrap(),
+        Some(two_task_dag("one"))
+    );
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn concurrent_writers_conflict_instead_of_overwriting() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let schema = db.schema().await;
+    // Two independent handles, as two scheduler processes would have.
+    let first = PgStore::from_pool(db.pool(&schema).await).await.unwrap();
+    let second = PgStore::from_pool(db.pool(&schema).await).await.unwrap();
+    first.create_run("r1", &two_task_dag("one")).await.unwrap();
+
+    for round in 0..20u32 {
+        // Both believe `b` is where the last round left it and try to start it.
+        let expected = if round == 0 {
+            TaskState::Pending
+        } else {
+            TaskState::Queued
+        };
+        let (x, y) = tokio::join!(
+            first.commit_batch(
+                "r1",
+                vec![(expected, with_state("b", TaskState::Running, 1))]
+            ),
+            second.commit_batch(
+                "r1",
+                vec![(expected, with_state("b", TaskState::Running, 2))]
+            ),
+        );
+        let winners = [&x, &y].iter().filter(|r| r.is_ok()).count();
+        assert_eq!(winners, 1, "round {round}: {x:?} / {y:?}");
+        let loser = if x.is_ok() { y } else { x };
+        assert!(
+            matches!(
+                loser,
+                Err(StoreError::Conflict {
+                    actual: TaskState::Running,
+                    ..
+                })
+            ),
+            "round {round}: {loser:?}"
+        );
+        // Reset for the next round.
+        first
+            .commit_batch(
+                "r1",
+                vec![(TaskState::Running, with_state("b", TaskState::Queued, 0))],
+            )
+            .await
+            .unwrap();
+    }
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn creates_large_runs_in_bulk() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let store = db.store().await;
+    let mut yaml = String::from("name: big\ntasks:\n");
+    for i in 0..5_000 {
+        yaml += &format!("  - {{ id: t{i}, run: {{ type: empty }} }}\n");
+    }
+    let big = Dag::from_yaml_str(&yaml, std::path::Path::new("/"), &RunnerRegistry::new())
+        .unwrap()
+        .spec()
+        .clone();
+    store.create_run("big", &big).await.unwrap();
+    let tis = store.task_instances("big").await.unwrap();
+    assert_eq!(tis.len(), 5_000);
+    assert!(tis.values().all(|ti| ti.state == TaskState::Pending));
+
+    // And a 5,000-row batch is one statement, all-or-nothing.
+    let writes: Vec<_> = (0..5_000)
+        .map(|i| {
+            (
+                TaskState::Pending,
+                with_state(&format!("t{i}"), TaskState::Queued, 0),
+            )
+        })
+        .collect();
+    store.commit_batch("big", writes).await.unwrap();
+    let tis = store.task_instances("big").await.unwrap();
+    assert!(tis.values().all(|ti| ti.state == TaskState::Queued));
+    assert_eq!(store.active_runs().await.unwrap().len(), 1);
+    store.set_run_state("big", RunState::Success).await.unwrap();
+    assert!(store.active_runs().await.unwrap().is_empty());
+    db.cleanup().await;
+}

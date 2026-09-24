@@ -4,11 +4,12 @@
 //! ```ignore
 //! #[tokio::test]
 //! async fn conforms() {
-//!     sewers_core::conformance::run_all(|| MyStore::open_temp()).await;
+//!     sewers_core::conformance::run_all(|| async { MyStore::open_temp().await }).await;
 //! }
 //! ```
 //!
-//! Each case gets a fresh store from the factory and panics on violation.
+//! Each case gets a fresh, empty store from the (async) factory and panics on
+//! violation.
 
 use std::path::Path;
 
@@ -18,16 +19,21 @@ use crate::state::{RunState, TaskState};
 use crate::store::{MetadataStore, RunRecord, StoreError, TaskInstance, dag_hash};
 
 /// Runs every conformance case, each against a fresh store from `fresh`.
-pub async fn run_all<S: MetadataStore>(mut fresh: impl FnMut() -> S) {
-    creates_and_reads_runs(fresh()).await;
-    rejects_duplicate_runs(fresh()).await;
-    identical_dags_share_one_snapshot(fresh()).await;
-    isolates_task_instances_per_run(fresh()).await;
-    commit_batch_writes_all_or_nothing(fresh()).await;
-    commit_batch_rejects_unknown_tasks(fresh()).await;
-    tracks_active_runs(fresh()).await;
-    lists_runs_oldest_first(fresh()).await;
-    unknown_runs_are_reported(fresh()).await;
+pub async fn run_all<S, F, Fut>(mut fresh: F)
+where
+    S: MetadataStore,
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = S>,
+{
+    creates_and_reads_runs(fresh().await).await;
+    rejects_duplicate_runs(fresh().await).await;
+    identical_dags_share_one_snapshot(fresh().await).await;
+    isolates_task_instances_per_run(fresh().await).await;
+    commit_batch_writes_all_or_nothing(fresh().await).await;
+    commit_batch_rejects_unknown_tasks(fresh().await).await;
+    tracks_active_runs(fresh().await).await;
+    lists_runs_oldest_first(fresh().await).await;
+    unknown_runs_are_reported(fresh().await).await;
 }
 
 /// A two-task DAG (`a` -> `b`) of `empty` tasks named `name`.

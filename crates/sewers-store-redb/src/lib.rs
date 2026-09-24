@@ -315,7 +315,8 @@ mod tests {
         let n = AtomicUsize::new(0);
         conformance::run_all(|| {
             let file = format!("{}.redb", n.fetch_add(1, Ordering::Relaxed));
-            RedbStore::open(dir.path().join(file)).unwrap()
+            let store = RedbStore::open(dir.path().join(file)).unwrap();
+            async { store }
         })
         .await;
     }

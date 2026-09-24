@@ -1,0 +1,330 @@
+//! PostgreSQL [`MetadataStore`] for sewers, on sqlx.
+//!
+//! The schema is created and upgraded by embedded migrations when the store
+//! is opened. `commit_batch` is a single statement that only updates rows
+//! still in their expected state, so concurrent writers to the same run
+//! get [`StoreError::Conflict`] instead of silently overwriting each other.
+//!
+//! Timestamps are stored with microsecond precision.
+
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, SubsecRound, Utc};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use sewers_core::{
+    DagSpec, MetadataStore, RunRecord, RunState, StoreError, TaskInstance, TaskState,
+};
+use sqlx::postgres::{PgPoolOptions, PgRow};
+use sqlx::types::Json;
+use sqlx::{PgPool, Row};
+
+static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+
+const RUN_COLUMNS: &str = "run_id, dag_name, dag_hash, state, created_at, ended_at";
+
+fn backend(e: impl std::error::Error + Send + Sync + 'static) -> StoreError {
+    StoreError::backend(e)
+}
+
+/// Postgres keeps microseconds; truncate up front so what we return is
+/// exactly what a later read returns.
+fn micros(t: DateTime<Utc>) -> DateTime<Utc> {
+    t.trunc_subsecs(6)
+}
+
+/// Enum -> its serde name (`"up_for_retry"`), the form stored in the tables.
+fn enum_name(value: impl Serialize) -> String {
+    match serde_json::to_value(value) {
+        Ok(serde_json::Value::String(s)) => s,
+        other => unreachable!("state enums serialise to strings, got {other:?}"),
+    }
+}
+
+fn parse_enum<T: DeserializeOwned>(name: String) -> Result<T, StoreError> {
+    serde_json::from_value(serde_json::Value::String(name))
+        .map_err(|e| StoreError::Corrupt(e.to_string()))
+}
+
+fn run_from_row(row: PgRow) -> Result<RunRecord, StoreError> {
+    Ok(RunRecord {
+        run_id: row.try_get("run_id").map_err(backend)?,
+        dag_name: row.try_get("dag_name").map_err(backend)?,
+        dag_hash: row.try_get("dag_hash").map_err(backend)?,
+        state: parse_enum(row.try_get("state").map_err(backend)?)?,
+        created_at: row.try_get("created_at").map_err(backend)?,
+        ended_at: row.try_get("ended_at").map_err(backend)?,
+    })
+}
+
+fn task_from_row(row: PgRow) -> Result<TaskInstance, StoreError> {
+    let try_number: i32 = row.try_get("try_number").map_err(backend)?;
+    Ok(TaskInstance {
+        task_id: row.try_get("task_id").map_err(backend)?,
+        state: parse_enum(row.try_get("state").map_err(backend)?)?,
+        try_number: u32::try_from(try_number).map_err(|e| StoreError::Corrupt(e.to_string()))?,
+        started_at: row.try_get("started_at").map_err(backend)?,
+        ended_at: row.try_get("ended_at").map_err(backend)?,
+        last_error: row.try_get("last_error").map_err(backend)?,
+        log_path: row
+            .try_get::<Option<String>, _>("log_path")
+            .map_err(backend)?
+            .map(Into::into),
+    })
+}
+
+/// Cheaply cloneable handle to a Postgres-backed metadata store.
+#[derive(Clone)]
+pub struct PgStore {
+    pool: PgPool,
+}
+
+impl PgStore {
+    /// Connects to `url` and applies pending migrations.
+    pub async fn connect(url: &str) -> Result<Self, StoreError> {
+        let pool = PgPoolOptions::new().connect(url).await.map_err(backend)?;
+        Self::from_pool(pool).await
+    }
+
+    /// Uses an existing pool (e.g. with custom options) and applies pending
+    /// migrations. Concurrent callers are serialised by sqlx's migration lock.
+    pub async fn from_pool(pool: PgPool) -> Result<Self, StoreError> {
+        MIGRATOR.run(&pool).await.map_err(backend)?;
+        Ok(Self { pool })
+    }
+
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+}
+
+impl MetadataStore for PgStore {
+    async fn create_run(&self, run_id: &str, dag: &DagSpec) -> Result<RunRecord, StoreError> {
+        let mut run = RunRecord::new(run_id, dag);
+        run.created_at = micros(run.created_at);
+        let task_ids: Vec<&str> = dag.tasks.iter().map(|t| t.id.as_str()).collect();
+
+        let mut tx = self.pool.begin().await.map_err(backend)?;
+        let inserted = sqlx::query(
+            "INSERT INTO runs (run_id, dag_name, dag_hash, state, created_at)
+             VALUES ($1, $2, $3, $4, $5) ON CONFLICT (run_id) DO NOTHING",
+        )
+        .bind(&run.run_id)
+        .bind(&run.dag_name)
+        .bind(&run.dag_hash)
+        .bind(enum_name(run.state))
+        .bind(run.created_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(backend)?;
+        if inserted.rows_affected() == 0 {
+            return Err(StoreError::DuplicateRun(run_id.to_owned()));
+        }
+        sqlx::query(
+            "INSERT INTO dag_snapshots (hash, spec) VALUES ($1, $2) ON CONFLICT (hash) DO NOTHING",
+        )
+        .bind(&run.dag_hash)
+        .bind(Json(dag))
+        .execute(&mut *tx)
+        .await
+        .map_err(backend)?;
+        sqlx::query(
+            "INSERT INTO task_instances (run_id, task_id, state, try_number)
+             SELECT $1, t, $3, 0 FROM unnest($2::text[]) AS t",
+        )
+        .bind(run_id)
+        .bind(&task_ids)
+        .bind(enum_name(TaskState::Pending))
+        .execute(&mut *tx)
+        .await
+        .map_err(backend)?;
+        tx.commit().await.map_err(backend)?;
+        Ok(run)
+    }
+
+    async fn get_run(&self, run_id: &str) -> Result<Option<RunRecord>, StoreError> {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {RUN_COLUMNS} FROM runs WHERE run_id = $1"
+        )))
+        .bind(run_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(backend)?
+        .map(run_from_row)
+        .transpose()
+    }
+
+    async fn list_runs(&self) -> Result<Vec<RunRecord>, StoreError> {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {RUN_COLUMNS} FROM runs ORDER BY created_at, run_id"
+        )))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(backend)?
+        .into_iter()
+        .map(run_from_row)
+        .collect()
+    }
+
+    async fn active_runs(&self) -> Result<Vec<RunRecord>, StoreError> {
+        // Matches the partial index `runs_active_idx`.
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {RUN_COLUMNS} FROM runs WHERE state = 'running' ORDER BY created_at, run_id"
+        )))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(backend)?
+        .into_iter()
+        .map(run_from_row)
+        .collect()
+    }
+
+    async fn dag_snapshot(&self, hash: &str) -> Result<Option<DagSpec>, StoreError> {
+        let spec: Option<Json<DagSpec>> =
+            sqlx::query_scalar("SELECT spec FROM dag_snapshots WHERE hash = $1")
+                .bind(hash)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(backend)?;
+        Ok(spec.map(|Json(spec)| spec))
+    }
+
+    async fn task_instances(
+        &self,
+        run_id: &str,
+    ) -> Result<BTreeMap<String, TaskInstance>, StoreError> {
+        sqlx::query(
+            "SELECT task_id, state, try_number, started_at, ended_at, last_error, log_path
+             FROM task_instances WHERE run_id = $1",
+        )
+        .bind(run_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(backend)?
+        .into_iter()
+        .map(|row| task_from_row(row).map(|ti| (ti.task_id.clone(), ti)))
+        .collect()
+    }
+
+    async fn commit_batch(
+        &self,
+        run_id: &str,
+        writes: Vec<(TaskState, TaskInstance)>,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await.map_err(backend)?;
+        let run_exists: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM runs WHERE run_id = $1)")
+                .bind(run_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(backend)?;
+        if !run_exists {
+            return Err(StoreError::UnknownRun(run_id.to_owned()));
+        }
+        if writes.is_empty() {
+            return Ok(());
+        }
+
+        let n = writes.len();
+        let (mut ids, mut expected, mut states, mut tries) = (
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+        );
+        let (mut started, mut ended, mut errors, mut logs) = (
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+        );
+        for (exp, ti) in &writes {
+            ids.push(ti.task_id.as_str());
+            expected.push(enum_name(exp));
+            states.push(enum_name(ti.state));
+            tries.push(
+                i32::try_from(ti.try_number).map_err(|e| StoreError::Corrupt(e.to_string()))?,
+            );
+            started.push(ti.started_at);
+            ended.push(ti.ended_at);
+            errors.push(ti.last_error.as_deref());
+            logs.push(
+                ti.log_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned()),
+            );
+        }
+
+        // One statement: only rows still in their expected state change. Under
+        // READ COMMITTED a concurrent writer blocks on the row lock, then
+        // re-checks `state` and updates nothing.
+        let updated: Vec<String> = sqlx::query_scalar(
+            "UPDATE task_instances AS t
+             SET state = w.state, try_number = w.try_number, started_at = w.started_at,
+                 ended_at = w.ended_at, last_error = w.last_error, log_path = w.log_path
+             FROM unnest($2::text[], $3::text[], $4::text[], $5::int4[],
+                         $6::timestamptz[], $7::timestamptz[], $8::text[], $9::text[])
+                  AS w(task_id, expected, state, try_number, started_at, ended_at, last_error, log_path)
+             WHERE t.run_id = $1 AND t.task_id = w.task_id AND t.state = w.expected
+             RETURNING t.task_id",
+        )
+        .bind(run_id)
+        .bind(&ids)
+        .bind(&expected)
+        .bind(&states)
+        .bind(&tries)
+        .bind(&started)
+        .bind(&ended)
+        .bind(&errors)
+        .bind(&logs)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(backend)?;
+
+        if updated.len() != n {
+            // Name the first write that didn't apply; the transaction is
+            // rolled back when `tx` drops.
+            let (exp, ti) = writes
+                .iter()
+                .find(|(_, ti)| !updated.contains(&ti.task_id))
+                .expect("fewer rows updated than written");
+            let actual: Option<String> = sqlx::query_scalar(
+                "SELECT state FROM task_instances WHERE run_id = $1 AND task_id = $2",
+            )
+            .bind(run_id)
+            .bind(&ti.task_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(backend)?;
+            return Err(match actual {
+                None => StoreError::UnknownTask {
+                    run: run_id.to_owned(),
+                    task: ti.task_id.clone(),
+                },
+                Some(actual) => StoreError::Conflict {
+                    run: run_id.to_owned(),
+                    task: ti.task_id.clone(),
+                    expected: *exp,
+                    actual: parse_enum(actual)?,
+                },
+            });
+        }
+        tx.commit().await.map_err(backend)
+    }
+
+    async fn set_run_state(&self, run_id: &str, state: RunState) -> Result<RunRecord, StoreError> {
+        let ended_at = state.is_terminal().then(|| micros(Utc::now()));
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE runs SET state = $2, ended_at = $3 WHERE run_id = $1 RETURNING {RUN_COLUMNS}"
+        )))
+        .bind(run_id)
+        .bind(enum_name(state))
+        .bind(ended_at)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(backend)?
+        .map(run_from_row)
+        .transpose()?
+        .ok_or_else(|| StoreError::UnknownRun(run_id.to_owned()))
+    }
+}

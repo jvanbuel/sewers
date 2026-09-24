@@ -151,6 +151,6 @@ mod tests {
 
     #[tokio::test]
     async fn passes_the_store_conformance_suite() {
-        crate::conformance::run_all(MemoryStore::new).await;
+        crate::conformance::run_all(|| async { MemoryStore::new() }).await;
     }
 }

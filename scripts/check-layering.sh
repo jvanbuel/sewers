@@ -18,7 +18,7 @@ forbid() {
 status=0
 forbid sewers-core 'tokio|redb|wasmtime|libc|clap' || status=1
 forbid sewers-scheduler 'redb|wasmtime|libc|clap' || status=1
-for runner in sewers-runner-process sewers-runner-wasm sewers-store-redb; do
+for runner in sewers-runner-process sewers-runner-wasm sewers-store-redb sewers-store-postgres; do
     forbid "$runner" 'sewers-scheduler|clap' || status=1
 done
 exit $status

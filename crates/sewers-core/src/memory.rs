@@ -37,7 +37,7 @@ impl MemoryStore {
 }
 
 fn oldest_first(mut runs: Vec<RunRecord>) -> Vec<RunRecord> {
-    runs.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    runs.sort_by_key(|r| r.created_at);
     runs
 }
 

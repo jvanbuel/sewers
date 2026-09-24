@@ -192,7 +192,7 @@ impl Inner {
                 out.push(de::<RunRecord>(raw.value())?);
             }
         }
-        out.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        out.sort_by_key(|r| r.created_at);
         Ok(out)
     }
 
@@ -214,7 +214,7 @@ impl Inner {
             let (_, raw) = db!(entry)?;
             out.push(de::<RunRecord>(raw.value())?);
         }
-        out.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        out.sort_by_key(|r| r.created_at);
         Ok(out)
     }
 

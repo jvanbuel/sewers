@@ -166,6 +166,25 @@ cargo run -p sewers -- resume <run_id>                  # continue after a crash
 cargo run -p sewers -- serve dags/*.yaml                # fire runs on each DAG's schedule
 ```
 
+### Several schedulers on one database
+
+With PostgreSQL (`--db postgres://…`) any number of `sewers serve` / `run` /
+`resume` processes can share one database:
+
+- **Run leases.** A scheduler drives a run only while it holds the run's
+  lease, renews it every third of `--lease-ttl` (default 30s, env
+  `SEWERS_LEASE_TTL`), and releases it when the run ends or `serve` shuts
+  down. Expiry is judged by the database's clock.
+- **Takeover.** Every lease TTL, each `serve` adopts unfinished runs whose
+  lease has expired (their scheduler died), and retries attempts that were
+  in flight.
+- **Schedules.** Scheduled runs are named after their tick
+  (`<dag>__<YYYYMMDDTHHMMSSZ>`), so a tick creates one run whichever daemon
+  fires first, and the one-active-run-per-DAG rule is checked against the
+  database.
+- **Losing a lease** (e.g. a long pause) makes a scheduler stop driving the
+  run and cancel its in-flight attempts.
+
 ### `serve`
 
 `serve` is event-driven like the run loop: it sleeps until the earliest cron
@@ -223,9 +242,7 @@ to `run()` for each attempt. A store implementation should pass
   run per DAG under `serve`.
 - After a `kill -9` of the scheduler itself, task processes that were
   running are not killed (timeouts and Ctrl-C do kill the whole process group).
-- Multiple scheduler processes against one database. With PostgreSQL the
-  store is shared and concurrent writes to a run are detected (a second
-  writer gets a conflict error instead of overwriting), but nothing stops
-  two schedulers from picking up the same unfinished run. That needs run
-  leases (an owner plus an expiry, renewed while driving) in
-  `MetadataStore` and the scheduler.
+- Fencing tokens for leases. A scheduler that loses its lease stops and
+  cancels its attempts, and stale writes are rejected by `commit_batch`'s
+  expected-state check, but an attempt that was already running when its
+  scheduler died can run again: tasks run at least once.

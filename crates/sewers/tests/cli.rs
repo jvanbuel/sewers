@@ -198,3 +198,151 @@ fn postgres_urls_need_the_postgres_feature() {
         "URL was treated as a file path"
     );
 }
+
+/// Waits for `path` to exist (a task's side effect), up to `secs`.
+#[cfg(all(unix, feature = "process"))]
+fn wait_for(path: &std::path::Path, secs: u64) {
+    for _ in 0..secs * 20 {
+        if path.exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("{} never appeared", path.display());
+}
+
+#[cfg(all(unix, any(feature = "process", feature = "postgres")))]
+fn interrupt(child: &std::process::Child) {
+    // SAFETY: plain syscall on our own child.
+    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
+}
+
+#[cfg(all(unix, feature = "process"))]
+#[test]
+fn serve_adopts_the_run_of_a_killed_scheduler() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("slow.yaml"),
+        "name: slow\ndefaults: { retries: 1 }\ntasks:\n  - { id: t, run: { type: process, cwd: ., command: [sh, -c, \"touch started.$SEWERS_TRY_NUMBER; sleep 2\"] } }\n",
+    )
+    .unwrap();
+
+    // A scheduler that dies (SIGKILL: no cleanup, lease left behind).
+    let mut first = sewers(dir.path())
+        .args(["--lease-ttl", "1", "run", "slow.yaml"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for(&dir.path().join("started.1"), 10);
+    first.kill().unwrap();
+    first.wait().unwrap();
+
+    // `serve` with no DAGs of its own adopts the orphan once the lease
+    // expires and retries the interrupted attempt.
+    let serve = sewers(dir.path())
+        .args(["--lease-ttl", "1", "serve"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for(&dir.path().join("started.2"), 10);
+    std::thread::sleep(Duration::from_millis(3000));
+    interrupt(&serve);
+    assert_eq!(serve.wait_with_output().unwrap().status.code(), Some(0));
+
+    let out = sewers(dir.path()).arg("status").output().unwrap();
+    let listing = String::from_utf8(out.stdout).unwrap();
+    let run_id = listing
+        .lines()
+        .last()
+        .unwrap()
+        .split_whitespace()
+        .last()
+        .unwrap()
+        .to_owned();
+    assert!(listing.starts_with("success"), "{listing}");
+    let out = sewers(dir.path())
+        .args(["status", &run_id])
+        .output()
+        .unwrap();
+    let detail = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        detail.contains("success") && detail.contains("try 2"),
+        "{detail}"
+    );
+}
+
+/// Two `serve` processes on one Postgres database fire each tick once.
+#[cfg(all(unix, feature = "postgres"))]
+#[tokio::test]
+async fn two_serve_processes_share_a_schedule() {
+    let Ok(base) = std::env::var("SEWERS_TEST_POSTGRES_URL") else {
+        eprintln!("skipping: SEWERS_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let schema = format!("sewers_cli_serve_{}", std::process::id());
+    let admin = sqlx::PgPool::connect(&base).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let sep = if base.contains('?') { '&' } else { '?' };
+    let url = format!("{base}{sep}options=-c%20search_path%3D{schema}");
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tick.yaml"),
+        "name: tick\nschedule: \"* * * * * *\"\ntasks:\n  - { id: t, run: { type: empty } }\n",
+    )
+    .unwrap();
+    // Create the schema before the two processes race to migrate it.
+    let out = sewers(dir.path())
+        .args(["--db", &url, "status"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let spawn = || {
+        sewers(dir.path())
+            .args(["--db", &url, "serve", "tick.yaml"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let (a, b) = (spawn(), spawn());
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    interrupt(&a);
+    interrupt(&b);
+    assert_eq!(a.wait_with_output().unwrap().status.code(), Some(0));
+    assert_eq!(b.wait_with_output().unwrap().status.code(), Some(0));
+
+    let runs: Vec<(String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT run_id, state FROM {schema}.runs"
+    )))
+    .fetch_all(&admin)
+    .await
+    .unwrap();
+    assert!(
+        (3..=4).contains(&runs.len()),
+        "one run per tick expected: {runs:?}"
+    );
+    // Tick-derived ids are unique per second, so duplicates would show here.
+    let mut ids: Vec<_> = runs.iter().map(|(id, _)| id.as_str()).collect();
+    ids.dedup();
+    assert_eq!(ids.len(), runs.len());
+    assert!(
+        runs.iter().filter(|(_, s)| s == "success").count() >= 3,
+        "{runs:?}"
+    );
+
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await
+        .unwrap();
+}

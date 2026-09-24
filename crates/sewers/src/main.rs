@@ -20,6 +20,16 @@ struct Cli {
     /// Directory for per-attempt task logs.
     #[arg(long, global = true, env = "SEWERS_LOGS", default_value = "logs")]
     logs: PathBuf,
+    /// Seconds a run lease lasts without renewal. With several schedulers on
+    /// one database, a crashed scheduler's runs are taken over after this.
+    #[arg(
+        long,
+        global = true,
+        env = "SEWERS_LEASE_TTL",
+        default_value_t = 30,
+        value_name = "SECS"
+    )]
+    lease_ttl: u64,
     /// Directory for caching compiled Wasm modules across runs (off if unset).
     #[arg(long, global = true, env = "SEWERS_WASM_CACHE")]
     wasm_cache: Option<PathBuf>,
@@ -127,7 +137,8 @@ async fn with_store<S: MetadataStore>(
     store: S,
     runners: RunnerRegistry,
 ) -> anyhow::Result<ExitCode> {
-    let sched = Scheduler::new(store, Arc::new(runners), &cli.logs);
+    let sched = Scheduler::new(store, Arc::new(runners), &cli.logs)
+        .with_lease_ttl(Duration::from_secs(cli.lease_ttl));
     match &cli.command {
         Command::Validate { .. } | Command::Graph { .. } => unreachable!("handled without a store"),
         Command::Run { dag } => {

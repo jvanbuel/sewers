@@ -13,13 +13,17 @@ use chrono::{DateTime, SubsecRound, Utc};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sewers_core::{
-    DagSpec, Fence, Lease, MetadataStore, RunRecord, RunState, StoreError, TaskInstance, TaskState,
+    DagRecord, DagSpec, Fence, Lease, MetadataStore, RunRecord, RunState, StoreError, TaskInstance,
+    TaskState,
 };
 use sqlx::postgres::{PgPoolOptions, PgRow};
 use sqlx::types::Json;
 use sqlx::{PgPool, Row};
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+
+const DAG_COLUMNS: &str =
+    "name, dag_hash, paused, max_active_runs, registered_by, registered_at, last_seen_at";
 
 const RUN_COLUMNS: &str = "run_id, dag_name, dag_hash, state, logical_time, created_at, ended_at";
 
@@ -55,6 +59,20 @@ fn run_from_row(row: PgRow) -> Result<RunRecord, StoreError> {
         created_at: row.try_get("created_at").map_err(backend)?,
         logical_time: row.try_get("logical_time").map_err(backend)?,
         ended_at: row.try_get("ended_at").map_err(backend)?,
+    })
+}
+
+fn dag_from_row(row: PgRow) -> Result<DagRecord, StoreError> {
+    let max_active_runs: i32 = row.try_get("max_active_runs").map_err(backend)?;
+    Ok(DagRecord {
+        name: row.try_get("name").map_err(backend)?,
+        dag_hash: row.try_get("dag_hash").map_err(backend)?,
+        paused: row.try_get("paused").map_err(backend)?,
+        max_active_runs: u32::try_from(max_active_runs)
+            .map_err(|e| StoreError::Corrupt(e.to_string()))?,
+        registered_by: row.try_get("registered_by").map_err(backend)?,
+        registered_at: row.try_get("registered_at").map_err(backend)?,
+        last_seen_at: row.try_get("last_seen_at").map_err(backend)?,
     })
 }
 
@@ -453,5 +471,82 @@ impl MetadataStore for PgStore {
         .await
         .map_err(backend)?;
         Ok(())
+    }
+
+    async fn register_dag(&self, dag: &DagSpec, owner: &str) -> Result<DagRecord, StoreError> {
+        let hash = sewers_core::dag_hash(dag);
+        let max_active_runs =
+            i32::try_from(dag.max_active_runs).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+        let mut tx = self.pool.begin().await.map_err(backend)?;
+        sqlx::query(
+            "INSERT INTO dag_snapshots (hash, spec) VALUES ($1, $2) ON CONFLICT (hash) DO NOTHING",
+        )
+        .bind(&hash)
+        .bind(Json(dag))
+        .execute(&mut *tx)
+        .await
+        .map_err(backend)?;
+        // One statement, so concurrent first registrations can't both insert.
+        // Same rules as `DagRecord::registered`.
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO dags AS d ({DAG_COLUMNS}) VALUES ($1, $2, FALSE, $3, $4, $5, $5)
+             ON CONFLICT (name) DO UPDATE SET
+                 dag_hash = EXCLUDED.dag_hash,
+                 max_active_runs = EXCLUDED.max_active_runs,
+                 registered_by = EXCLUDED.registered_by,
+                 registered_at = CASE WHEN d.dag_hash = EXCLUDED.dag_hash
+                                      THEN d.registered_at ELSE EXCLUDED.registered_at END,
+                 last_seen_at = EXCLUDED.last_seen_at
+             RETURNING {DAG_COLUMNS}"
+        )))
+        .bind(&dag.name)
+        .bind(&hash)
+        .bind(max_active_runs)
+        .bind(owner)
+        .bind(micros(Utc::now()))
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(backend)?;
+        let record = dag_from_row(row)?;
+        tx.commit().await.map_err(backend)?;
+        Ok(record)
+    }
+
+    async fn get_dag(&self, name: &str) -> Result<Option<DagRecord>, StoreError> {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {DAG_COLUMNS} FROM dags WHERE name = $1"
+        )))
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(backend)?
+        .map(dag_from_row)
+        .transpose()
+    }
+
+    async fn list_dags(&self) -> Result<Vec<DagRecord>, StoreError> {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {DAG_COLUMNS} FROM dags ORDER BY name COLLATE \"C\""
+        )))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(backend)?
+        .into_iter()
+        .map(dag_from_row)
+        .collect()
+    }
+
+    async fn set_dag_paused(&self, name: &str, paused: bool) -> Result<DagRecord, StoreError> {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE dags SET paused = $2 WHERE name = $1 RETURNING {DAG_COLUMNS}"
+        )))
+        .bind(name)
+        .bind(paused)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(backend)?
+        .map(dag_from_row)
+        .transpose()?
+        .ok_or_else(|| StoreError::UnknownDag(name.to_owned()))
     }
 }

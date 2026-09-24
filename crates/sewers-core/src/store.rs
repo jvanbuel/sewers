@@ -108,6 +108,55 @@ impl TaskInstance {
     }
 }
 
+/// A DAG known to the store: its current definition and operator settings.
+///
+/// Schedulers register the DAGs they serve (and re-register them as a
+/// heartbeat), so tools that never see the YAML, like the API, can list and
+/// trigger them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DagRecord {
+    pub name: String,
+    /// Snapshot of the current definition (see [`MetadataStore::dag_snapshot`]).
+    pub dag_hash: String,
+    /// No new runs are started while paused.
+    pub paused: bool,
+    /// From the current definition.
+    pub max_active_runs: u32,
+    /// Owner id of the scheduler that registered it last.
+    pub registered_by: String,
+    /// When the current definition was first registered.
+    pub registered_at: DateTime<Utc>,
+    /// When a scheduler last registered it (any definition).
+    pub last_seen_at: DateTime<Utc>,
+}
+
+impl DagRecord {
+    /// The record after `owner` registers `dag` (with snapshot `hash`) at
+    /// `now`, given the `previous` record for its name. Shared by the store
+    /// implementations so they agree on the rules.
+    pub fn registered(
+        dag: &DagSpec,
+        hash: String,
+        owner: &str,
+        now: DateTime<Utc>,
+        previous: Option<&DagRecord>,
+    ) -> Self {
+        let registered_at = match previous {
+            Some(p) if p.dag_hash == hash => p.registered_at,
+            _ => now,
+        };
+        Self {
+            name: dag.name.clone(),
+            dag_hash: hash,
+            paused: previous.is_some_and(|p| p.paused),
+            max_active_runs: dag.max_active_runs,
+            registered_by: owner.to_owned(),
+            registered_at,
+            last_seen_at: now,
+        }
+    }
+}
+
 /// A scheduler's exclusive, expiring claim on driving one run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lease {
@@ -166,6 +215,8 @@ pub fn dag_hash(spec: &DagSpec) -> String {
 pub enum StoreError {
     #[error("run `{0}` not found")]
     UnknownRun(String),
+    #[error("DAG `{0}` is not registered")]
+    UnknownDag(String),
     #[error("run `{0}` already exists")]
     DuplicateRun(String),
     #[error("task `{task}` not found in run `{run}`")]
@@ -311,6 +362,32 @@ pub trait MetadataStore: Clone + Send + Sync + 'static {
         run_id: &str,
         owner: &str,
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    // --- DAG registry ---
+
+    /// Makes `dag` the current definition of its name, storing its snapshot,
+    /// and records `owner` as having seen it now. Keeps `paused`;
+    /// `registered_at` only moves when the definition changes.
+    fn register_dag(
+        &self,
+        dag: &DagSpec,
+        owner: &str,
+    ) -> impl Future<Output = Result<DagRecord, StoreError>> + Send;
+
+    fn get_dag(
+        &self,
+        name: &str,
+    ) -> impl Future<Output = Result<Option<DagRecord>, StoreError>> + Send;
+
+    /// All registered DAGs, by name.
+    fn list_dags(&self) -> impl Future<Output = Result<Vec<DagRecord>, StoreError>> + Send;
+
+    /// Fails with [`StoreError::UnknownDag`] if `name` was never registered.
+    fn set_dag_paused(
+        &self,
+        name: &str,
+        paused: bool,
+    ) -> impl Future<Output = Result<DagRecord, StoreError>> + Send;
 }
 
 #[cfg(test)]

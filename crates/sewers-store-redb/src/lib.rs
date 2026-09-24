@@ -14,8 +14,8 @@ use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, Tab
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sewers_core::{
-    DagSpec, Fence, Lease, MetadataStore, RunRecord, RunState, StoreError, TaskInstance, TaskState,
-    lease_expiry,
+    DagRecord, DagSpec, Fence, Lease, MetadataStore, RunRecord, RunState, StoreError, TaskInstance,
+    TaskState, lease_expiry,
 };
 
 /// run_id -> JSON [`RunRecord`]
@@ -26,6 +26,8 @@ const TASKS: TableDefinition<(&str, &str), &str> = TableDefinition::new("task_in
 const DAGS: TableDefinition<&str, &str> = TableDefinition::new("dag_snapshots");
 /// run_id -> () for every run that is not terminal yet
 const ACTIVE: TableDefinition<&str, ()> = TableDefinition::new("active_runs");
+/// DAG name -> JSON [`DagRecord`]
+const REGISTRY: TableDefinition<&str, &str> = TableDefinition::new("dag_registry");
 /// run_id -> JSON [`LeaseRow`]
 const LEASES: TableDefinition<&str, &str> = TableDefinition::new("leases");
 
@@ -98,6 +100,7 @@ impl RedbStore {
         db!(txn.open_table(DAGS))?;
         db!(txn.open_table(ACTIVE))?;
         db!(txn.open_table(LEASES))?;
+        db!(txn.open_table(REGISTRY))?;
         db!(txn.commit())?;
         Ok(Self {
             inner: Arc::new(Inner { db }),
@@ -194,6 +197,26 @@ impl MetadataStore for RedbStore {
     async fn release_lease(&self, run_id: &str, owner: &str) -> Result<(), StoreError> {
         let (run_id, owner) = (run_id.to_owned(), owner.to_owned());
         self.blocking(move |db| db.release_lease(&run_id, &owner))
+            .await
+    }
+
+    async fn register_dag(&self, dag: &DagSpec, owner: &str) -> Result<DagRecord, StoreError> {
+        let (dag, owner) = (dag.clone(), owner.to_owned());
+        self.blocking(move |db| db.register_dag(&dag, &owner)).await
+    }
+
+    async fn get_dag(&self, name: &str) -> Result<Option<DagRecord>, StoreError> {
+        let name = name.to_owned();
+        self.blocking(move |db| db.get_dag(&name)).await
+    }
+
+    async fn list_dags(&self) -> Result<Vec<DagRecord>, StoreError> {
+        self.blocking(Inner::list_dags).await
+    }
+
+    async fn set_dag_paused(&self, name: &str, paused: bool) -> Result<DagRecord, StoreError> {
+        let name = name.to_owned();
+        self.blocking(move |db| db.set_dag_paused(&name, paused))
             .await
     }
 }
@@ -424,6 +447,64 @@ impl Inner {
         };
         db!(txn.commit())?;
         Ok(lease)
+    }
+
+    fn register_dag(&self, dag: &DagSpec, owner: &str) -> Result<DagRecord, StoreError> {
+        let hash = sewers_core::dag_hash(dag);
+        let txn = db!(self.db.begin_write())?;
+        let record = {
+            let mut dags = db!(txn.open_table(DAGS))?;
+            if db!(dags.get(hash.as_str()))?.is_none() {
+                db!(dags.insert(hash.as_str(), ser(dag)?.as_str()))?;
+            }
+            let mut registry = db!(txn.open_table(REGISTRY))?;
+            let previous = match db!(registry.get(dag.name.as_str()))? {
+                Some(raw) => Some(de::<DagRecord>(raw.value())?),
+                None => None,
+            };
+            let record = DagRecord::registered(dag, hash, owner, Utc::now(), previous.as_ref());
+            db!(registry.insert(dag.name.as_str(), ser(&record)?.as_str()))?;
+            record
+        };
+        db!(txn.commit())?;
+        Ok(record)
+    }
+
+    fn get_dag(&self, name: &str) -> Result<Option<DagRecord>, StoreError> {
+        let txn = db!(self.db.begin_read())?;
+        let registry = db!(txn.open_table(REGISTRY))?;
+        let Some(raw) = db!(registry.get(name))? else {
+            return Ok(None);
+        };
+        Ok(Some(de(raw.value())?))
+    }
+
+    /// By name: the table's key order.
+    fn list_dags(&self) -> Result<Vec<DagRecord>, StoreError> {
+        let txn = db!(self.db.begin_read())?;
+        let registry = db!(txn.open_table(REGISTRY))?;
+        let mut out = Vec::new();
+        for entry in db!(registry.iter())? {
+            let (_, raw) = db!(entry)?;
+            out.push(de(raw.value())?);
+        }
+        Ok(out)
+    }
+
+    fn set_dag_paused(&self, name: &str, paused: bool) -> Result<DagRecord, StoreError> {
+        let txn = db!(self.db.begin_write())?;
+        let record = {
+            let mut registry = db!(txn.open_table(REGISTRY))?;
+            let mut record: DagRecord = match db!(registry.get(name))? {
+                Some(raw) => de(raw.value())?,
+                None => return Err(StoreError::UnknownDag(name.to_owned())),
+            };
+            record.paused = paused;
+            db!(registry.insert(name, ser(&record)?.as_str()))?;
+            record
+        };
+        db!(txn.commit())?;
+        Ok(record)
     }
 
     fn release_lease(&self, run_id: &str, owner: &str) -> Result<(), StoreError> {

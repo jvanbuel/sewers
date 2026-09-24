@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use crate::dag::DagSpec;
 use crate::state::{RunState, TaskState};
 use crate::store::{
-    Fence, Lease, MetadataStore, RunRecord, StoreError, TaskInstance, lease_expiry,
+    DagRecord, Fence, Lease, MetadataStore, RunRecord, StoreError, TaskInstance, lease_expiry,
 };
 
 /// Non-durable [`MetadataStore`]; clones share the same data.
@@ -21,7 +21,9 @@ pub struct MemoryStore {
 struct Inner {
     runs: BTreeMap<String, RunRecord>,
     tasks: BTreeMap<String, BTreeMap<String, TaskInstance>>,
+    /// Snapshots by hash.
     dags: HashMap<String, DagSpec>,
+    registry: BTreeMap<String, DagRecord>,
     active: BTreeSet<String>,
     leases: HashMap<String, Lease>,
     /// Last fencing token handed out per run; survives release.
@@ -224,6 +226,34 @@ impl MetadataStore for MemoryStore {
             db.leases.remove(run_id);
         }
         Ok(())
+    }
+
+    async fn register_dag(&self, dag: &DagSpec, owner: &str) -> Result<DagRecord, StoreError> {
+        let mut db = self.lock();
+        let hash = crate::store::dag_hash(dag);
+        db.dags.entry(hash.clone()).or_insert_with(|| dag.clone());
+        let record =
+            DagRecord::registered(dag, hash, owner, Utc::now(), db.registry.get(&dag.name));
+        db.registry.insert(dag.name.clone(), record.clone());
+        Ok(record)
+    }
+
+    async fn get_dag(&self, name: &str) -> Result<Option<DagRecord>, StoreError> {
+        Ok(self.lock().registry.get(name).cloned())
+    }
+
+    async fn list_dags(&self) -> Result<Vec<DagRecord>, StoreError> {
+        Ok(self.lock().registry.values().cloned().collect())
+    }
+
+    async fn set_dag_paused(&self, name: &str, paused: bool) -> Result<DagRecord, StoreError> {
+        let mut db = self.lock();
+        let record = db
+            .registry
+            .get_mut(name)
+            .ok_or_else(|| StoreError::UnknownDag(name.to_owned()))?;
+        record.paused = paused;
+        Ok(record.clone())
     }
 }
 

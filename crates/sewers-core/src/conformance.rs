@@ -17,7 +17,9 @@ use std::time::Duration;
 use crate::dag::{Dag, DagSpec};
 use crate::runner::RunnerRegistry;
 use crate::state::{RunState, TaskState};
-use crate::store::{Fence, MetadataStore, RunRecord, StoreError, TaskInstance, dag_hash};
+use crate::store::{
+    DagRecord, Fence, MetadataStore, RunRecord, StoreError, TaskInstance, dag_hash,
+};
 
 /// Runs every conformance case, each against a fresh store from `fresh`.
 pub async fn run_all<S, F, Fut>(mut fresh: F)
@@ -42,6 +44,9 @@ where
     fencing_tokens_increase_on_takeover_only(fresh().await).await;
     fenced_writes_need_the_current_lease(fresh().await).await;
     records_logical_time(fresh().await).await;
+    registers_dags(fresh().await).await;
+    reregistering_updates_the_current_version(fresh().await).await;
+    pausing_survives_reregistration(fresh().await).await;
 }
 
 /// A two-task DAG (`a` -> `b`) of `empty` tasks named `name`.
@@ -53,6 +58,13 @@ pub fn two_task_dag(name: &str) -> DagSpec {
         .expect("valid DAG")
         .spec()
         .clone()
+}
+
+/// [`two_task_dag`] with `max_active_runs: n`.
+pub fn dag_with_max_active_runs(name: &str, n: u32) -> DagSpec {
+    let mut spec = two_task_dag(name);
+    spec.max_active_runs = n;
+    spec
 }
 
 fn with_state(task: &str, state: TaskState, try_number: u32) -> TaskInstance {
@@ -494,4 +506,82 @@ async fn records_logical_time(store: impl MetadataStore) {
         .await
         .unwrap();
     assert_eq!(done.logical_time, tick);
+}
+
+async fn registers_dags(store: impl MetadataStore) {
+    assert!(store.list_dags().await.unwrap().is_empty());
+    assert_eq!(store.get_dag("b").await.unwrap(), None);
+
+    let before = chrono::Utc::now() - chrono::Duration::seconds(1);
+    let b = store
+        .register_dag(&dag_with_max_active_runs("b", 3), "sched-1")
+        .await
+        .unwrap();
+    assert_eq!(b.name, "b");
+    assert_eq!(b.dag_hash, dag_hash(&dag_with_max_active_runs("b", 3)));
+    assert!(!b.paused);
+    assert_eq!(b.max_active_runs, 3);
+    assert_eq!(b.registered_by, "sched-1");
+    assert!(b.registered_at >= before && b.last_seen_at >= b.registered_at);
+    // The snapshot is stored, so runs can be created from the registry alone.
+    assert_eq!(
+        store.dag_snapshot(&b.dag_hash).await.unwrap(),
+        Some(dag_with_max_active_runs("b", 3))
+    );
+
+    store
+        .register_dag(&two_task_dag("a"), "sched-1")
+        .await
+        .unwrap();
+    assert_eq!(store.get_dag("b").await.unwrap(), Some(b));
+    let names: Vec<_> = store
+        .list_dags()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|d: DagRecord| d.name)
+        .collect();
+    assert_eq!(names, ["a", "b"], "sorted by name");
+}
+
+async fn reregistering_updates_the_current_version(store: impl MetadataStore) {
+    let first = store.register_dag(&two_task_dag("d"), "s1").await.unwrap();
+    std::thread::sleep(Duration::from_millis(5));
+
+    // Same definition: only the heartbeat moves.
+    let again = store.register_dag(&two_task_dag("d"), "s2").await.unwrap();
+    assert_eq!(again.dag_hash, first.dag_hash);
+    assert_eq!(again.registered_at, first.registered_at);
+    assert!(again.last_seen_at > first.last_seen_at);
+    assert_eq!(again.registered_by, "s2");
+
+    // A new definition becomes current.
+    std::thread::sleep(Duration::from_millis(5));
+    let changed = dag_with_max_active_runs("d", 2);
+    let new = store.register_dag(&changed, "s1").await.unwrap();
+    assert_eq!(new.dag_hash, dag_hash(&changed));
+    assert_eq!(new.max_active_runs, 2);
+    assert!(new.registered_at > first.registered_at);
+    assert_eq!(store.get_dag("d").await.unwrap(), Some(new));
+    // Old snapshots stay, for the runs that use them.
+    assert!(store.dag_snapshot(&first.dag_hash).await.unwrap().is_some());
+}
+
+async fn pausing_survives_reregistration(store: impl MetadataStore) {
+    let err = store.set_dag_paused("nope", true).await.unwrap_err();
+    assert!(
+        matches!(err, StoreError::UnknownDag(ref n) if n == "nope"),
+        "{err}"
+    );
+
+    store.register_dag(&two_task_dag("p"), "s").await.unwrap();
+    let paused = store.set_dag_paused("p", true).await.unwrap();
+    assert!(paused.paused);
+    let re = store
+        .register_dag(&dag_with_max_active_runs("p", 5), "s")
+        .await
+        .unwrap();
+    assert!(re.paused, "re-registering must not unpause");
+    assert!(!store.set_dag_paused("p", false).await.unwrap().paused);
+    assert!(!store.get_dag("p").await.unwrap().unwrap().paused);
 }

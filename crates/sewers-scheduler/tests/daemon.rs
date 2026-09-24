@@ -176,3 +176,84 @@ async fn rejects_duplicate_dag_names() {
         "{err}"
     );
 }
+
+#[tokio::test]
+async fn registers_the_dags_it_serves() {
+    let env = Env::new();
+    let dag = env.scheduled("reg", Some(EVERY_SECOND), "");
+    let owner = env.sched.owner().to_owned();
+    env.serve(vec![dag.clone(), env.scheduled("other", None, "")], 0.3)
+        .await;
+    let names: Vec<_> = env
+        .store()
+        .list_dags()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|d| d.name)
+        .collect();
+    assert_eq!(names, ["other", "reg"]);
+    let reg = env.store().get_dag("reg").await.unwrap().unwrap();
+    assert_eq!(reg.dag_hash, sewers_core::dag_hash(dag.spec()));
+    assert_eq!(reg.registered_by, owner);
+}
+
+#[tokio::test]
+async fn reregisters_dags_as_a_heartbeat() {
+    let env = Env::new();
+    let daemon = Daemon::new(
+        env.scheduler("hb", Duration::from_millis(100)),
+        vec![env.scheduled("hb", None, "")],
+    )
+    .unwrap();
+    let store = env.store().clone();
+    let first_seen = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let first = store.get_dag("hb").await.unwrap().unwrap().last_seen_at;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let later = store.get_dag("hb").await.unwrap().unwrap().last_seen_at;
+        (first, later)
+    };
+    let (served, (first, later)) = tokio::join!(
+        daemon.run(tokio::time::sleep(Duration::from_millis(600))),
+        first_seen
+    );
+    served.unwrap();
+    assert!(
+        later > first,
+        "last_seen_at did not move: {first} / {later}"
+    );
+}
+
+#[tokio::test]
+async fn paused_dags_do_not_fire() {
+    let env = Env::new();
+    let dag = env.scheduled("paused", Some(EVERY_SECOND), "");
+    // Paused before this daemon starts (e.g. from the API).
+    env.store().register_dag(dag.spec(), "api").await.unwrap();
+    env.store().set_dag_paused("paused", true).await.unwrap();
+    env.serve(vec![dag], 2.5).await;
+    assert!(env.runs("paused").await.is_empty());
+    assert!(env.store().get_dag("paused").await.unwrap().unwrap().paused);
+}
+
+#[tokio::test]
+async fn unpausing_resumes_firing() {
+    let env = Env::new();
+    let dag = env.scheduled("later", Some(EVERY_SECOND), "");
+    env.store().register_dag(dag.spec(), "api").await.unwrap();
+    env.store().set_dag_paused("later", true).await.unwrap();
+    let store = env.store().clone();
+    let unpause = async {
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        store.set_dag_paused("later", false).await.unwrap();
+        chrono::Utc::now()
+    };
+    let ((), unpaused_at) = tokio::join!(env.serve(vec![dag], 3.5), unpause);
+    let runs = env.runs("later").await;
+    assert!((1..=3).contains(&runs.len()), "{} runs", runs.len());
+    assert!(
+        runs.iter().all(|r| r.logical_time >= unpaused_at),
+        "a tick fired while paused: {runs:?}"
+    );
+}

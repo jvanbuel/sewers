@@ -7,6 +7,10 @@
 //! previous run is still going is skipped), and no catch-up of ticks missed
 //! while the daemon was down.
 //!
+//! Every DAG served is registered in the store at start, and re-registered
+//! every lease TTL as a heartbeat. A DAG paused in the store (by any
+//! process) doesn't fire until it is unpaused.
+//!
 //! Several daemons may serve the same DAGs against one store. Scheduled runs
 //! are named after their tick, so each tick creates one run whichever daemon
 //! fires first; the one-active-run rule is checked against the store, not
@@ -56,6 +60,8 @@ impl<S: MetadataStore> Daemon<S> {
         let mut adopt = tokio::time::interval(self.sched.lease_ttl());
         adopt.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+        self.register_dags().await?;
+
         let now = Utc::now();
         let mut next_fire: Vec<Option<DateTime<Utc>>> =
             self.dags.iter().map(|d| d.next_fire_after(now)).collect();
@@ -97,6 +103,9 @@ impl<S: MetadataStore> Daemon<S> {
                     }
                 }
                 _ = adopt.tick() => {
+                    if let Err(e) = self.register_dags().await {
+                        tracing::warn!("could not re-register DAGs: {e}");
+                    }
                     let driving: HashSet<&str> = owners.values().map(|(_, r)| r.as_str()).collect();
                     let orphans: Vec<_> = self
                         .sched
@@ -116,6 +125,16 @@ impl<S: MetadataStore> Daemon<S> {
                     let dag = &self.dags[i];
                     // Never schedule in the past: missed ticks are dropped.
                     next_fire[i] = dag.next_fire_after(at.max(Utc::now()));
+                    let paused = self
+                        .sched
+                        .store()
+                        .get_dag(dag.name())
+                        .await?
+                        .is_some_and(|d| d.paused);
+                    if paused {
+                        tracing::info!(dag = %dag.name(), "paused; skipping tick");
+                        continue;
+                    }
                     let active = self.sched.store().active_runs().await?;
                     if active.iter().any(|r| r.dag_name == dag.name()) {
                         tracing::warn!(dag = %dag.name(), "previous run still active; skipping tick");
@@ -146,6 +165,16 @@ impl<S: MetadataStore> Daemon<S> {
             {
                 tracing::warn!(run = %run_id, "could not release lease: {e}");
             }
+        }
+        Ok(())
+    }
+
+    async fn register_dags(&self) -> Result<(), SchedulerError> {
+        for dag in &self.dags {
+            self.sched
+                .store()
+                .register_dag(dag.spec(), self.sched.owner())
+                .await?;
         }
         Ok(())
     }

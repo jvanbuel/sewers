@@ -30,6 +30,14 @@ fn default_max_active_tasks() -> usize {
     16
 }
 
+fn default_max_active_runs() -> u32 {
+    1
+}
+
+fn is_one(n: &u32) -> bool {
+    *n == 1
+}
+
 /// A workflow definition as written in YAML.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -43,6 +51,11 @@ pub struct DagSpec {
     /// Upper bound on the number of tasks of a single run executing at once.
     #[serde(default = "default_max_active_tasks")]
     pub max_active_tasks: usize,
+    /// Upper bound on the number of this DAG's runs executing at once;
+    /// further runs wait `queued`. Not serialised at its default, so DAGs
+    /// written before it existed keep their hash.
+    #[serde(default = "default_max_active_runs", skip_serializing_if = "is_one")]
+    pub max_active_runs: u32,
     /// Values inherited by every task that does not override them.
     #[serde(default)]
     pub defaults: TaskDefaults,
@@ -131,6 +144,8 @@ pub enum DagError {
     NoTasks(String),
     #[error("max_active_tasks must be at least 1")]
     ZeroConcurrency,
+    #[error("max_active_runs must be at least 1")]
+    ZeroActiveRuns,
     #[error("invalid task id `{0}`: use only ASCII letters, digits, `_`, `-` and `.`")]
     InvalidTaskId(String),
     #[error("task `{0}` is defined more than once")]
@@ -213,6 +228,9 @@ impl Dag {
         }
         if spec.max_active_tasks == 0 {
             return Err(DagError::ZeroConcurrency);
+        }
+        if spec.max_active_runs == 0 {
+            return Err(DagError::ZeroActiveRuns);
         }
         let cron = spec
             .schedule
@@ -546,6 +564,23 @@ tasks:
 "#,
         );
         assert!(matches!(unknown_field, Err(DagError::Yaml(_))));
+    }
+
+    #[test]
+    fn max_active_runs_defaults_to_one_and_must_be_positive() {
+        let dag = parse(DIAMOND).unwrap();
+        assert_eq!(dag.spec().max_active_runs, 1);
+        // The default is not serialised, so existing DAGs keep their hash.
+        let json = serde_json::to_string(dag.spec()).unwrap();
+        assert!(!json.contains("max_active_runs"), "{json}");
+
+        let four =
+            parse("name: x\nmax_active_runs: 4\ntasks:\n  - { id: a, run: { type: empty } }\n")
+                .unwrap();
+        assert_eq!(four.spec().max_active_runs, 4);
+        let zero =
+            parse("name: x\nmax_active_runs: 0\ntasks:\n  - { id: a, run: { type: empty } }\n");
+        assert!(matches!(zero, Err(DagError::ZeroActiveRuns)), "{zero:?}");
     }
 
     #[test]

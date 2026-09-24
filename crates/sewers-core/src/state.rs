@@ -49,6 +49,11 @@ impl TaskState {
                 | (Running, Failed)
                 | (Running, UpForRetry)
                 | (UpForRetry, Queued)
+                // Cancellation (a `CancelTasks` command) fails a task
+                // wherever it is, without retries.
+                | (Pending, Failed)
+                | (Queued, Failed)
+                | (UpForRetry, Failed)
         )
     }
 }
@@ -82,6 +87,20 @@ pub enum RunState {
 impl RunState {
     pub fn is_terminal(self) -> bool {
         matches!(self, Self::Success | Self::Failed)
+    }
+
+    /// The outcome of a run whose tasks all ended in `states`: failed if any
+    /// task failed (or couldn't run because an upstream failed), even if
+    /// cleanup tasks ran afterwards; skipped tasks don't fail it.
+    pub fn of_tasks(states: impl IntoIterator<Item = TaskState>) -> Self {
+        if states
+            .into_iter()
+            .any(|s| matches!(s, TaskState::Failed | TaskState::UpstreamFailed))
+        {
+            Self::Failed
+        } else {
+            Self::Success
+        }
     }
 }
 
@@ -134,6 +153,13 @@ mod tests {
         }
         assert!(!Pending.can_transition_to(Running));
         assert!(!Running.can_transition_to(Queued));
+    }
+
+    #[test]
+    fn unfinished_tasks_can_be_cancelled() {
+        for from in [Pending, Queued, Running, UpForRetry] {
+            assert!(from.can_transition_to(Failed), "{from}");
+        }
     }
 
     #[test]

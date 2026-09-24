@@ -31,7 +31,8 @@ pub use runner::{
 pub use signal::ChangeSignal;
 pub use state::{RunState, TaskState};
 pub use store::{
-    Change, ChangeCursor, ChangeKind, DagRecord, Fence, Lease, MetadataStore, NewRun, RunCursor,
-    RunPage, RunQuery, RunRecord, RunTrigger, StoreError, TaskInstance, dag_hash, lease_expiry,
+    Change, ChangeCursor, ChangeKind, CommandRecord, DagRecord, Fence, Lease, MetadataStore,
+    NewRun, RunCommand, RunCursor, RunPage, RunQuery, RunRecord, RunTrigger, StoreError,
+    TaskInstance, dag_hash, lease_expiry,
 };
 pub use trigger::{Readiness, TriggerRule, UpstreamCounts};

@@ -38,6 +38,7 @@ use tokio::task::JoinSet;
 use crate::{Scheduler, SchedulerError};
 
 type Driven = Result<RunState, SchedulerError>;
+type Nudgers = HashMap<String, tokio::sync::mpsc::UnboundedSender<()>>;
 
 /// How long the change feed keeps changes; readers further behind than
 /// this (e.g. a UI left open for a week) start over.
@@ -54,6 +55,12 @@ fn startable(kind: ChangeKind) -> Option<String> {
             ..
         } => Some(dag),
         ChangeKind::RunState { dag, state, .. } if state.is_terminal() => Some(dag),
+        // A finished run was cleared to run again.
+        ChangeKind::RunState {
+            dag,
+            state: RunState::Queued,
+            ..
+        } => Some(dag),
         ChangeKind::DagPaused { dag, paused: false } => Some(dag),
         ChangeKind::DagRegistered { dag, .. } => Some(dag),
         _ => None,
@@ -85,6 +92,8 @@ impl<S: MetadataStore> Daemon<S> {
         // Driver task -> (DAG name, run id), so even a panicked driver can be
         // attributed.
         let mut owners: HashMap<tokio::task::Id, (String, String)> = HashMap::new();
+        // Run id -> its driver's command nudge.
+        let mut nudgers: Nudgers = HashMap::new();
 
         // Adopt unfinished runs now and then every lease TTL: at start these
         // are our own previous process's; later, runs whose scheduler died.
@@ -138,10 +147,17 @@ impl<S: MetadataStore> Daemon<S> {
                         };
                         let Some(last) = changes.last() else { break };
                         seen = Some(last.cursor);
-                        dags.extend(changes.into_iter().filter_map(|c| startable(c.kind)));
+                        for change in changes {
+                            if let ChangeKind::Command { run_id, .. } = &change.kind
+                                && let Some(nudge) = nudgers.get(run_id)
+                            {
+                                let _ = nudge.send(());
+                            }
+                            dags.extend(startable(change.kind));
+                        }
                     }
                     for dag in dags {
-                        self.promote(&mut drivers, &mut owners, &dag).await;
+                        self.promote(&mut drivers, &mut owners, &mut nudgers, &dag).await;
                     }
                 }
                 Some(joined) = drivers.join_next_with_id(), if !drivers.is_empty() => {
@@ -150,6 +166,7 @@ impl<S: MetadataStore> Daemon<S> {
                         Err(e) => e.id(),
                     };
                     let (dag, run_id) = owners.remove(&id).expect("every driver is registered");
+                    nudgers.remove(&run_id);
                     match joined {
                         Ok((_, Ok(state))) => tracing::info!(run = %run_id, %state, "run finished"),
                         Ok((_, Err(SchedulerError::RunLeased { owner, .. }))) => {
@@ -161,7 +178,7 @@ impl<S: MetadataStore> Daemon<S> {
                         Err(e) => tracing::error!(run = %run_id, "run driver panicked: {e}"),
                     }
                     // A slot may have freed up.
-                    self.promote(&mut drivers, &mut owners, &dag).await;
+                    self.promote(&mut drivers, &mut owners, &mut nudgers, &dag).await;
                 }
                 _ = adopt.tick() => {
                     if let Err(e) = self.register_dags().await {
@@ -185,10 +202,10 @@ impl<S: MetadataStore> Daemon<S> {
                     }
                     for run in orphans {
                         // Fails fast with RunLeased if a live scheduler has it.
-                        self.spawn_driver(&mut drivers, &mut owners, run.dag_name, run.run_id);
+                        self.spawn_driver(&mut drivers, &mut owners, &mut nudgers, run.dag_name, run.run_id);
                     }
                     for dag in with_queue {
-                        self.promote(&mut drivers, &mut owners, &dag).await;
+                        self.promote(&mut drivers, &mut owners, &mut nudgers, &dag).await;
                     }
                 }
                 () = timer => {
@@ -215,7 +232,7 @@ impl<S: MetadataStore> Daemon<S> {
                     match self.sched.create_run_at(dag, at).await {
                         Ok(run_id) => {
                             tracing::info!(dag = %dag.name(), run = %run_id, "scheduled run queued");
-                            self.promote(&mut drivers, &mut owners, dag.name()).await;
+                            self.promote(&mut drivers, &mut owners, &mut nudgers, dag.name()).await;
                         }
                         Err(SchedulerError::Store(StoreError::DuplicateRun(run_id))) => {
                             tracing::debug!(run = %run_id, "tick already fired by another daemon");
@@ -257,13 +274,14 @@ impl<S: MetadataStore> Daemon<S> {
         &self,
         drivers: &mut JoinSet<Driven>,
         owners: &mut HashMap<tokio::task::Id, (String, String)>,
+        nudgers: &mut Nudgers,
         dag: &str,
     ) {
         match self.sched.start_queued(dag).await {
             Ok(started) => {
                 for run_id in started {
                     tracing::info!(%dag, run = %run_id, "run started");
-                    self.spawn_driver(drivers, owners, dag.to_owned(), run_id);
+                    self.spawn_driver(drivers, owners, nudgers, dag.to_owned(), run_id);
                 }
             }
             // Runs of a DAG nobody registered (e.g. `sewers run` against an
@@ -277,12 +295,18 @@ impl<S: MetadataStore> Daemon<S> {
         &self,
         drivers: &mut JoinSet<Driven>,
         owners: &mut HashMap<tokio::task::Id, (String, String)>,
+        nudgers: &mut Nudgers,
         dag: String,
         run_id: String,
     ) {
         let sched = self.sched.clone();
         let id = run_id.clone();
-        let handle = drivers.spawn(async move { sched.drive(&id).await });
-        owners.insert(handle.id(), (dag, run_id));
+        let (nudge, nudges) = tokio::sync::mpsc::unbounded_channel();
+        let handle = drivers.spawn(async move {
+            let report = sched.drive_nudged(&id, Some(nudges)).await?;
+            Ok(report.state)
+        });
+        owners.insert(handle.id(), (dag, run_id.clone()));
+        nudgers.insert(run_id, nudge);
     }
 }

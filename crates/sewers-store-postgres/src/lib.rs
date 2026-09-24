@@ -14,8 +14,9 @@ use chrono::{DateTime, SubsecRound, Utc};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sewers_core::{
-    Change, ChangeCursor, ChangeKind, DagRecord, DagSpec, Fence, Lease, MetadataStore, NewRun,
-    RunPage, RunQuery, RunRecord, RunState, RunTrigger, StoreError, TaskInstance, TaskState,
+    Change, ChangeCursor, ChangeKind, CommandRecord, DagRecord, DagSpec, Fence, Lease,
+    MetadataStore, NewRun, RunCommand, RunPage, RunQuery, RunRecord, RunState, RunTrigger,
+    StoreError, TaskInstance, TaskState,
 };
 use sqlx::postgres::{PgPoolOptions, PgRow};
 use sqlx::types::Json;
@@ -241,6 +242,114 @@ impl PgStore {
                 rx
             })
             .clone()
+    }
+
+    /// Clears (`mark: None`) or marks `tasks` of a finished run.
+    async fn operate(
+        &self,
+        run_id: &str,
+        tasks: &[String],
+        mark: Option<TaskState>,
+    ) -> Result<RunRecord, StoreError> {
+        let mut tasks = tasks.to_vec();
+        tasks.sort();
+        tasks.dedup();
+        let now = micros(Utc::now());
+        let mut tx = self.pool.begin().await.map_err(backend)?;
+        let run: Option<String> =
+            sqlx::query_scalar("SELECT state FROM runs WHERE run_id = $1 FOR UPDATE")
+                .bind(run_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(backend)?;
+        let Some(state) = run else {
+            return Err(StoreError::UnknownRun(run_id.to_owned()));
+        };
+        if !parse_enum::<RunState>(state)?.is_terminal() {
+            return Err(StoreError::RunActive(run_id.to_owned()));
+        }
+        let updated: Vec<(String, String, i32)> = match mark {
+            Some(state) => sqlx::query_as(
+                "UPDATE task_instances SET state = $3, ended_at = COALESCE(ended_at, $4)
+                 WHERE run_id = $1 AND task_id = ANY($2)
+                 RETURNING task_id, state, try_number",
+            )
+            .bind(run_id)
+            .bind(&tasks)
+            .bind(enum_name(state))
+            .bind(now),
+            None => sqlx::query_as(
+                "UPDATE task_instances
+                 SET state = 'pending', started_at = NULL, ended_at = NULL, last_error = NULL
+                 WHERE run_id = $1 AND task_id = ANY($2)
+                 RETURNING task_id, state, try_number",
+            )
+            .bind(run_id)
+            .bind(&tasks),
+        }
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(backend)?;
+        if updated.len() != tasks.len() {
+            // Rolled back when `tx` drops.
+            let missing = tasks
+                .iter()
+                .find(|t| !updated.iter().any(|(id, _, _)| id == *t))
+                .expect("fewer rows updated than asked for");
+            return Err(StoreError::UnknownTask {
+                run: run_id.to_owned(),
+                task: missing.clone(),
+            });
+        }
+        let run_row = match mark {
+            Some(_) => {
+                let states: Vec<String> =
+                    sqlx::query_scalar("SELECT state FROM task_instances WHERE run_id = $1")
+                        .bind(run_id)
+                        .fetch_all(&mut *tx)
+                        .await
+                        .map_err(backend)?;
+                let states = states
+                    .into_iter()
+                    .map(parse_enum::<TaskState>)
+                    .collect::<Result<Vec<_>, _>>()?;
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "UPDATE runs SET state = $2, ended_at = $3 WHERE run_id = $1
+                     RETURNING {RUN_COLUMNS}"
+                )))
+                .bind(run_id)
+                .bind(enum_name(RunState::of_tasks(states)))
+                .bind(now)
+            }
+            None => sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE runs SET state = 'queued', started_at = NULL, ended_at = NULL
+                 WHERE run_id = $1 RETURNING {RUN_COLUMNS}"
+            )))
+            .bind(run_id),
+        }
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(backend)?;
+        let run = run_from_row(run_row)?;
+        let mut changes = Vec::with_capacity(updated.len() + 1);
+        for (task_id, state, try_number) in updated {
+            changes.push(ChangeKind::TaskState {
+                run_id: run_id.to_owned(),
+                dag: run.dag_name.clone(),
+                task_id,
+                state: parse_enum(state)?,
+                try_number: u32::try_from(try_number)
+                    .map_err(|e| StoreError::Corrupt(e.to_string()))?,
+            });
+        }
+        changes.push(ChangeKind::RunState {
+            run_id: run_id.to_owned(),
+            dag: run.dag_name.clone(),
+            state: run.state,
+        });
+        record(&mut tx, &changes).await?;
+        tx.commit().await.map_err(backend)?;
+        Ok(run)
     }
 
     /// Whether the feed has changes after `after` that readers may see.
@@ -730,6 +839,125 @@ impl MetadataStore for PgStore {
         record(&mut tx, &changes).await?;
         tx.commit().await.map_err(backend)?;
         Ok(started)
+    }
+
+    async fn clear_tasks(&self, run_id: &str, tasks: &[String]) -> Result<RunRecord, StoreError> {
+        self.operate(run_id, tasks, None).await
+    }
+
+    async fn mark_tasks(
+        &self,
+        run_id: &str,
+        tasks: &[String],
+        state: TaskState,
+    ) -> Result<RunRecord, StoreError> {
+        if !state.is_terminal() {
+            return Err(StoreError::Invalid(format!(
+                "tasks can only be marked with a terminal state, not {state}"
+            )));
+        }
+        self.operate(run_id, tasks, Some(state)).await
+    }
+
+    async fn push_command(
+        &self,
+        run_id: &str,
+        command: RunCommand,
+        by: &str,
+    ) -> Result<CommandRecord, StoreError> {
+        let mut tx = self.pool.begin().await.map_err(backend)?;
+        // Locked against the run finishing meanwhile.
+        let run: Option<(String, String)> =
+            sqlx::query_as("SELECT state, dag_name FROM runs WHERE run_id = $1 FOR UPDATE")
+                .bind(run_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(backend)?;
+        let Some((state, dag)) = run else {
+            return Err(StoreError::UnknownRun(run_id.to_owned()));
+        };
+        if parse_enum::<RunState>(state)?.is_terminal() {
+            return Err(StoreError::RunFinished(run_id.to_owned()));
+        }
+        let at = micros(Utc::now());
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO commands (run_id, command, by_whom, at) VALUES ($1, $2, $3, $4)
+             RETURNING id",
+        )
+        .bind(run_id)
+        .bind(Json(&command))
+        .bind(by)
+        .bind(at)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(backend)?;
+        let id = u64::try_from(id).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+        let change = ChangeKind::Command {
+            run_id: run_id.to_owned(),
+            dag,
+            id,
+        };
+        record(&mut tx, &[change]).await?;
+        tx.commit().await.map_err(backend)?;
+        Ok(CommandRecord {
+            id,
+            run_id: run_id.to_owned(),
+            command,
+            by: by.to_owned(),
+            at,
+        })
+    }
+
+    async fn pending_commands(&self, run_id: &str) -> Result<Vec<CommandRecord>, StoreError> {
+        let rows: Vec<(i64, Json<RunCommand>, String, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT id, command, by_whom, at FROM commands WHERE run_id = $1 ORDER BY id",
+        )
+        .bind(run_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(backend)?;
+        rows.into_iter()
+            .map(|(id, Json(command), by, at)| {
+                Ok(CommandRecord {
+                    id: u64::try_from(id).map_err(|e| StoreError::Corrupt(e.to_string()))?,
+                    run_id: run_id.to_owned(),
+                    command,
+                    by,
+                    at,
+                })
+            })
+            .collect()
+    }
+
+    async fn ack_commands(
+        &self,
+        run_id: &str,
+        fence: Option<&Fence>,
+        ids: &[u64],
+    ) -> Result<(), StoreError> {
+        let ids: Vec<i64> = ids
+            .iter()
+            .filter_map(|&id| i64::try_from(id).ok())
+            .collect();
+        let mut tx = self.pool.begin().await.map_err(backend)?;
+        let lease: Option<(Option<String>, i64)> = sqlx::query_as(
+            "SELECT lease_owner, lease_token FROM runs WHERE run_id = $1 FOR UPDATE",
+        )
+        .bind(run_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(backend)?;
+        let Some((lease_owner, lease_token)) = lease else {
+            return Err(StoreError::UnknownRun(run_id.to_owned()));
+        };
+        check_fence(run_id, fence, lease_owner.as_deref(), lease_token)?;
+        sqlx::query("DELETE FROM commands WHERE run_id = $1 AND id = ANY($2)")
+            .bind(run_id)
+            .bind(&ids)
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
+        tx.commit().await.map_err(backend)
     }
 
     async fn changes_since(

@@ -325,6 +325,38 @@ pub enum ChangeKind {
         dag: String,
         paused: bool,
     },
+    /// A command for the scheduler driving the run (see
+    /// [`MetadataStore::push_command`]).
+    Command {
+        run_id: String,
+        dag: String,
+        id: u64,
+    },
+}
+
+/// An instruction for whichever scheduler drives a run. Applying one is
+/// idempotent, so a command is applied at least once: a scheduler that
+/// dies between applying and acknowledging it leaves it for the next.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum RunCommand {
+    /// Stop the run: in-flight attempts are aborted and every unfinished
+    /// task fails, so the run fails.
+    Cancel,
+    /// Stop these tasks the same way (without retries); the run goes on.
+    CancelTasks { tasks: Vec<String> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandRecord {
+    /// Increases with every command pushed to the store.
+    pub id: u64,
+    pub run_id: String,
+    pub command: RunCommand,
+    /// Who asked, for the record (e.g. `api`, a user name).
+    pub by: String,
+    pub at: DateTime<Utc>,
 }
 
 /// A DAG known to the store: its current definition and operator settings.
@@ -461,6 +493,12 @@ pub enum StoreError {
         owner: String,
         token: u64,
     },
+    #[error("run `{0}` is still active")]
+    RunActive(String),
+    #[error("run `{0}` has finished")]
+    RunFinished(String),
+    #[error("invalid request: {0}")]
+    Invalid(String),
     #[error("corrupt record: {0}")]
     Corrupt(String),
     /// Backend-specific failure (I/O, connection, ...).
@@ -603,6 +641,52 @@ pub trait MetadataStore: Clone + Send + Sync + 'static {
         &self,
         name: &str,
     ) -> impl Future<Output = Result<Vec<RunRecord>, StoreError>> + Send;
+
+    // --- Operator actions ---
+
+    /// Sets `tasks` of a finished run back to `pending` (keeping their
+    /// `try_number`, so attempt numbers keep growing) and the run to
+    /// `queued`, to run them again. Fails with [`StoreError::RunActive`] if
+    /// the run hasn't finished, or [`StoreError::UnknownTask`]; either way
+    /// nothing changes. Callers choose the tasks (e.g. with their
+    /// downstream, see `Dag::with_downstream`).
+    fn clear_tasks(
+        &self,
+        run_id: &str,
+        tasks: &[String],
+    ) -> impl Future<Output = Result<RunRecord, StoreError>> + Send;
+
+    /// Sets `tasks` of a finished run to the terminal `state` and the run
+    /// to the state its tasks now imply (see [`RunState::of_tasks`]).
+    fn mark_tasks(
+        &self,
+        run_id: &str,
+        tasks: &[String],
+        state: TaskState,
+    ) -> impl Future<Output = Result<RunRecord, StoreError>> + Send;
+
+    /// Queues `command` for the scheduler driving (or next starting) an
+    /// active run. Fails with [`StoreError::RunFinished`] for a finished run.
+    fn push_command(
+        &self,
+        run_id: &str,
+        command: RunCommand,
+        by: &str,
+    ) -> impl Future<Output = Result<CommandRecord, StoreError>> + Send;
+
+    /// A run's unacknowledged commands, oldest first.
+    fn pending_commands(
+        &self,
+        run_id: &str,
+    ) -> impl Future<Output = Result<Vec<CommandRecord>, StoreError>> + Send;
+
+    /// Removes applied commands; fenced like the scheduler's other writes.
+    fn ack_commands(
+        &self,
+        run_id: &str,
+        fence: Option<&Fence>,
+        ids: &[u64],
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
     // --- Change feed ---
 

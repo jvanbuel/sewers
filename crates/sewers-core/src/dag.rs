@@ -148,6 +148,8 @@ pub enum DagError {
     ZeroActiveRuns,
     #[error("invalid task id `{0}`: use only ASCII letters, digits, `_`, `-` and `.`")]
     InvalidTaskId(String),
+    #[error("DAG has no task `{0}`")]
+    UnknownTask(String),
     #[error("task `{0}` is defined more than once")]
     DuplicateTask(String),
     #[error("task `{task}` depends on unknown task `{dependency}`")]
@@ -291,6 +293,33 @@ impl Dag {
     /// First scheduled time strictly after `t`, or `None` for unscheduled DAGs.
     pub fn next_fire_after(&self, t: DateTime<Utc>) -> Option<DateTime<Utc>> {
         self.cron.as_ref()?.find_next_occurrence(&t, false).ok()
+    }
+
+    /// `tasks` and everything downstream of them, in execution order.
+    pub fn with_downstream<'a>(
+        &self,
+        tasks: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Vec<String>, DagError> {
+        let mut marked = vec![false; self.spec.tasks.len()];
+        let mut stack = Vec::new();
+        for id in tasks {
+            let pos = self
+                .position(id)
+                .ok_or_else(|| DagError::UnknownTask(id.to_owned()))?;
+            stack.push(pos);
+        }
+        while let Some(pos) = stack.pop() {
+            if !std::mem::replace(&mut marked[pos], true) {
+                stack.extend(self.downstream_positions(pos));
+            }
+        }
+        Ok(self
+            .topo
+            .iter()
+            .map(|&n| self.graph[n])
+            .filter(|&pos| marked[pos])
+            .map(|pos| self.spec.tasks[pos].id.clone())
+            .collect())
     }
 
     pub fn spec(&self) -> &DagSpec {
@@ -581,6 +610,32 @@ tasks:
         let zero =
             parse("name: x\nmax_active_runs: 0\ntasks:\n  - { id: a, run: { type: empty } }\n");
         assert!(matches!(zero, Err(DagError::ZeroActiveRuns)), "{zero:?}");
+    }
+
+    #[test]
+    fn collects_tasks_with_their_downstream() {
+        let dag = parse(DIAMOND).unwrap();
+        // In execution order (the DAG's topological order), each once.
+        let order: Vec<&str> = dag.topological_order().collect();
+        let in_order = |ids: &[&str]| -> Vec<String> {
+            order
+                .iter()
+                .filter(|t| ids.contains(t))
+                .map(|t| (*t).to_owned())
+                .collect()
+        };
+        assert_eq!(dag.with_downstream(["b"]).unwrap(), ["b", "d"]);
+        assert_eq!(
+            dag.with_downstream(["c", "b", "c"]).unwrap(),
+            in_order(&["b", "c", "d"])
+        );
+        assert_eq!(dag.with_downstream(["a"]).unwrap(), order);
+        assert_eq!(dag.with_downstream(["d"]).unwrap(), ["d"]);
+        let err = dag.with_downstream(["nope"]).unwrap_err();
+        assert!(
+            matches!(err, DagError::UnknownTask(ref t) if t == "nope"),
+            "{err}"
+        );
     }
 
     #[test]

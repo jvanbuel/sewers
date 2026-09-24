@@ -14,9 +14,9 @@ use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, Tab
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sewers_core::{
-    Change, ChangeCursor, ChangeKind, ChangeSignal, DagRecord, DagSpec, Fence, Lease,
-    MetadataStore, NewRun, RunPage, RunQuery, RunRecord, RunState, StoreError, TaskInstance,
-    TaskState, lease_expiry,
+    Change, ChangeCursor, ChangeKind, ChangeSignal, CommandRecord, DagRecord, DagSpec, Fence,
+    Lease, MetadataStore, NewRun, RunCommand, RunPage, RunQuery, RunRecord, RunState, StoreError,
+    TaskInstance, TaskState, lease_expiry,
 };
 
 /// run_id -> JSON [`RunRecord`]
@@ -34,6 +34,12 @@ const RUNS_BY_DAG: TableDefinition<(&str, i64, &str), ()> = TableDefinition::new
 /// seq -> JSON [`Change`]: the change feed, in commit order (redb has one
 /// writer at a time).
 const CHANGES: TableDefinition<u64, &str> = TableDefinition::new("changes");
+/// command id -> JSON [`CommandRecord`], until acknowledged. Few at a time,
+/// so reads scan it.
+const COMMANDS: TableDefinition<u64, &str> = TableDefinition::new("commands");
+/// Counters.
+const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
+const LAST_COMMAND_ID: &str = "last_command_id";
 /// DAG name -> JSON [`DagRecord`]
 const REGISTRY: TableDefinition<&str, &str> = TableDefinition::new("dag_registry");
 /// run_id -> JSON [`LeaseRow`]
@@ -126,6 +132,8 @@ impl RedbStore {
         db!(txn.open_table(RUNS_BY_TIME))?;
         db!(txn.open_table(RUNS_BY_DAG))?;
         db!(txn.open_table(CHANGES))?;
+        db!(txn.open_table(COMMANDS))?;
+        db!(txn.open_table(META))?;
         // Files written before the indexes existed: build them once.
         let (runs, indexed) = (
             db!(db!(txn.open_table(RUNS))?.len())?,
@@ -267,6 +275,86 @@ impl MetadataStore for RedbStore {
     async fn start_queued_runs(&self, name: &str) -> Result<Vec<RunRecord>, StoreError> {
         let name = name.to_owned();
         self.blocking(move |db| db.start_queued_runs(&name)).await
+    }
+
+    async fn clear_tasks(&self, run_id: &str, tasks: &[String]) -> Result<RunRecord, StoreError> {
+        let (run_id, tasks) = (run_id.to_owned(), tasks.to_vec());
+        self.blocking(move |db| db.operate(&run_id, &tasks, None))
+            .await
+    }
+
+    async fn mark_tasks(
+        &self,
+        run_id: &str,
+        tasks: &[String],
+        state: TaskState,
+    ) -> Result<RunRecord, StoreError> {
+        if !state.is_terminal() {
+            return Err(StoreError::Invalid(format!(
+                "tasks can only be marked with a terminal state, not {state}"
+            )));
+        }
+        let (run_id, tasks) = (run_id.to_owned(), tasks.to_vec());
+        self.blocking(move |db| db.operate(&run_id, &tasks, Some(state)))
+            .await
+    }
+
+    async fn push_command(
+        &self,
+        run_id: &str,
+        command: RunCommand,
+        by: &str,
+    ) -> Result<CommandRecord, StoreError> {
+        let (run_id, by) = (run_id.to_owned(), by.to_owned());
+        self.blocking(move |db| db.push_command(&run_id, command, &by))
+            .await
+    }
+
+    async fn pending_commands(&self, run_id: &str) -> Result<Vec<CommandRecord>, StoreError> {
+        let run_id = run_id.to_owned();
+        self.blocking(move |db| {
+            let txn = db!(db.db.begin_read())?;
+            let commands = db!(txn.open_table(COMMANDS))?;
+            let mut out = Vec::new();
+            for entry in db!(commands.iter())? {
+                let command: CommandRecord = de(db!(entry)?.1.value())?;
+                if command.run_id == run_id {
+                    out.push(command);
+                }
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn ack_commands(
+        &self,
+        run_id: &str,
+        fence: Option<&Fence>,
+        ids: &[u64],
+    ) -> Result<(), StoreError> {
+        let (run_id, fence, ids) = (run_id.to_owned(), fence.cloned(), ids.to_vec());
+        self.blocking(move |db| {
+            let txn = db!(db.db.begin_write())?;
+            {
+                if db!(db!(txn.open_table(RUNS))?.get(run_id.as_str()))?.is_none() {
+                    return Err(StoreError::UnknownRun(run_id));
+                }
+                check_fence(&txn, &run_id, fence.as_ref())?;
+                let mut commands = db!(txn.open_table(COMMANDS))?;
+                for id in ids {
+                    let ours = match db!(commands.get(id))? {
+                        Some(raw) => de::<CommandRecord>(raw.value())?.run_id == run_id,
+                        None => false,
+                    };
+                    if ours {
+                        db!(commands.remove(id))?;
+                    }
+                }
+            }
+            db!(txn.commit())
+        })
+        .await
     }
 
     async fn changes_since(
@@ -731,6 +819,130 @@ impl Inner {
             .collect();
         self.commit_recording(txn, kinds)?;
         Ok(started)
+    }
+
+    /// Clears (`mark: None`) or marks `tasks` of a finished run.
+    fn operate(
+        &self,
+        run_id: &str,
+        tasks: &[String],
+        mark: Option<TaskState>,
+    ) -> Result<RunRecord, StoreError> {
+        let txn = db!(self.db.begin_write())?;
+        let mut kinds = Vec::new();
+        let run = {
+            let mut runs = db!(txn.open_table(RUNS))?;
+            let mut run: RunRecord = match db!(runs.get(run_id))? {
+                Some(raw) => de(raw.value())?,
+                None => return Err(StoreError::UnknownRun(run_id.to_owned())),
+            };
+            if !run.state.is_terminal() {
+                return Err(StoreError::RunActive(run_id.to_owned()));
+            }
+            let now = Utc::now();
+            let mut table = db!(txn.open_table(TASKS))?;
+            for task in tasks {
+                let mut ti: TaskInstance = match db!(table.get((run_id, task.as_str())))? {
+                    Some(raw) => de(raw.value())?,
+                    None => {
+                        return Err(StoreError::UnknownTask {
+                            run: run_id.to_owned(),
+                            task: task.clone(),
+                        });
+                    }
+                };
+                match mark {
+                    Some(state) => {
+                        ti.state = state;
+                        ti.ended_at.get_or_insert(now);
+                    }
+                    None => {
+                        ti.state = TaskState::Pending;
+                        ti.started_at = None;
+                        ti.ended_at = None;
+                        ti.last_error = None;
+                    }
+                }
+                db!(table.insert((run_id, task.as_str()), ser(&ti)?.as_str()))?;
+                kinds.push(ChangeKind::TaskState {
+                    run_id: run_id.to_owned(),
+                    dag: run.dag_name.clone(),
+                    task_id: task.clone(),
+                    state: ti.state,
+                    try_number: ti.try_number,
+                });
+            }
+            match mark {
+                Some(_) => {
+                    let mut states = Vec::new();
+                    for entry in db!(table.range((run_id, "")..))? {
+                        let (key, raw) = db!(entry)?;
+                        if key.value().0 != run_id {
+                            break;
+                        }
+                        states.push(de::<TaskInstance>(raw.value())?.state);
+                    }
+                    run.state = RunState::of_tasks(states);
+                    run.ended_at = Some(now);
+                }
+                None => {
+                    run.state = RunState::Queued;
+                    run.started_at = None;
+                    run.ended_at = None;
+                    db!(db!(txn.open_table(ACTIVE))?.insert(run_id, ()))?;
+                }
+            }
+            db!(runs.insert(run_id, ser(&run)?.as_str()))?;
+            kinds.push(ChangeKind::RunState {
+                run_id: run_id.to_owned(),
+                dag: run.dag_name.clone(),
+                state: run.state,
+            });
+            run
+        };
+        self.commit_recording(txn, kinds)?;
+        Ok(run)
+    }
+
+    fn push_command(
+        &self,
+        run_id: &str,
+        command: RunCommand,
+        by: &str,
+    ) -> Result<CommandRecord, StoreError> {
+        let txn = db!(self.db.begin_write())?;
+        let record = {
+            let run: RunRecord = match db!(db!(txn.open_table(RUNS))?.get(run_id))? {
+                Some(raw) => de(raw.value())?,
+                None => return Err(StoreError::UnknownRun(run_id.to_owned())),
+            };
+            if run.state.is_terminal() {
+                return Err(StoreError::RunFinished(run_id.to_owned()));
+            }
+            // A counter, not the table's last key: acknowledging commands
+            // empties the table, and ids must never be reused.
+            let mut meta = db!(txn.open_table(META))?;
+            let id = db!(meta.get(LAST_COMMAND_ID))?.map_or(0, |v| v.value()) + 1;
+            db!(meta.insert(LAST_COMMAND_ID, id))?;
+            let mut commands = db!(txn.open_table(COMMANDS))?;
+            let record = CommandRecord {
+                id,
+                run_id: run_id.to_owned(),
+                command,
+                by: by.to_owned(),
+                at: Utc::now(),
+            };
+            db!(commands.insert(record.id, ser(&record)?.as_str()))?;
+            (record, run.dag_name)
+        };
+        let (record, dag) = record;
+        let change = ChangeKind::Command {
+            run_id: run_id.to_owned(),
+            dag,
+            id: record.id,
+        };
+        self.commit_recording(txn, vec![change])?;
+        Ok(record)
     }
 
     fn register_dag(&self, dag: &DagSpec, owner: &str) -> Result<DagRecord, StoreError> {

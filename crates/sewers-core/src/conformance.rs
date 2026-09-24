@@ -18,8 +18,8 @@ use crate::dag::{Dag, DagSpec};
 use crate::runner::RunnerRegistry;
 use crate::state::{RunState, TaskState};
 use crate::store::{
-    Change, ChangeCursor, ChangeKind, DagRecord, Fence, MetadataStore, NewRun, RunQuery, RunRecord,
-    RunTrigger, StoreError, TaskInstance, dag_hash,
+    Change, ChangeCursor, ChangeKind, DagRecord, Fence, MetadataStore, NewRun, RunCommand,
+    RunQuery, RunRecord, RunTrigger, StoreError, TaskInstance, dag_hash,
 };
 
 /// Runs every conformance case, each against a fresh store from `fresh`.
@@ -63,6 +63,11 @@ where
     records_promotions(fresh().await).await;
     waiting_returns_at_once_when_changes_are_there(fresh().await).await;
     prunes_old_changes(fresh().await).await;
+    clears_tasks_of_finished_runs(fresh().await).await;
+    refuses_to_clear_active_runs_or_unknown_tasks(fresh().await).await;
+    marks_tasks_of_finished_runs(fresh().await).await;
+    queues_commands_for_active_runs(fresh().await).await;
+    acknowledging_commands_needs_the_lease(fresh().await).await;
 }
 
 /// A two-task DAG (`a` -> `b`) of `empty` tasks named `name`.
@@ -1060,4 +1065,224 @@ async fn prunes_old_changes(store: impl MetadataStore) {
         matches!(&left[0].kind, ChangeKind::RunCreated { run_id, .. } if run_id == "new"),
         "{left:?}"
     );
+}
+
+/// A finished two-task run: `a` succeeded on its second try, `b` failed.
+async fn finished_run(store: &impl MetadataStore, run_id: &str) {
+    store.create_run(run_id, &two_task_dag("d")).await.unwrap();
+    let mut a = with_state("a", TaskState::Success, 2);
+    a.started_at = Some(chrono::Utc::now());
+    a.ended_at = Some(chrono::Utc::now());
+    let mut b = with_state("b", TaskState::Failed, 1);
+    b.ended_at = Some(chrono::Utc::now());
+    b.last_error = Some("boom".into());
+    store
+        .commit_batch(
+            run_id,
+            vec![(TaskState::Pending, a), (TaskState::Pending, b)],
+        )
+        .await
+        .unwrap();
+    store.set_run_state(run_id, RunState::Failed).await.unwrap();
+}
+
+async fn clears_tasks_of_finished_runs(store: impl MetadataStore) {
+    finished_run(&store, "r1").await;
+    let before = store.task_instances("r1").await.unwrap();
+    let head = store.change_head().await.unwrap();
+
+    let run = store.clear_tasks("r1", &["b".to_owned()]).await.unwrap();
+    assert_eq!(
+        run.state,
+        RunState::Queued,
+        "waits for a slot like a new run"
+    );
+    assert_eq!((run.started_at, run.ended_at), (None, None));
+    assert_eq!(store.get_run("r1").await.unwrap().as_ref(), Some(&run));
+    assert_eq!(ids(store.active_runs().await.unwrap()), ["r1"]);
+
+    let tis = store.task_instances("r1").await.unwrap();
+    assert_eq!(tis["a"], before["a"], "untouched");
+    let b = &tis["b"];
+    assert_eq!(b.state, TaskState::Pending);
+    assert_eq!(b.try_number, 1, "kept, so the next attempt is number 2");
+    assert_eq!((b.ended_at, b.last_error.as_deref()), (None, None));
+
+    let changes = kinds(&all_changes(&store, head.as_ref()).await);
+    assert!(changes.contains(&ChangeKind::RunState {
+        run_id: "r1".into(),
+        dag: "d".into(),
+        state: RunState::Queued
+    }));
+    assert!(changes.contains(&ChangeKind::TaskState {
+        run_id: "r1".into(),
+        dag: "d".into(),
+        task_id: "b".into(),
+        state: TaskState::Pending,
+        try_number: 1
+    }));
+}
+
+async fn refuses_to_clear_active_runs_or_unknown_tasks(store: impl MetadataStore) {
+    store.create_run("live", &two_task_dag("d")).await.unwrap();
+    let err = store
+        .clear_tasks("live", &["a".to_owned()])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, StoreError::RunActive(ref r) if r == "live"),
+        "{err}"
+    );
+    let err = store
+        .clear_tasks("nope", &["a".to_owned()])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::UnknownRun(_)), "{err}");
+
+    finished_run(&store, "done").await;
+    let head = store.change_head().await.unwrap();
+    let err = store
+        .clear_tasks("done", &["b".to_owned(), "zzz".to_owned()])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, StoreError::UnknownTask { ref task, .. } if task == "zzz"),
+        "{err}"
+    );
+    // Nothing changed.
+    assert_eq!(
+        store.get_run("done").await.unwrap().unwrap().state,
+        RunState::Failed
+    );
+    assert_eq!(
+        store.task_instances("done").await.unwrap()["b"].state,
+        TaskState::Failed
+    );
+    assert!(all_changes(&store, head.as_ref()).await.is_empty());
+}
+
+async fn marks_tasks_of_finished_runs(store: impl MetadataStore) {
+    finished_run(&store, "r1").await;
+    let run = store
+        .mark_tasks("r1", &["b".to_owned()], TaskState::Success)
+        .await
+        .unwrap();
+    assert_eq!(run.state, RunState::Success, "no failed task left");
+    assert!(run.ended_at.is_some());
+    let b = &store.task_instances("r1").await.unwrap()["b"];
+    assert_eq!((b.state, b.try_number), (TaskState::Success, 1));
+
+    let run = store
+        .mark_tasks("r1", &["a".to_owned()], TaskState::Failed)
+        .await
+        .unwrap();
+    assert_eq!(run.state, RunState::Failed);
+
+    let err = store
+        .mark_tasks("r1", &["a".to_owned()], TaskState::Running)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::Invalid(_)), "{err}");
+    store.create_run("live", &two_task_dag("d")).await.unwrap();
+    let err = store
+        .mark_tasks("live", &["a".to_owned()], TaskState::Success)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::RunActive(_)), "{err}");
+}
+
+async fn queues_commands_for_active_runs(store: impl MetadataStore) {
+    let dag = two_task_dag("d");
+    store.create_run("r1", &dag).await.unwrap();
+    store
+        .create_run_with(NewRun::new("q", &dag).queued())
+        .await
+        .unwrap();
+    let head = store.change_head().await.unwrap();
+
+    let first = store
+        .push_command(
+            "r1",
+            RunCommand::CancelTasks {
+                tasks: vec!["a".into()],
+            },
+            "api",
+        )
+        .await
+        .unwrap();
+    let second = store
+        .push_command("r1", RunCommand::Cancel, "cli")
+        .await
+        .unwrap();
+    assert!(second.id > first.id);
+    assert_eq!((first.run_id.as_str(), first.by.as_str()), ("r1", "api"));
+    // Queued runs take commands too; they apply once the run starts.
+    store
+        .push_command("q", RunCommand::Cancel, "api")
+        .await
+        .unwrap();
+
+    let pending = store.pending_commands("r1").await.unwrap();
+    assert_eq!(pending, [first.clone(), second.clone()]);
+    assert_eq!(store.pending_commands("q").await.unwrap().len(), 1);
+    assert!(store.pending_commands("nope").await.unwrap().is_empty());
+    assert!(
+        kinds(&all_changes(&store, head.as_ref()).await).contains(&ChangeKind::Command {
+            run_id: "r1".into(),
+            dag: "d".into(),
+            id: second.id
+        })
+    );
+
+    store.set_run_state("r1", RunState::Failed).await.unwrap();
+    let err = store
+        .push_command("r1", RunCommand::Cancel, "api")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, StoreError::RunFinished(ref r) if r == "r1"),
+        "{err}"
+    );
+    let err = store
+        .push_command("nope", RunCommand::Cancel, "api")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::UnknownRun(_)), "{err}");
+}
+
+async fn acknowledging_commands_needs_the_lease(store: impl MetadataStore) {
+    store.create_run("r1", &two_task_dag("d")).await.unwrap();
+    let a = store
+        .push_command("r1", RunCommand::Cancel, "api")
+        .await
+        .unwrap();
+    let b = store
+        .push_command("r1", RunCommand::Cancel, "api")
+        .await
+        .unwrap();
+    let lease = store.acquire_lease("r1", "x", LONG).await.unwrap();
+    store
+        .ack_commands("r1", Some(&lease.fence()), &[a.id])
+        .await
+        .unwrap();
+    assert_eq!(
+        store.pending_commands("r1").await.unwrap(),
+        std::slice::from_ref(&b)
+    );
+
+    let stale = Fence {
+        owner: "x".into(),
+        token: lease.token + 1,
+    };
+    let err = store
+        .ack_commands("r1", Some(&stale), &[b.id])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::StaleLease { .. }), "{err}");
+    assert_eq!(store.pending_commands("r1").await.unwrap(), [b]);
+    // Acknowledging twice, or an unknown id, is harmless.
+    store
+        .ack_commands("r1", Some(&lease.fence()), &[a.id, 999])
+        .await
+        .unwrap();
 }

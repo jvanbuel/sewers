@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use chrono::Utc;
 use sewers_core::{
-    Dag, Fence, MetadataStore, NewRun, Readiness, RunRecord, RunState, RunTrigger, RunnerRegistry,
-    StoreError, TaskContext, TaskInstance, TaskOutcome, TaskState, UpstreamCounts,
+    Dag, Fence, MetadataStore, NewRun, Readiness, RunCommand, RunRecord, RunState, RunTrigger,
+    RunnerRegistry, StoreError, TaskContext, TaskInstance, TaskOutcome, TaskState, UpstreamCounts,
 };
 use tokio::sync::mpsc;
 
@@ -191,6 +191,18 @@ impl<S: MetadataStore> Scheduler<S> {
 
     /// Like [`Scheduler::drive`], also reporting how much work the loop did.
     pub async fn drive_with_stats(&self, run_id: &str) -> Result<RunReport, SchedulerError> {
+        self.drive_nudged(run_id, None).await
+    }
+
+    /// Like [`Scheduler::drive_with_stats`], also checking the run's
+    /// commands (see [`MetadataStore::push_command`]) whenever `nudges`
+    /// yields, rather than only on lease renewals. The daemon nudges from
+    /// the change feed.
+    pub async fn drive_nudged(
+        &self,
+        run_id: &str,
+        nudges: Option<mpsc::UnboundedReceiver<()>>,
+    ) -> Result<RunReport, SchedulerError> {
         let record = self
             .store
             .get_run(run_id)
@@ -232,7 +244,7 @@ impl<S: MetadataStore> Scheduler<S> {
                 },
                 e => e.into(),
             })?;
-        let result = self.drive_leased(run_id, dag, lease.fence()).await;
+        let result = self.drive_leased(run_id, dag, lease.fence(), nudges).await;
         // A lost lease belongs to someone else now; anything else is ours to
         // give back so nobody has to wait out the TTL.
         if !matches!(result, Err(SchedulerError::LeaseLost { .. }))
@@ -248,6 +260,7 @@ impl<S: MetadataStore> Scheduler<S> {
         run_id: &str,
         dag: Dag,
         fence: Fence,
+        nudges: Option<mpsc::UnboundedReceiver<()>>,
     ) -> Result<RunReport, SchedulerError> {
         // The run may have finished between the first read and taking the
         // lease (another scheduler completed it).
@@ -265,11 +278,21 @@ impl<S: MetadataStore> Scheduler<S> {
         let instances = self.store.task_instances(run_id).await?;
         let mut run = RunDriver::new(self.clone(), &record, dag, fence, instances)?;
         run.recover()?;
-        let state = run.event_loop().await?;
+        // Commands that arrived while the run was queued or undriven.
+        run.apply_commands().await?;
+        let state = run.event_loop(nudges).await?;
         Ok(RunReport {
             state,
             stats: run.stats,
         })
+    }
+}
+
+/// The next nudge, or never if there is no nudge channel.
+async fn next_nudge(nudges: &mut Option<mpsc::UnboundedReceiver<()>>) -> Option<()> {
+    match nudges {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -332,6 +355,8 @@ struct RunDriver<S> {
     stats: RunStats,
     tx: mpsc::UnboundedSender<Event>,
     rx: mpsc::UnboundedReceiver<Event>,
+    /// Set by a `Cancel` command: who cancelled the run.
+    cancelled_by: Option<String>,
 }
 
 impl<S: MetadataStore> RunDriver<S> {
@@ -389,6 +414,7 @@ impl<S: MetadataStore> RunDriver<S> {
             stats: RunStats::default(),
             tx,
             rx,
+            cancelled_by: None,
         })
     }
 
@@ -426,7 +452,10 @@ impl<S: MetadataStore> RunDriver<S> {
         Ok(())
     }
 
-    async fn event_loop(&mut self) -> Result<RunState, SchedulerError> {
+    async fn event_loop(
+        &mut self,
+        mut nudges: Option<mpsc::UnboundedReceiver<()>>,
+    ) -> Result<RunState, SchedulerError> {
         let mut renew = tokio::time::interval(self.sched.lease_ttl / 3);
         renew.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         renew.tick().await; // The first tick is immediate; the lease is fresh.
@@ -453,7 +482,14 @@ impl<S: MetadataStore> RunDriver<S> {
                         self.handle(event)?;
                     }
                 }
-                _ = renew.tick() => self.renew_lease().await?,
+                _ = renew.tick() => {
+                    self.renew_lease().await?;
+                    self.apply_commands().await?;
+                }
+                nudge = next_nudge(&mut nudges) => match nudge {
+                    Some(()) => self.apply_commands().await?,
+                    None => nudges = None,
+                },
             }
         }
     }
@@ -498,15 +534,91 @@ impl<S: MetadataStore> RunDriver<S> {
     fn handle(&mut self, event: Event) -> Result<(), SchedulerError> {
         match event {
             Event::TaskFinished { pos, outcome } => {
+                // A cancelled attempt may have finished just before it was
+                // aborted; the task is already failed.
+                if self.in_flight.remove(&pos).is_none() {
+                    return Ok(());
+                }
                 self.running -= 1;
-                self.in_flight.remove(&pos);
                 self.finish_attempt(pos, outcome)
             }
             Event::RetryDue { pos } => {
                 self.retries_pending -= 1;
+                // Unless the task was cancelled while it waited.
+                if self.instances[pos].state != TaskState::UpForRetry {
+                    return Ok(());
+                }
                 self.transition(pos, TaskState::Queued, |_| {})
             }
         }
+    }
+
+    /// Applies the run's pending commands, commits the result, and then
+    /// acknowledges them (so a crash in between re-applies them, which is
+    /// harmless: cancelling is idempotent).
+    async fn apply_commands(&mut self) -> Result<(), SchedulerError> {
+        let commands = self.sched.store.pending_commands(&self.run_id).await?;
+        if commands.is_empty() {
+            return Ok(());
+        }
+        for c in &commands {
+            tracing::info!(run = %self.run_id, by = %c.by, command = ?c.command, "applying command");
+            match &c.command {
+                RunCommand::Cancel => self.cancel_run(&c.by)?,
+                RunCommand::CancelTasks { tasks } => {
+                    for task in tasks {
+                        match self.dag.position(task) {
+                            Some(pos) => self.cancel_task(pos, &c.by)?,
+                            None => tracing::warn!(run = %self.run_id, %task,
+                                "cannot cancel unknown task"),
+                        }
+                    }
+                }
+                other => tracing::warn!(run = %self.run_id, command = ?other,
+                    "ignoring a command this scheduler doesn't know"),
+            }
+        }
+        self.flush().await?;
+        let ids: Vec<u64> = commands.iter().map(|c| c.id).collect();
+        self.sched
+            .store
+            .ack_commands(&self.run_id, Some(&self.fence), &ids)
+            .await
+            .map_err(|e| self.fenced_error(e))
+    }
+
+    /// Fails an unfinished task without retrying it, aborting its attempt if
+    /// one is in flight.
+    fn cancel_task(&mut self, pos: usize, by: &str) -> Result<(), SchedulerError> {
+        if self.instances[pos].state.is_terminal() {
+            return Ok(());
+        }
+        if let Some(attempt) = self.in_flight.remove(&pos) {
+            attempt.abort();
+            self.running -= 1;
+        }
+        let now = Utc::now();
+        let reason = format!("cancelled by {by}");
+        self.transition(pos, TaskState::Failed, |ti| {
+            ti.ended_at = Some(now);
+            ti.last_error = Some(reason);
+        })
+    }
+
+    /// Fails every started task and skips the rest (so no cleanup or alert
+    /// task starts either); the run then fails.
+    fn cancel_run(&mut self, by: &str) -> Result<(), SchedulerError> {
+        self.cancelled_by = Some(by.to_owned());
+        let now = Utc::now();
+        for pos in 0..self.instances.len() {
+            match self.instances[pos].state {
+                TaskState::Pending => {
+                    self.transition(pos, TaskState::Skipped, |ti| ti.ended_at = Some(now))?
+                }
+                _ => self.cancel_task(pos, by)?,
+            }
+        }
+        Ok(())
     }
 
     /// Applies trigger rules to pending tasks whose upstreams changed.
@@ -678,16 +790,10 @@ impl<S: MetadataStore> RunDriver<S> {
     }
 
     async fn finalize(&mut self) -> Result<RunState, SchedulerError> {
-        // Skipped tasks (e.g. an unneeded failure alert) don't fail the run;
-        // any failed task does, even if cleanup tasks ran afterwards.
-        let failed = self
-            .instances
-            .iter()
-            .any(|ti| matches!(ti.state, TaskState::Failed | TaskState::UpstreamFailed));
-        let state = if failed {
+        let state = if self.cancelled_by.is_some() {
             RunState::Failed
         } else {
-            RunState::Success
+            RunState::of_tasks(self.instances.iter().map(|ti| ti.state))
         };
         self.sched
             .store

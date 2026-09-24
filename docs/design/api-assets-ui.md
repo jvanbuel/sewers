@@ -1,6 +1,7 @@
 # Proposal: REST API, partitioned assets and a web UI
 
-Status: **proposed**. Written against `main` at `3c94a0a`.
+Status: **phase 1 implemented** (see [Phase 1 as implemented](#phase-1-as-implemented));
+phases 2–7 proposed. Written against `main` at `3c94a0a`.
 
 Decisions already taken:
 
@@ -503,3 +504,39 @@ later.
    (`s3://…`). A URI could be optional metadata on the asset definition.
 4. **Asset checks** (data quality results attached to materializations):
    natural follow-up, not in scope.
+
+## Phase 1 as implemented
+
+Commits `8c65165` (registry), `361cc74` (queued runs), `075a0e7` (run
+queries), `1681534` (change feed), and the operator-actions commit after
+them. Differences from the proposal above:
+
+- **One trait, not supertraits.** `MetadataStore` grew by about 15
+  methods, grouped by section comments. Splitting it would have changed
+  every `S: MetadataStore` bound for no behavioural gain. It can still be
+  split when a second implementation needs only part of it.
+- **Change-feed ordering on Postgres.** The proposal read only below the
+  oldest running transaction id. That horizon is cluster-wide, so any long
+  transaction (a `pg_dump`, an analytics query) stalls every reader, and
+  the tests showed it with nothing more than concurrent tests. Instead a
+  `BEFORE INSERT` statement trigger on `changes` takes a transaction-scoped
+  advisory lock, so writers record their changes and commit one at a time
+  (recording is always the last statement). `seq` order is then commit
+  order, and a `ChangeCursor` is just `seq`. The cost is serialising the
+  tail of writing transactions, which bounds cluster-wide write throughput
+  at roughly one commit per fsync.
+- **Commands cover cancellation only.** `Cancel` fails started tasks and
+  skips the rest, as Airflow's "mark run failed" does; `CancelTasks` fails
+  the named tasks without retries. Both are idempotent, so the driver
+  applies, commits, then acknowledges (at least once). Clearing or marking
+  tasks of a *running* run would need the acknowledgement in the same
+  transaction as the writes, and is left out. `clear_tasks` and
+  `mark_tasks` work on finished runs.
+- **Run queries** filter by DAG, states and partition. There are no time
+  filters yet; keyset pagination covers browsing.
+- **`max_active_runs`** also bounds scheduled ticks: a tick is skipped
+  while the DAG already has that many unfinished runs, so slow runs don't
+  build a backlog.
+- The daemon checks commands on every lease renewal and when the change
+  feed shows a command for a run it drives, and prunes changes older than
+  seven days.

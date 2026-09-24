@@ -9,8 +9,8 @@ use crate::dag::DagSpec;
 use crate::signal::ChangeSignal;
 use crate::state::{RunState, TaskState};
 use crate::store::{
-    Change, ChangeCursor, ChangeKind, DagRecord, Fence, Lease, MetadataStore, NewRun, RunPage,
-    RunQuery, RunRecord, StoreError, TaskInstance, lease_expiry,
+    Change, ChangeCursor, ChangeKind, CommandRecord, DagRecord, Fence, Lease, MetadataStore,
+    NewRun, RunCommand, RunPage, RunQuery, RunRecord, StoreError, TaskInstance, lease_expiry,
 };
 
 /// Non-durable [`MetadataStore`]; clones share the same data.
@@ -33,9 +33,31 @@ struct Inner {
     last_token: HashMap<String, u64>,
     changes: Vec<Change>,
     last_seq: u64,
+    commands: BTreeMap<u64, CommandRecord>,
+    last_command: u64,
 }
 
 impl Inner {
+    /// The finished run `run_id` and its instances of `tasks`, or why an
+    /// operator action on them is refused.
+    fn finished_run(&self, run_id: &str, tasks: &[String]) -> Result<RunRecord, StoreError> {
+        let run = self
+            .runs
+            .get(run_id)
+            .ok_or_else(|| StoreError::UnknownRun(run_id.to_owned()))?;
+        if !run.state.is_terminal() {
+            return Err(StoreError::RunActive(run_id.to_owned()));
+        }
+        let instances = &self.tasks[run_id];
+        if let Some(task) = tasks.iter().find(|t| !instances.contains_key(*t)) {
+            return Err(StoreError::UnknownTask {
+                run: run_id.to_owned(),
+                task: task.clone(),
+            });
+        }
+        Ok(run.clone())
+    }
+
     fn record(&mut self, kind: ChangeKind) {
         self.last_seq += 1;
         self.changes.push(Change {
@@ -340,6 +362,147 @@ impl MetadataStore for MemoryStore {
         }
         self.publish(db);
         Ok(started)
+    }
+
+    async fn clear_tasks(&self, run_id: &str, tasks: &[String]) -> Result<RunRecord, StoreError> {
+        let mut db = self.lock();
+        let mut run = db.finished_run(run_id, tasks)?;
+        run.state = RunState::Queued;
+        run.started_at = None;
+        run.ended_at = None;
+        db.runs.insert(run_id.to_owned(), run.clone());
+        db.active.insert(run_id.to_owned());
+        db.record(ChangeKind::RunState {
+            run_id: run_id.to_owned(),
+            dag: run.dag_name.clone(),
+            state: run.state,
+        });
+        for task in tasks {
+            let ti = db
+                .tasks
+                .get_mut(run_id)
+                .and_then(|t| t.get_mut(task))
+                .expect("checked above");
+            ti.state = TaskState::Pending;
+            ti.started_at = None;
+            ti.ended_at = None;
+            ti.last_error = None;
+            let change = ChangeKind::TaskState {
+                run_id: run_id.to_owned(),
+                dag: run.dag_name.clone(),
+                task_id: task.clone(),
+                state: ti.state,
+                try_number: ti.try_number,
+            };
+            db.record(change);
+        }
+        self.publish(db);
+        Ok(run)
+    }
+
+    async fn mark_tasks(
+        &self,
+        run_id: &str,
+        tasks: &[String],
+        state: TaskState,
+    ) -> Result<RunRecord, StoreError> {
+        if !state.is_terminal() {
+            return Err(StoreError::Invalid(format!(
+                "tasks can only be marked with a terminal state, not {state}"
+            )));
+        }
+        let mut db = self.lock();
+        let mut run = db.finished_run(run_id, tasks)?;
+        let now = Utc::now();
+        for task in tasks {
+            let ti = db
+                .tasks
+                .get_mut(run_id)
+                .and_then(|t| t.get_mut(task))
+                .expect("checked above");
+            ti.state = state;
+            ti.ended_at.get_or_insert(now);
+            let change = ChangeKind::TaskState {
+                run_id: run_id.to_owned(),
+                dag: run.dag_name.clone(),
+                task_id: task.clone(),
+                state,
+                try_number: ti.try_number,
+            };
+            db.record(change);
+        }
+        run.state = RunState::of_tasks(db.tasks[run_id].values().map(|ti| ti.state));
+        run.ended_at = Some(now);
+        db.runs.insert(run_id.to_owned(), run.clone());
+        db.record(ChangeKind::RunState {
+            run_id: run_id.to_owned(),
+            dag: run.dag_name.clone(),
+            state: run.state,
+        });
+        self.publish(db);
+        Ok(run)
+    }
+
+    async fn push_command(
+        &self,
+        run_id: &str,
+        command: RunCommand,
+        by: &str,
+    ) -> Result<CommandRecord, StoreError> {
+        let mut db = self.lock();
+        let run = db
+            .runs
+            .get(run_id)
+            .ok_or_else(|| StoreError::UnknownRun(run_id.to_owned()))?;
+        if run.state.is_terminal() {
+            return Err(StoreError::RunFinished(run_id.to_owned()));
+        }
+        let dag = run.dag_name.clone();
+        db.last_command += 1;
+        let record = CommandRecord {
+            id: db.last_command,
+            run_id: run_id.to_owned(),
+            command,
+            by: by.to_owned(),
+            at: Utc::now(),
+        };
+        db.commands.insert(record.id, record.clone());
+        db.record(ChangeKind::Command {
+            run_id: run_id.to_owned(),
+            dag,
+            id: record.id,
+        });
+        self.publish(db);
+        Ok(record)
+    }
+
+    async fn pending_commands(&self, run_id: &str) -> Result<Vec<CommandRecord>, StoreError> {
+        Ok(self
+            .lock()
+            .commands
+            .values()
+            .filter(|c| c.run_id == run_id)
+            .cloned()
+            .collect())
+    }
+
+    async fn ack_commands(
+        &self,
+        run_id: &str,
+        fence: Option<&Fence>,
+        ids: &[u64],
+    ) -> Result<(), StoreError> {
+        let mut db = self.lock();
+        if !db.runs.contains_key(run_id) {
+            return Err(StoreError::UnknownRun(run_id.to_owned()));
+        }
+        db.check_fence(run_id, fence)?;
+        for id in ids {
+            if db.commands.get(id).is_some_and(|c| c.run_id == run_id) {
+                db.commands.remove(id);
+            }
+        }
+        Ok(())
     }
 
     async fn changes_since(

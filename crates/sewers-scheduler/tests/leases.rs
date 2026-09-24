@@ -364,6 +364,39 @@ impl MetadataStore for Stealable {
     async fn start_queued_runs(&self, name: &str) -> Result<Vec<RunRecord>, StoreError> {
         self.inner.start_queued_runs(name).await
     }
+    async fn clear_tasks(&self, run_id: &str, tasks: &[String]) -> Result<RunRecord, StoreError> {
+        self.inner.clear_tasks(run_id, tasks).await
+    }
+    async fn mark_tasks(
+        &self,
+        run_id: &str,
+        tasks: &[String],
+        state: TaskState,
+    ) -> Result<RunRecord, StoreError> {
+        self.inner.mark_tasks(run_id, tasks, state).await
+    }
+    async fn push_command(
+        &self,
+        run_id: &str,
+        command: sewers_core::RunCommand,
+        by: &str,
+    ) -> Result<sewers_core::CommandRecord, StoreError> {
+        self.inner.push_command(run_id, command, by).await
+    }
+    async fn pending_commands(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<sewers_core::CommandRecord>, StoreError> {
+        self.inner.pending_commands(run_id).await
+    }
+    async fn ack_commands(
+        &self,
+        run_id: &str,
+        fence: Option<&Fence>,
+        ids: &[u64],
+    ) -> Result<(), StoreError> {
+        self.inner.ack_commands(run_id, fence, ids).await
+    }
     async fn changes_since(
         &self,
         after: Option<&ChangeCursor>,

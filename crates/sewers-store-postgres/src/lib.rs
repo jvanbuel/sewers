@@ -13,8 +13,8 @@ use chrono::{DateTime, SubsecRound, Utc};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sewers_core::{
-    DagRecord, DagSpec, Fence, Lease, MetadataStore, NewRun, RunRecord, RunState, RunTrigger,
-    StoreError, TaskInstance, TaskState,
+    DagRecord, DagSpec, Fence, Lease, MetadataStore, NewRun, RunPage, RunQuery, RunRecord,
+    RunState, RunTrigger, StoreError, TaskInstance, TaskState,
 };
 use sqlx::postgres::{PgPoolOptions, PgRow};
 use sqlx::types::Json;
@@ -481,6 +481,64 @@ impl MetadataStore for PgStore {
         .await
         .map_err(backend)?;
         Ok(())
+    }
+
+    async fn query_runs(&self, query: RunQuery) -> Result<RunPage, StoreError> {
+        if query.limit == 0 {
+            return Ok(query.page(Vec::new()));
+        }
+        let states: Vec<String> = query.states.iter().map(|s| enum_name(*s)).collect();
+        let (after_at, after_id) = match &query.after {
+            Some(c) => (Some(c.created_at), Some(c.run_id.as_str())),
+            None => (None, None),
+        };
+        // `COLLATE "C"` orders run ids bytewise, like the other stores.
+        let runs = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {RUN_COLUMNS} FROM runs
+             WHERE ($1::text IS NULL OR dag_name = $1)
+               AND (cardinality($2::text[]) = 0 OR state = ANY($2))
+               AND ($3::text IS NULL OR partition_key = $3)
+               AND ($4::timestamptz IS NULL
+                    OR (created_at, run_id COLLATE \"C\") < ($4, $5::text COLLATE \"C\"))
+             ORDER BY created_at DESC, run_id COLLATE \"C\" DESC
+             LIMIT $6"
+        )))
+        .bind(&query.dag)
+        .bind(&states)
+        .bind(&query.partition)
+        .bind(after_at)
+        .bind(after_id)
+        .bind(i64::try_from(query.limit.saturating_add(1)).unwrap_or(i64::MAX))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(backend)?
+        .into_iter()
+        .map(run_from_row)
+        .collect::<Result<Vec<_>, _>>()?;
+        Ok(query.page(runs))
+    }
+
+    async fn task_instances_for(
+        &self,
+        run_ids: &[String],
+    ) -> Result<BTreeMap<String, BTreeMap<String, TaskInstance>>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT run_id, task_id, state, try_number, started_at, ended_at, last_error, log_path
+             FROM task_instances WHERE run_id = ANY($1)",
+        )
+        .bind(run_ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(backend)?;
+        let mut out: BTreeMap<String, BTreeMap<String, TaskInstance>> = BTreeMap::new();
+        for row in rows {
+            let run_id: String = row.try_get("run_id").map_err(backend)?;
+            let ti = task_from_row(row)?;
+            out.entry(run_id)
+                .or_default()
+                .insert(ti.task_id.clone(), ti);
+        }
+        Ok(out)
     }
 
     async fn start_queued_runs(&self, name: &str) -> Result<Vec<RunRecord>, StoreError> {

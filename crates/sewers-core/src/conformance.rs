@@ -18,8 +18,8 @@ use crate::dag::{Dag, DagSpec};
 use crate::runner::RunnerRegistry;
 use crate::state::{RunState, TaskState};
 use crate::store::{
-    DagRecord, Fence, MetadataStore, NewRun, RunRecord, RunTrigger, StoreError, TaskInstance,
-    dag_hash,
+    DagRecord, Fence, MetadataStore, NewRun, RunQuery, RunRecord, RunTrigger, StoreError,
+    TaskInstance, dag_hash,
 };
 
 /// Runs every conformance case, each against a fresh store from `fresh`.
@@ -53,6 +53,9 @@ where
     starts_queued_runs_up_to_max_active_runs(fresh().await).await;
     manual_runs_count_toward_max_active_runs(fresh().await).await;
     paused_and_unknown_dags_start_nothing(fresh().await).await;
+    queries_runs_newest_first_in_pages(fresh().await).await;
+    filters_run_queries(fresh().await).await;
+    reads_task_instances_of_many_runs(fresh().await).await;
 }
 
 /// A two-task DAG (`a` -> `b`) of `empty` tasks named `name`.
@@ -708,4 +711,147 @@ async fn paused_and_unknown_dags_start_nothing(store: impl MetadataStore) {
     assert!(store.start_queued_runs("p").await.unwrap().is_empty());
     store.set_dag_paused("p", false).await.unwrap();
     assert_eq!(ids(store.start_queued_runs("p").await.unwrap()), ["p1"]);
+}
+
+/// Pages through `query` with `limit`, returning each page's run ids.
+async fn pages(store: &impl MetadataStore, mut query: RunQuery) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    loop {
+        let page = store.query_runs(query.clone()).await.unwrap();
+        out.push(ids(page.runs));
+        match page.next {
+            Some(cursor) => query.after = Some(cursor),
+            None => return out,
+        }
+        assert!(out.len() < 100, "pagination does not terminate");
+    }
+}
+
+async fn queries_runs_newest_first_in_pages(store: impl MetadataStore) {
+    for id in ["r1", "r2", "r3", "r4", "r5"] {
+        store.create_run(id, &two_task_dag("one")).await.unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let all = RunQuery {
+        limit: 2,
+        ..RunQuery::default()
+    };
+    assert_eq!(
+        pages(&store, all.clone()).await,
+        [vec!["r5", "r4"], vec!["r3", "r2"], vec!["r1"]]
+    );
+    // An exact multiple of the limit ends without an empty page.
+    let four = RunQuery {
+        limit: 5,
+        ..RunQuery::default()
+    };
+    assert_eq!(
+        pages(&store, four).await,
+        [vec!["r5", "r4", "r3", "r2", "r1"]]
+    );
+    // Runs created after a cursor was issued don't disturb later pages.
+    let first = store.query_runs(all.clone()).await.unwrap();
+    store.create_run("r6", &two_task_dag("one")).await.unwrap();
+    let second = store
+        .query_runs(RunQuery {
+            after: first.next,
+            ..all
+        })
+        .await
+        .unwrap();
+    assert_eq!(ids(second.runs), ["r3", "r2"]);
+    // Records are complete.
+    let one = store
+        .query_runs(RunQuery {
+            limit: 1,
+            ..RunQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(one.runs, [store.get_run("r6").await.unwrap().unwrap()]);
+}
+
+async fn filters_run_queries(store: impl MetadataStore) {
+    let (a, b) = (two_task_dag("a"), two_task_dag("b"));
+    store.create_run("a1", &a).await.unwrap();
+    std::thread::sleep(Duration::from_millis(2));
+    store
+        .create_run_with(NewRun::new("b1", &b).partition("eu").queued())
+        .await
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(2));
+    store
+        .create_run_with(NewRun::new("a2", &a).partition("eu"))
+        .await
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(2));
+    store.create_run("a3", &a).await.unwrap();
+    store.set_run_state("a3", RunState::Failed).await.unwrap();
+    store.set_run_state("a1", RunState::Success).await.unwrap();
+
+    let q = |f: fn(&mut RunQuery)| {
+        let mut query = RunQuery {
+            limit: 10,
+            ..RunQuery::default()
+        };
+        f(&mut query);
+        query
+    };
+    let run_ids = async |query| ids(store.query_runs(query).await.unwrap().runs);
+    assert_eq!(
+        run_ids(q(|q| q.dag = Some("a".into()))).await,
+        ["a3", "a2", "a1"]
+    );
+    assert_eq!(
+        run_ids(q(|q| q.states = vec![RunState::Queued, RunState::Running])).await,
+        ["a2", "b1"]
+    );
+    assert_eq!(
+        run_ids(q(|q| q.states = vec![RunState::Failed])).await,
+        ["a3"]
+    );
+    assert_eq!(
+        run_ids(q(|q| q.partition = Some("eu".into()))).await,
+        ["a2", "b1"]
+    );
+    assert_eq!(
+        run_ids(q(|q| {
+            q.dag = Some("a".into());
+            q.partition = Some("eu".into());
+        }))
+        .await,
+        ["a2"]
+    );
+    assert!(run_ids(q(|q| q.dag = Some("nope".into()))).await.is_empty());
+    // Paging within a filter.
+    let mut first = q(|q| q.dag = Some("a".into()));
+    first.limit = 2;
+    assert_eq!(pages(&store, first).await, [vec!["a3", "a2"], vec!["a1"]]);
+    let none = store
+        .query_runs(RunQuery {
+            limit: 0,
+            ..RunQuery::default()
+        })
+        .await
+        .unwrap();
+    assert!(none.runs.is_empty() && none.next.is_none());
+}
+
+async fn reads_task_instances_of_many_runs(store: impl MetadataStore) {
+    store.create_run("r1", &two_task_dag("one")).await.unwrap();
+    store.create_run("r10", &two_task_dag("ten")).await.unwrap();
+    store.create_run("r2", &two_task_dag("two")).await.unwrap();
+    store
+        .commit_batch(
+            "r10",
+            vec![(TaskState::Pending, with_state("a", TaskState::Queued, 0))],
+        )
+        .await
+        .unwrap();
+    let wanted = ["r1".to_owned(), "r10".to_owned(), "nope".to_owned()];
+    let got = store.task_instances_for(&wanted).await.unwrap();
+    assert_eq!(got.keys().collect::<Vec<_>>(), ["r1", "r10"]);
+    assert_eq!(got["r1"], store.task_instances("r1").await.unwrap());
+    assert_eq!(got["r10"]["a"].state, TaskState::Queued);
+    assert!(store.task_instances_for(&[]).await.unwrap().is_empty());
 }

@@ -8,8 +8,8 @@ use chrono::Utc;
 use crate::dag::DagSpec;
 use crate::state::{RunState, TaskState};
 use crate::store::{
-    DagRecord, Fence, Lease, MetadataStore, NewRun, RunRecord, StoreError, TaskInstance,
-    lease_expiry,
+    DagRecord, Fence, Lease, MetadataStore, NewRun, RunPage, RunQuery, RunRecord, StoreError,
+    TaskInstance, lease_expiry,
 };
 
 /// Non-durable [`MetadataStore`]; clones share the same data.
@@ -223,6 +223,31 @@ impl MetadataStore for MemoryStore {
             db.leases.remove(run_id);
         }
         Ok(())
+    }
+
+    async fn query_runs(&self, query: RunQuery) -> Result<RunPage, StoreError> {
+        let db = self.lock();
+        let mut runs: Vec<RunRecord> = db
+            .runs
+            .values()
+            .filter(|r| query.matches(r))
+            .filter(|r| query.after.as_ref().is_none_or(|c| c.precedes(r)))
+            .cloned()
+            .collect();
+        runs.sort_by(|a, b| (b.created_at, &b.run_id).cmp(&(a.created_at, &a.run_id)));
+        runs.truncate(query.limit.saturating_add(1));
+        Ok(query.page(runs))
+    }
+
+    async fn task_instances_for(
+        &self,
+        run_ids: &[String],
+    ) -> Result<BTreeMap<String, BTreeMap<String, TaskInstance>>, StoreError> {
+        let db = self.lock();
+        Ok(run_ids
+            .iter()
+            .filter_map(|id| db.tasks.get(id).map(|tis| (id.clone(), tis.clone())))
+            .collect())
     }
 
     async fn start_queued_runs(&self, name: &str) -> Result<Vec<RunRecord>, StoreError> {

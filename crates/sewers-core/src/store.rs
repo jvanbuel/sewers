@@ -196,6 +196,73 @@ impl TaskInstance {
     }
 }
 
+/// Which runs [`MetadataStore::query_runs`] returns: every filter that is
+/// set must match. Results are newest first.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunQuery {
+    pub dag: Option<String>,
+    /// Any of these states; all states when empty.
+    pub states: Vec<RunState>,
+    pub partition: Option<String>,
+    /// Continue after this position (from a previous page's `next`).
+    pub after: Option<RunCursor>,
+    /// Page size; `0` returns nothing.
+    pub limit: usize,
+}
+
+/// A position in the newest-first order of runs: `(created_at, run_id)`,
+/// both descending.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunCursor {
+    pub created_at: DateTime<Utc>,
+    pub run_id: String,
+}
+
+impl RunCursor {
+    pub fn of(run: &RunRecord) -> Self {
+        Self {
+            created_at: run.created_at,
+            run_id: run.run_id.clone(),
+        }
+    }
+
+    /// Whether `run` comes after this position in newest-first order.
+    pub fn precedes(&self, run: &RunRecord) -> bool {
+        (run.created_at, run.run_id.as_str()) < (self.created_at, self.run_id.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunPage {
+    pub runs: Vec<RunRecord>,
+    /// Set when more runs may follow; pass it as [`RunQuery::after`].
+    pub next: Option<RunCursor>,
+}
+
+impl RunQuery {
+    /// Whether `run` passes the filters (not the cursor).
+    pub fn matches(&self, run: &RunRecord) -> bool {
+        self.dag.as_ref().is_none_or(|d| *d == run.dag_name)
+            && (self.states.is_empty() || self.states.contains(&run.state))
+            && self
+                .partition
+                .as_ref()
+                .is_none_or(|p| run.partition.as_ref() == Some(p))
+    }
+
+    /// Builds the page from up to `limit + 1` matching runs in order.
+    pub fn page(&self, mut runs: Vec<RunRecord>) -> RunPage {
+        let more = runs.len() > self.limit;
+        runs.truncate(self.limit);
+        let next = if more {
+            runs.last().map(RunCursor::of)
+        } else {
+            None
+        };
+        RunPage { runs, next }
+    }
+}
+
 /// A DAG known to the store: its current definition and operator settings.
 ///
 /// Schedulers register the DAGs they serve (and re-register them as a
@@ -378,6 +445,12 @@ pub trait MetadataStore: Clone + Send + Sync + 'static {
     /// first. Must not scan finished runs.
     fn active_runs(&self) -> impl Future<Output = Result<Vec<RunRecord>, StoreError>> + Send;
 
+    /// Runs matching `query`, newest first, a page at a time.
+    fn query_runs(
+        &self,
+        query: RunQuery,
+    ) -> impl Future<Output = Result<RunPage, StoreError>> + Send;
+
     fn dag_snapshot(
         &self,
         hash: &str,
@@ -388,6 +461,13 @@ pub trait MetadataStore: Clone + Send + Sync + 'static {
         &self,
         run_id: &str,
     ) -> impl Future<Output = Result<BTreeMap<String, TaskInstance>, StoreError>> + Send;
+
+    /// Task instances of several runs at once, by run then task. Unknown
+    /// runs are left out.
+    fn task_instances_for(
+        &self,
+        run_ids: &[String],
+    ) -> impl Future<Output = Result<BTreeMap<String, BTreeMap<String, TaskInstance>>, StoreError>> + Send;
 
     /// Writes several task instances in one transaction. Each write names
     /// the state it expects to replace; on any mismatch

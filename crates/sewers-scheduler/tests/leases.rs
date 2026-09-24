@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use common::{Entry, Env, task};
 use sewers_core::{
-    DagRecord, DagSpec, Fence, Lease, MemoryStore, MetadataStore, NewRun, RunRecord, RunState,
-    StoreError, TaskInstance, TaskState,
+    DagRecord, DagSpec, Fence, Lease, MemoryStore, MetadataStore, NewRun, RunPage, RunQuery,
+    RunRecord, RunState, StoreError, TaskInstance, TaskState,
 };
 use sewers_scheduler::{Scheduler, SchedulerError};
 
@@ -348,6 +348,18 @@ impl MetadataStore for Stealable {
     }
     async fn release_lease(&self, run_id: &str, owner: &str) -> Result<(), StoreError> {
         self.inner.release_lease(run_id, owner).await
+    }
+    async fn query_runs(&self, query: RunQuery) -> Result<RunPage, StoreError> {
+        self.inner.query_runs(query).await
+    }
+    async fn task_instances_for(
+        &self,
+        run_ids: &[String],
+    ) -> Result<
+        std::collections::BTreeMap<String, std::collections::BTreeMap<String, TaskInstance>>,
+        StoreError,
+    > {
+        self.inner.task_instances_for(run_ids).await
     }
     async fn start_queued_runs(&self, name: &str) -> Result<Vec<RunRecord>, StoreError> {
         self.inner.start_queued_runs(name).await

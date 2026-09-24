@@ -29,7 +29,7 @@ pub use runner::{
 };
 pub use state::{RunState, TaskState};
 pub use store::{
-    DagRecord, Fence, Lease, MetadataStore, NewRun, RunRecord, RunTrigger, StoreError,
-    TaskInstance, dag_hash, lease_expiry,
+    DagRecord, Fence, Lease, MetadataStore, NewRun, RunCursor, RunPage, RunQuery, RunRecord,
+    RunTrigger, StoreError, TaskInstance, dag_hash, lease_expiry,
 };
 pub use trigger::{Readiness, TriggerRule, UpstreamCounts};

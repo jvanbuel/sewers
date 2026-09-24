@@ -12,13 +12,13 @@ fn sewers(dir: &std::path::Path) -> Command {
     cmd
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "process"))]
 #[test]
 fn serve_fires_scheduled_runs_until_interrupted() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("tick.yaml"),
-        "name: tick\nschedule: \"* * * * * *\"\ntasks:\n  - { id: t, run: { type: empty } }\n",
+        "name: tick\nschedule: \"* * * * * *\"\ntasks:\n  - { id: t, run: { type: process, cwd: ., command: [sh, -c, \"touch done.$SEWERS_RUN_ID\"] } }\n",
     )
     .unwrap();
 
@@ -28,7 +28,28 @@ fn serve_fires_scheduled_runs_until_interrupted() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    std::thread::sleep(Duration::from_millis(2500));
+    // Wait for two runs' tasks rather than a fixed time: under load the
+    // binary can take a while to start, leaving room for only one tick.
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let done = || {
+        std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("done.")
+            })
+            .count()
+    };
+    while done() < 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no second scheduled run within 15s"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
     // SAFETY: plain syscall on our own child.
     unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
     let status = child.wait_with_output().unwrap().status;

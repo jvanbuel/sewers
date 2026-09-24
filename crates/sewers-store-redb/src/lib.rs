@@ -14,8 +14,8 @@ use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, Tab
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sewers_core::{
-    DagRecord, DagSpec, Fence, Lease, MetadataStore, NewRun, RunRecord, RunState, StoreError,
-    TaskInstance, TaskState, lease_expiry,
+    DagRecord, DagSpec, Fence, Lease, MetadataStore, NewRun, RunPage, RunQuery, RunRecord,
+    RunState, StoreError, TaskInstance, TaskState, lease_expiry,
 };
 
 /// run_id -> JSON [`RunRecord`]
@@ -26,6 +26,10 @@ const TASKS: TableDefinition<(&str, &str), &str> = TableDefinition::new("task_in
 const DAGS: TableDefinition<&str, &str> = TableDefinition::new("dag_snapshots");
 /// run_id -> () for every run that is not terminal yet
 const ACTIVE: TableDefinition<&str, ()> = TableDefinition::new("active_runs");
+/// (created_at in ns, run_id) -> (): runs in creation order.
+const RUNS_BY_TIME: TableDefinition<(i64, &str), ()> = TableDefinition::new("runs_by_time");
+/// (dag_name, created_at in ns, run_id) -> (): each DAG's runs in creation order.
+const RUNS_BY_DAG: TableDefinition<(&str, i64, &str), ()> = TableDefinition::new("runs_by_dag");
 /// DAG name -> JSON [`DagRecord`]
 const REGISTRY: TableDefinition<&str, &str> = TableDefinition::new("dag_registry");
 /// run_id -> JSON [`LeaseRow`]
@@ -55,6 +59,19 @@ fn de<T: DeserializeOwned>(raw: &str) -> Result<T, StoreError> {
 
 fn ser<T: Serialize + ?Sized>(value: &T) -> Result<String, StoreError> {
     serde_json::to_string(value).map_err(|e| StoreError::Corrupt(e.to_string()))
+}
+
+/// Index key for a creation time. Nanoseconds fit in an `i64` until 2262.
+fn ts(t: DateTime<Utc>) -> i64 {
+    t.timestamp_nanos_opt().unwrap_or(i64::MAX - 1)
+}
+
+fn index_run(txn: &redb::WriteTransaction, run: &RunRecord) -> Result<(), StoreError> {
+    let at = ts(run.created_at);
+    db!(db!(txn.open_table(RUNS_BY_TIME))?.insert((at, run.run_id.as_str()), ()))?;
+    db!(db!(txn.open_table(RUNS_BY_DAG))?
+        .insert((run.dag_name.as_str(), at, run.run_id.as_str()), ()))?;
+    Ok(())
 }
 
 /// Fails unless `fence` matches the run's current, unreleased lease.
@@ -101,6 +118,26 @@ impl RedbStore {
         db!(txn.open_table(ACTIVE))?;
         db!(txn.open_table(LEASES))?;
         db!(txn.open_table(REGISTRY))?;
+        db!(txn.open_table(RUNS_BY_TIME))?;
+        db!(txn.open_table(RUNS_BY_DAG))?;
+        // Files written before the indexes existed: build them once.
+        let (runs, indexed) = (
+            db!(db!(txn.open_table(RUNS))?.len())?,
+            db!(db!(txn.open_table(RUNS_BY_TIME))?.len())?,
+        );
+        if runs != indexed {
+            let all: Vec<RunRecord> = {
+                let table = db!(txn.open_table(RUNS))?;
+                let mut all = Vec::new();
+                for entry in db!(table.iter())? {
+                    all.push(de(db!(entry)?.1.value())?);
+                }
+                all
+            };
+            for run in &all {
+                index_run(&txn, run)?;
+            }
+        }
         db!(txn.commit())?;
         Ok(Self {
             inner: Arc::new(Inner { db }),
@@ -195,6 +232,28 @@ impl MetadataStore for RedbStore {
             .await
     }
 
+    async fn query_runs(&self, query: RunQuery) -> Result<RunPage, StoreError> {
+        self.blocking(move |db| db.query_runs(&query)).await
+    }
+
+    async fn task_instances_for(
+        &self,
+        run_ids: &[String],
+    ) -> Result<BTreeMap<String, BTreeMap<String, TaskInstance>>, StoreError> {
+        let run_ids = run_ids.to_vec();
+        self.blocking(move |db| {
+            let mut out = BTreeMap::new();
+            for id in run_ids {
+                let tis = db.task_instances(&id)?;
+                if !tis.is_empty() {
+                    out.insert(id, tis);
+                }
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     async fn start_queued_runs(&self, name: &str) -> Result<Vec<RunRecord>, StoreError> {
         let name = name.to_owned();
         self.blocking(move |db| db.start_queued_runs(&name)).await
@@ -235,6 +294,7 @@ impl Inner {
             }
             db!(runs.insert(run_id, ser(&run)?.as_str()))?;
             db!(db!(txn.open_table(ACTIVE))?.insert(run_id, ()))?;
+            index_run(&txn, &run)?;
 
             let mut dags = db!(txn.open_table(DAGS))?;
             if db!(dags.get(run.dag_hash.as_str()))?.is_none() {
@@ -444,6 +504,53 @@ impl Inner {
         Ok(lease)
     }
 
+    /// Walks an index newest-first from the cursor, loading and filtering
+    /// records until the page (plus one, to know whether more follow) is full.
+    fn query_runs(&self, query: &RunQuery) -> Result<RunPage, StoreError> {
+        let txn = db!(self.db.begin_read())?;
+        let runs = db!(txn.open_table(RUNS))?;
+        let want = query.limit.saturating_add(1);
+        let mut out = Vec::new();
+        let mut take = |run_id: &str| -> Result<bool, StoreError> {
+            if let Some(raw) = db!(runs.get(run_id))? {
+                let run: RunRecord = de(raw.value())?;
+                if query.matches(&run) {
+                    out.push(run);
+                }
+            }
+            Ok(out.len() < want)
+        };
+        // Exclusive upper bound: the cursor, or past every real timestamp.
+        let (end_at, end_id) = match &query.after {
+            Some(c) => (ts(c.created_at), c.run_id.as_str()),
+            None => (i64::MAX, ""),
+        };
+        if query.limit > 0 {
+            match &query.dag {
+                Some(dag) => {
+                    let index = db!(txn.open_table(RUNS_BY_DAG))?;
+                    let range = (dag.as_str(), i64::MIN, "")..(dag.as_str(), end_at, end_id);
+                    for entry in db!(index.range(range))?.rev() {
+                        let (key, _) = db!(entry)?;
+                        if !take(key.value().2)? {
+                            break;
+                        }
+                    }
+                }
+                None => {
+                    let index = db!(txn.open_table(RUNS_BY_TIME))?;
+                    for entry in db!(index.range(..(end_at, end_id)))?.rev() {
+                        let (key, _) = db!(entry)?;
+                        if !take(key.value().1)? {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(query.page(out))
+    }
+
     /// redb has a single writer, so reading the counts and promoting in one
     /// write transaction is race-free.
     fn start_queued_runs(&self, name: &str) -> Result<Vec<RunRecord>, StoreError> {
@@ -614,6 +721,42 @@ mod tests {
             store.dag_snapshot(&run.dag_hash).await.unwrap(),
             Some(two_task_dag("one"))
         );
+    }
+
+    #[tokio::test]
+    async fn indexes_runs_of_files_written_before_the_indexes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.redb");
+        {
+            let store = RedbStore::open(&path).unwrap();
+            store.create_run("r1", &two_task_dag("one")).await.unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            store.create_run("r2", &two_task_dag("two")).await.unwrap();
+            // What an older version left behind: runs, no index tables.
+            let txn = store.inner.db.begin_write().unwrap();
+            txn.delete_table(RUNS_BY_TIME).unwrap();
+            txn.delete_table(RUNS_BY_DAG).unwrap();
+            txn.commit().unwrap();
+        }
+        let store = RedbStore::open(&path).unwrap();
+        let page = store
+            .query_runs(sewers_core::RunQuery {
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let ids: Vec<_> = page.runs.iter().map(|r| r.run_id.as_str()).collect();
+        assert_eq!(ids, ["r2", "r1"]);
+        let page = store
+            .query_runs(sewers_core::RunQuery {
+                dag: Some("one".into()),
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(page.runs.len(), 1);
     }
 
     #[tokio::test]

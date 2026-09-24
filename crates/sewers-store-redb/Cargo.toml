@@ -18,4 +18,4 @@ tokio = { workspace = true, features = ["rt"] }
 [dev-dependencies]
 sewers-core = { path = "../sewers-core", features = ["testing"] }
 tempfile.workspace = true
-tokio = { workspace = true, features = ["rt", "macros"] }
+tokio = { workspace = true, features = ["rt", "macros", "time"] }

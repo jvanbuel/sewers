@@ -14,6 +14,7 @@
 pub mod dag;
 mod memory;
 pub mod runner;
+mod signal;
 pub mod state;
 pub mod store;
 pub mod trigger;
@@ -27,9 +28,10 @@ pub use runner::{
     ConfigError, EmptyRunner, RunConfig, RunFuture, RunnerRegistry, TaskContext, TaskOutcome,
     TaskRunner,
 };
+pub use signal::ChangeSignal;
 pub use state::{RunState, TaskState};
 pub use store::{
-    DagRecord, Fence, Lease, MetadataStore, NewRun, RunCursor, RunPage, RunQuery, RunRecord,
-    RunTrigger, StoreError, TaskInstance, dag_hash, lease_expiry,
+    Change, ChangeCursor, ChangeKind, DagRecord, Fence, Lease, MetadataStore, NewRun, RunCursor,
+    RunPage, RunQuery, RunRecord, RunTrigger, StoreError, TaskInstance, dag_hash, lease_expiry,
 };
 pub use trigger::{Readiness, TriggerRule, UpstreamCounts};

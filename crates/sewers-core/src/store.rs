@@ -263,6 +263,70 @@ impl RunQuery {
     }
 }
 
+/// A position in the change feed. Ordered: later changes have greater
+/// cursors, and a store never makes a change readable after one with a
+/// greater cursor has been read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ChangeCursor {
+    pub seq: u64,
+}
+
+impl std::fmt::Display for ChangeCursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.seq)
+    }
+}
+
+impl std::str::FromStr for ChangeCursor {
+    type Err = std::num::ParseIntError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(Self { seq: s.parse()? })
+    }
+}
+
+/// One entry of the change feed: something a write changed, recorded in the
+/// same transaction as the write.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Change {
+    pub cursor: ChangeCursor,
+    pub at: DateTime<Utc>,
+    pub kind: ChangeKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ChangeKind {
+    RunCreated {
+        run_id: String,
+        dag: String,
+        state: RunState,
+    },
+    RunState {
+        run_id: String,
+        dag: String,
+        state: RunState,
+    },
+    TaskState {
+        run_id: String,
+        dag: String,
+        task_id: String,
+        state: TaskState,
+        try_number: u32,
+    },
+    /// A DAG was registered for the first time or with a new definition
+    /// (not on heartbeats).
+    DagRegistered {
+        dag: String,
+        dag_hash: String,
+    },
+    DagPaused {
+        dag: String,
+        paused: bool,
+    },
+}
+
 /// A DAG known to the store: its current definition and operator settings.
 ///
 /// Schedulers register the DAGs they serve (and re-register them as a
@@ -539,6 +603,37 @@ pub trait MetadataStore: Clone + Send + Sync + 'static {
         &self,
         name: &str,
     ) -> impl Future<Output = Result<Vec<RunRecord>, StoreError>> + Send;
+
+    // --- Change feed ---
+
+    /// Up to `limit` changes after `after` (from the start when `None`),
+    /// oldest first. Every change a reader has been shown is final: no
+    /// change with a smaller cursor appears later.
+    fn changes_since(
+        &self,
+        after: Option<&ChangeCursor>,
+        limit: usize,
+    ) -> impl Future<Output = Result<Vec<Change>, StoreError>> + Send;
+
+    /// The cursor of the newest change `changes_since` would return, to
+    /// start following the feed from "now".
+    fn change_head(&self) -> impl Future<Output = Result<Option<ChangeCursor>, StoreError>> + Send;
+
+    /// Resolves once there may be changes after `after`: at once if there
+    /// already are, else when a write is signalled. Wake-ups are hints (a
+    /// spurious one is possible, and a missed one is too with some
+    /// backends), so callers bound the wait with a timeout and then call
+    /// `changes_since`.
+    fn wait_for_changes(
+        &self,
+        after: Option<&ChangeCursor>,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// Deletes changes recorded before `before`; returns how many.
+    fn prune_changes(
+        &self,
+        before: DateTime<Utc>,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send;
 
     // --- DAG registry ---
 

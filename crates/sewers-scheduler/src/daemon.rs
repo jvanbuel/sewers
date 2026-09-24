@@ -13,6 +13,10 @@
 //! unfinished runs (so slow runs don't pile up a backlog), and ticks missed
 //! while the daemon was down are not caught up.
 //!
+//! Besides its own timers, the daemon follows the store's change feed, so
+//! runs queued by other processes (the API) start at once, as do queued
+//! runs of a DAG whose slot another daemon's run just freed.
+//!
 //! Every DAG served is registered in the store at start, and re-registered
 //! every lease TTL as a heartbeat. A DAG paused in the store (by any
 //! process) doesn't fire until it is unpaused.
@@ -28,12 +32,33 @@ use std::future::Future;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use sewers_core::{Dag, MetadataStore, RunState, StoreError};
+use sewers_core::{ChangeKind, Dag, MetadataStore, RunState, StoreError};
 use tokio::task::JoinSet;
 
 use crate::{Scheduler, SchedulerError};
 
 type Driven = Result<RunState, SchedulerError>;
+
+/// How long the change feed keeps changes; readers further behind than
+/// this (e.g. a UI left open for a week) start over.
+const CHANGE_RETENTION: chrono::TimeDelta = chrono::TimeDelta::days(7);
+
+/// The DAG whose queued runs a change may let start, if any: a run was
+/// queued, a slot freed up (possibly by another daemon's run), the DAG was
+/// unpaused, or its definition (and `max_active_runs`) changed.
+fn startable(kind: ChangeKind) -> Option<String> {
+    match kind {
+        ChangeKind::RunCreated {
+            dag,
+            state: RunState::Queued,
+            ..
+        } => Some(dag),
+        ChangeKind::RunState { dag, state, .. } if state.is_terminal() => Some(dag),
+        ChangeKind::DagPaused { dag, paused: false } => Some(dag),
+        ChangeKind::DagRegistered { dag, .. } => Some(dag),
+        _ => None,
+    }
+}
 
 /// Fires runs of its DAGs on their `schedule` and resumes unfinished runs.
 pub struct Daemon<S> {
@@ -72,6 +97,10 @@ impl<S: MetadataStore> Daemon<S> {
         let mut next_fire: Vec<Option<DateTime<Utc>>> =
             self.dags.iter().map(|d| d.next_fire_after(now)).collect();
 
+        // Follow the change feed from now on, to react to work other
+        // processes create (queued runs, freed slots, unpausing).
+        let mut seen = self.sched.store().change_head().await?;
+
         tokio::pin!(shutdown);
         loop {
             let earliest = next_fire
@@ -89,8 +118,32 @@ impl<S: MetadataStore> Daemon<S> {
                 }
             };
 
+            let after = seen;
             tokio::select! {
                 () = &mut shutdown => break,
+                woken = self.sched.store().wait_for_changes(after.as_ref()) => {
+                    if let Err(e) = woken {
+                        tracing::warn!("cannot follow the change feed: {e}");
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        continue;
+                    }
+                    let mut dags = BTreeSet::new();
+                    loop {
+                        let changes = match self.sched.store().changes_since(seen.as_ref(), 500).await {
+                            Ok(changes) => changes,
+                            Err(e) => {
+                                tracing::warn!("cannot read the change feed: {e}");
+                                break;
+                            }
+                        };
+                        let Some(last) = changes.last() else { break };
+                        seen = Some(last.cursor);
+                        dags.extend(changes.into_iter().filter_map(|c| startable(c.kind)));
+                    }
+                    for dag in dags {
+                        self.promote(&mut drivers, &mut owners, &dag).await;
+                    }
+                }
                 Some(joined) = drivers.join_next_with_id(), if !drivers.is_empty() => {
                     let id = match &joined {
                         Ok((id, _)) => *id,
@@ -113,6 +166,10 @@ impl<S: MetadataStore> Daemon<S> {
                 _ = adopt.tick() => {
                     if let Err(e) = self.register_dags().await {
                         tracing::warn!("could not re-register DAGs: {e}");
+                    }
+                    let horizon = Utc::now() - CHANGE_RETENTION;
+                    if let Err(e) = self.sched.store().prune_changes(horizon).await {
+                        tracing::warn!("could not prune the change feed: {e}");
                     }
                     let driving: HashSet<&str> = owners.values().map(|(_, r)| r.as_str()).collect();
                     let mut orphans = Vec::new();

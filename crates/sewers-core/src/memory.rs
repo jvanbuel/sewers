@@ -3,19 +3,21 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 
 use crate::dag::DagSpec;
+use crate::signal::ChangeSignal;
 use crate::state::{RunState, TaskState};
 use crate::store::{
-    DagRecord, Fence, Lease, MetadataStore, NewRun, RunPage, RunQuery, RunRecord, StoreError,
-    TaskInstance, lease_expiry,
+    Change, ChangeCursor, ChangeKind, DagRecord, Fence, Lease, MetadataStore, NewRun, RunPage,
+    RunQuery, RunRecord, StoreError, TaskInstance, lease_expiry,
 };
 
 /// Non-durable [`MetadataStore`]; clones share the same data.
 #[derive(Clone, Default)]
 pub struct MemoryStore {
     inner: Arc<Mutex<Inner>>,
+    signal: ChangeSignal,
 }
 
 #[derive(Default)]
@@ -29,9 +31,20 @@ struct Inner {
     leases: HashMap<String, Lease>,
     /// Last fencing token handed out per run; survives release.
     last_token: HashMap<String, u64>,
+    changes: Vec<Change>,
+    last_seq: u64,
 }
 
 impl Inner {
+    fn record(&mut self, kind: ChangeKind) {
+        self.last_seq += 1;
+        self.changes.push(Change {
+            cursor: ChangeCursor { seq: self.last_seq },
+            at: Utc::now(),
+            kind,
+        });
+    }
+
     fn check_fence(&self, run_id: &str, fence: Option<&Fence>) -> Result<(), StoreError> {
         let Some(fence) = fence else { return Ok(()) };
         match self.leases.get(run_id) {
@@ -55,6 +68,15 @@ impl MemoryStore {
         // file; the data is still consistent because every method validates
         // before it mutates.
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Ends a write: releases the lock, then wakes change-feed waiters.
+    fn publish(&self, db: std::sync::MutexGuard<'_, Inner>) {
+        let head = db.changes.last().map(|c| c.cursor);
+        drop(db);
+        if let Some(head) = head {
+            self.signal.advance(head);
+        }
     }
 }
 
@@ -83,6 +105,12 @@ impl MetadataStore for MemoryStore {
         );
         db.active.insert(run_id.to_owned());
         db.runs.insert(run_id.to_owned(), record.clone());
+        db.record(ChangeKind::RunCreated {
+            run_id: run_id.to_owned(),
+            dag: record.dag_name.clone(),
+            state: record.state,
+        });
+        self.publish(db);
         Ok(record)
     }
 
@@ -132,7 +160,7 @@ impl MetadataStore for MemoryStore {
         };
         let tasks = db
             .tasks
-            .get_mut(run_id)
+            .get(run_id)
             .ok_or_else(|| StoreError::UnknownRun(run_id.to_owned()))?;
         // Validate everything first so a rejected batch writes nothing.
         for (expected, ti) in &writes {
@@ -149,9 +177,21 @@ impl MetadataStore for MemoryStore {
                 });
             }
         }
+        let dag = db.runs[run_id].dag_name.clone();
         for (_, ti) in writes {
-            tasks.insert(ti.task_id.clone(), ti);
+            db.record(ChangeKind::TaskState {
+                run_id: run_id.to_owned(),
+                dag: dag.clone(),
+                task_id: ti.task_id.clone(),
+                state: ti.state,
+                try_number: ti.try_number,
+            });
+            db.tasks
+                .get_mut(run_id)
+                .expect("checked above")
+                .insert(ti.task_id.clone(), ti);
         }
+        self.publish(db);
         Ok(())
     }
 
@@ -178,6 +218,12 @@ impl MetadataStore for MemoryStore {
         } else {
             db.active.insert(run_id.to_owned());
         }
+        db.record(ChangeKind::RunState {
+            run_id: run_id.to_owned(),
+            dag: record.dag_name.clone(),
+            state,
+        });
+        self.publish(db);
         Ok(record)
     }
     async fn acquire_lease(
@@ -285,16 +331,59 @@ impl MetadataStore for MemoryStore {
             record.started_at = Some(now);
             started.push(record.clone());
         }
+        for run in &started {
+            db.record(ChangeKind::RunState {
+                run_id: run.run_id.clone(),
+                dag: run.dag_name.clone(),
+                state: run.state,
+            });
+        }
+        self.publish(db);
         Ok(started)
+    }
+
+    async fn changes_since(
+        &self,
+        after: Option<&ChangeCursor>,
+        limit: usize,
+    ) -> Result<Vec<Change>, StoreError> {
+        let db = self.lock();
+        // Cursors grow with position, so the first unseen one is found by
+        // binary search.
+        let start = after.map_or(0, |a| db.changes.partition_point(|c| c.cursor <= *a));
+        Ok(db.changes[start..].iter().take(limit).cloned().collect())
+    }
+
+    async fn change_head(&self) -> Result<Option<ChangeCursor>, StoreError> {
+        Ok(self.lock().changes.last().map(|c| c.cursor))
+    }
+
+    async fn wait_for_changes(&self, after: Option<&ChangeCursor>) -> Result<(), StoreError> {
+        self.signal.wait(after.copied()).await;
+        Ok(())
+    }
+
+    async fn prune_changes(&self, before: DateTime<Utc>) -> Result<u64, StoreError> {
+        let mut db = self.lock();
+        let n = db.changes.partition_point(|c| c.at < before);
+        db.changes.drain(..n);
+        Ok(n as u64)
     }
 
     async fn register_dag(&self, dag: &DagSpec, owner: &str) -> Result<DagRecord, StoreError> {
         let mut db = self.lock();
         let hash = crate::store::dag_hash(dag);
         db.dags.entry(hash.clone()).or_insert_with(|| dag.clone());
-        let record =
-            DagRecord::registered(dag, hash, owner, Utc::now(), db.registry.get(&dag.name));
+        let now = Utc::now();
+        let record = DagRecord::registered(dag, hash, owner, now, db.registry.get(&dag.name));
         db.registry.insert(dag.name.clone(), record.clone());
+        if record.registered_at == now {
+            db.record(ChangeKind::DagRegistered {
+                dag: record.name.clone(),
+                dag_hash: record.dag_hash.clone(),
+            });
+        }
+        self.publish(db);
         Ok(record)
     }
 
@@ -313,7 +402,13 @@ impl MetadataStore for MemoryStore {
             .get_mut(name)
             .ok_or_else(|| StoreError::UnknownDag(name.to_owned()))?;
         record.paused = paused;
-        Ok(record.clone())
+        let record = record.clone();
+        db.record(ChangeKind::DagPaused {
+            dag: name.to_owned(),
+            paused,
+        });
+        self.publish(db);
+        Ok(record)
     }
 }
 
@@ -324,5 +419,26 @@ mod tests {
     #[tokio::test]
     async fn passes_the_store_conformance_suite() {
         crate::conformance::run_all(|| async { MemoryStore::new() }).await;
+    }
+
+    #[tokio::test]
+    async fn waiters_wake_on_writes() {
+        let store = MemoryStore::new();
+        let head = store.change_head().await.unwrap();
+        let waiter = {
+            let store = store.clone();
+            tokio::spawn(async move { store.wait_for_changes(head.as_ref()).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!waiter.is_finished());
+        store
+            .create_run("r1", &crate::conformance::two_task_dag("d"))
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+            .await
+            .expect("woken by the write")
+            .unwrap()
+            .unwrap();
     }
 }

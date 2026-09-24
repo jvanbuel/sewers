@@ -332,3 +332,27 @@ async fn queued_runs_of_paused_dags_stay_queued() {
     let run = env.store().get_run("q1").await.unwrap().unwrap();
     assert_eq!(run.state, RunState::Queued);
 }
+
+#[tokio::test]
+async fn starts_runs_queued_elsewhere_without_waiting_for_a_scan() {
+    let env = Env::new();
+    let dag = env.scheduled("prompt", None, "");
+    env.store().register_dag(dag.spec(), "api").await.unwrap();
+    // Default 30s TTL: the periodic scan won't come round again in time.
+    let daemon = Daemon::new(env.scheduler("d", Duration::from_secs(30)), vec![]).unwrap();
+    let store = env.store().clone();
+    let queue_later = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        store
+            .create_run_with(NewRun::new("q1", dag.spec()).queued())
+            .await
+            .unwrap();
+    };
+    let (served, ()) = tokio::join!(
+        daemon.run(tokio::time::sleep(Duration::from_millis(1300))),
+        queue_later
+    );
+    served.unwrap();
+    let run = env.store().get_run("q1").await.unwrap().unwrap();
+    assert_eq!(run.state, RunState::Success);
+}

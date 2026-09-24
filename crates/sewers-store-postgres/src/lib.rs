@@ -8,17 +8,19 @@
 //! Timestamps are stored with microsecond precision.
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
 
 use chrono::{DateTime, SubsecRound, Utc};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sewers_core::{
-    DagRecord, DagSpec, Fence, Lease, MetadataStore, NewRun, RunPage, RunQuery, RunRecord,
-    RunState, RunTrigger, StoreError, TaskInstance, TaskState,
+    Change, ChangeCursor, ChangeKind, DagRecord, DagSpec, Fence, Lease, MetadataStore, NewRun,
+    RunPage, RunQuery, RunRecord, RunState, RunTrigger, StoreError, TaskInstance, TaskState,
 };
 use sqlx::postgres::{PgPoolOptions, PgRow};
 use sqlx::types::Json;
 use sqlx::{PgPool, Row};
+use tokio::sync::watch;
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
@@ -122,10 +124,92 @@ fn check_fence(
     }
 }
 
+/// Follows `NOTIFY sewers_changes` on a dedicated connection, bumping `tx`
+/// for each notification. Reconnects after errors, and bumps on every
+/// (re)connect too, since notifications may have been missed meanwhile.
+async fn listen(pool: PgPool, tx: watch::Sender<u64>) {
+    let bump = |tx: &watch::Sender<u64>| tx.send_modify(|n| *n = n.wrapping_add(1));
+    loop {
+        let connected = async {
+            let mut listener = sqlx::postgres::PgListener::connect_with(&pool).await?;
+            listener.listen(CHANGES_CHANNEL).await?;
+            Ok::<_, sqlx::Error>(listener)
+        };
+        let mut listener = tokio::select! {
+            () = tx.closed() => return,
+            connected = connected => match connected {
+                Ok(listener) => listener,
+                Err(e) => {
+                    tracing::warn!("change-feed listener cannot connect, retrying: {e}");
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    continue;
+                }
+            },
+        };
+        bump(&tx);
+        loop {
+            tokio::select! {
+                () = tx.closed() => return,
+                received = listener.recv() => match received {
+                    Ok(_) => bump(&tx),
+                    Err(e) => {
+                        tracing::warn!("change-feed listener lost its connection: {e}");
+                        break;
+                    }
+                },
+            }
+        }
+    }
+}
+
+const CHANGES_CHANNEL: &str = "sewers_changes";
+
+/// Appends `kinds` to the change feed within `tx`, in order.
+async fn record(tx: &mut sqlx::PgConnection, kinds: &[ChangeKind]) -> Result<(), StoreError> {
+    if kinds.is_empty() {
+        return Ok(());
+    }
+    let kinds: Vec<serde_json::Value> = kinds
+        .iter()
+        .map(|k| serde_json::to_value(k).map_err(|e| StoreError::Corrupt(e.to_string())))
+        .collect::<Result<_, _>>()?;
+    sqlx::query(
+        "INSERT INTO changes (at, kind)
+         SELECT $1, k FROM unnest($2::jsonb[]) WITH ORDINALITY AS u(k, i) ORDER BY i",
+    )
+    .bind(micros(Utc::now()))
+    .bind(&kinds)
+    .execute(tx)
+    .await
+    .map_err(backend)?;
+    Ok(())
+}
+
+fn change_from_row(row: PgRow) -> Result<Change, StoreError> {
+    let seq: i64 = row.try_get("seq").map_err(backend)?;
+    Ok(Change {
+        cursor: ChangeCursor {
+            seq: u64::try_from(seq).map_err(|e| StoreError::Corrupt(e.to_string()))?,
+        },
+        at: row.try_get("at").map_err(backend)?,
+        kind: row
+            .try_get::<Json<ChangeKind>, _>("kind")
+            .map_err(backend)?
+            .0,
+    })
+}
+
+fn after_seq(after: Option<&ChangeCursor>) -> Result<i64, StoreError> {
+    after.map_or(Ok(0), |a| {
+        i64::try_from(a.seq).map_err(|e| StoreError::Corrupt(e.to_string()))
+    })
+}
+
 /// Cheaply cloneable handle to a Postgres-backed metadata store.
 #[derive(Clone)]
 pub struct PgStore {
     pool: PgPool,
+    listener: Arc<OnceLock<watch::Receiver<u64>>>,
 }
 
 impl PgStore {
@@ -139,7 +223,34 @@ impl PgStore {
     /// migrations. Concurrent callers are serialised by sqlx's migration lock.
     pub async fn from_pool(pool: PgPool) -> Result<Self, StoreError> {
         MIGRATOR.run(&pool).await.map_err(backend)?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            listener: Arc::default(),
+        })
+    }
+
+    /// A receiver whose value changes whenever a transaction that recorded
+    /// changes commits (in any process), or the listener (re)connects. The
+    /// listener task starts on first use and stops when every clone of this
+    /// store is gone.
+    fn notifications(&self) -> watch::Receiver<u64> {
+        self.listener
+            .get_or_init(|| {
+                let (tx, rx) = watch::channel(0);
+                tokio::spawn(listen(self.pool.clone(), tx));
+                rx
+            })
+            .clone()
+    }
+
+    /// Whether the feed has changes after `after` that readers may see.
+    async fn has_changes_after(&self, after: Option<&ChangeCursor>) -> Result<bool, StoreError> {
+        let head = self.change_head().await?;
+        Ok(match (head, after) {
+            (Some(head), Some(after)) => head > *after,
+            (Some(_), None) => true,
+            (None, _) => false,
+        })
     }
 
     pub fn pool(&self) -> &PgPool {
@@ -196,6 +307,12 @@ impl MetadataStore for PgStore {
         .execute(&mut *tx)
         .await
         .map_err(backend)?;
+        let created = ChangeKind::RunCreated {
+            run_id: run.run_id.clone(),
+            dag: run.dag_name.clone(),
+            state: run.state,
+        };
+        record(&mut tx, &[created]).await?;
         tx.commit().await.map_err(backend)?;
         Ok(run)
     }
@@ -274,14 +391,14 @@ impl MetadataStore for PgStore {
         let mut tx = self.pool.begin().await.map_err(backend)?;
         // Locking the run row serialises this write against a concurrent
         // lease takeover, so the fence check holds until commit.
-        let lease: Option<(Option<String>, i64)> = sqlx::query_as(
-            "SELECT lease_owner, lease_token FROM runs WHERE run_id = $1 FOR UPDATE",
+        let lease: Option<(Option<String>, i64, String)> = sqlx::query_as(
+            "SELECT lease_owner, lease_token, dag_name FROM runs WHERE run_id = $1 FOR UPDATE",
         )
         .bind(run_id)
         .fetch_optional(&mut *tx)
         .await
         .map_err(backend)?;
-        let Some((lease_owner, lease_token)) = lease else {
+        let Some((lease_owner, lease_token, dag)) = lease else {
             return Err(StoreError::UnknownRun(run_id.to_owned()));
         };
         check_fence(run_id, fence, lease_owner.as_deref(), lease_token)?;
@@ -373,6 +490,17 @@ impl MetadataStore for PgStore {
                 },
             });
         }
+        let changes: Vec<ChangeKind> = writes
+            .iter()
+            .map(|(_, ti)| ChangeKind::TaskState {
+                run_id: run_id.to_owned(),
+                dag: dag.clone(),
+                task_id: ti.task_id.clone(),
+                state: ti.state,
+                try_number: ti.try_number,
+            })
+            .collect();
+        record(&mut tx, &changes).await?;
         tx.commit().await.map_err(backend)
     }
 
@@ -404,9 +532,15 @@ impl MetadataStore for PgStore {
         .fetch_one(&mut *tx)
         .await
         .map_err(backend)?;
-        let record = run_from_row(row)?;
+        let run = run_from_row(row)?;
+        let change = ChangeKind::RunState {
+            run_id: run.run_id.clone(),
+            dag: run.dag_name.clone(),
+            state,
+        };
+        record(&mut tx, &[change]).await?;
         tx.commit().await.map_err(backend)?;
-        Ok(record)
+        Ok(run)
     }
     async fn acquire_lease(
         &self,
@@ -584,13 +718,79 @@ impl MetadataStore for PgStore {
         .into_iter()
         .map(run_from_row)
         .collect::<Result<Vec<_>, _>>()?;
-        tx.commit().await.map_err(backend)?;
         started.sort_by(|a, b| (a.created_at, &a.run_id).cmp(&(b.created_at, &b.run_id)));
+        let changes: Vec<ChangeKind> = started
+            .iter()
+            .map(|run| ChangeKind::RunState {
+                run_id: run.run_id.clone(),
+                dag: run.dag_name.clone(),
+                state: run.state,
+            })
+            .collect();
+        record(&mut tx, &changes).await?;
+        tx.commit().await.map_err(backend)?;
         Ok(started)
+    }
+
+    async fn changes_since(
+        &self,
+        after: Option<&ChangeCursor>,
+        limit: usize,
+    ) -> Result<Vec<Change>, StoreError> {
+        // Safe to follow by `seq` alone: see migration 0008.
+        sqlx::query("SELECT seq, at, kind FROM changes WHERE seq > $1 ORDER BY seq LIMIT $2")
+            .bind(after_seq(after)?)
+            .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(backend)?
+            .into_iter()
+            .map(change_from_row)
+            .collect()
+    }
+
+    async fn change_head(&self) -> Result<Option<ChangeCursor>, StoreError> {
+        let seq: Option<i64> = sqlx::query_scalar("SELECT max(seq) FROM changes")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(backend)?;
+        seq.map(|seq| {
+            Ok(ChangeCursor {
+                seq: u64::try_from(seq).map_err(|e| StoreError::Corrupt(e.to_string()))?,
+            })
+        })
+        .transpose()
+    }
+
+    async fn wait_for_changes(&self, after: Option<&ChangeCursor>) -> Result<(), StoreError> {
+        let mut notified = self.notifications();
+        loop {
+            // Mark what we've seen before checking, so a notification that
+            // lands after the check still wakes us.
+            notified.borrow_and_update();
+            if self.has_changes_after(after).await? {
+                return Ok(());
+            }
+            if notified.changed().await.is_err() {
+                // The listener is gone (runtime shutting down); let the
+                // caller re-read rather than wait forever.
+                return Ok(());
+            }
+        }
+    }
+
+    async fn prune_changes(&self, before: DateTime<Utc>) -> Result<u64, StoreError> {
+        let deleted = sqlx::query("DELETE FROM changes WHERE at < $1")
+            .bind(before)
+            .execute(&self.pool)
+            .await
+            .map_err(backend)?;
+        Ok(deleted.rows_affected())
     }
 
     async fn register_dag(&self, dag: &DagSpec, owner: &str) -> Result<DagRecord, StoreError> {
         let hash = sewers_core::dag_hash(dag);
+        let now = micros(Utc::now());
         let max_active_runs =
             i32::try_from(dag.max_active_runs).map_err(|e| StoreError::Corrupt(e.to_string()))?;
         let mut tx = self.pool.begin().await.map_err(backend)?;
@@ -619,13 +819,21 @@ impl MetadataStore for PgStore {
         .bind(&hash)
         .bind(max_active_runs)
         .bind(owner)
-        .bind(micros(Utc::now()))
+        .bind(now)
         .fetch_one(&mut *tx)
         .await
         .map_err(backend)?;
-        let record = dag_from_row(row)?;
+        let dag = dag_from_row(row)?;
+        // `registered_at` only takes this call's time for a new definition.
+        if dag.registered_at == now {
+            let change = ChangeKind::DagRegistered {
+                dag: dag.name.clone(),
+                dag_hash: dag.dag_hash.clone(),
+            };
+            record(&mut tx, &[change]).await?;
+        }
         tx.commit().await.map_err(backend)?;
-        Ok(record)
+        Ok(dag)
     }
 
     async fn get_dag(&self, name: &str) -> Result<Option<DagRecord>, StoreError> {
@@ -653,16 +861,24 @@ impl MetadataStore for PgStore {
     }
 
     async fn set_dag_paused(&self, name: &str, paused: bool) -> Result<DagRecord, StoreError> {
-        sqlx::query(sqlx::AssertSqlSafe(format!(
+        let mut tx = self.pool.begin().await.map_err(backend)?;
+        let dag = sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE dags SET paused = $2 WHERE name = $1 RETURNING {DAG_COLUMNS}"
         )))
         .bind(name)
         .bind(paused)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(backend)?
         .map(dag_from_row)
         .transpose()?
-        .ok_or_else(|| StoreError::UnknownDag(name.to_owned()))
+        .ok_or_else(|| StoreError::UnknownDag(name.to_owned()))?;
+        let change = ChangeKind::DagPaused {
+            dag: name.to_owned(),
+            paused,
+        };
+        record(&mut tx, &[change]).await?;
+        tx.commit().await.map_err(backend)?;
+        Ok(dag)
     }
 }

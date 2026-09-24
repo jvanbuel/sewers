@@ -18,8 +18,8 @@ use crate::dag::{Dag, DagSpec};
 use crate::runner::RunnerRegistry;
 use crate::state::{RunState, TaskState};
 use crate::store::{
-    DagRecord, Fence, MetadataStore, NewRun, RunQuery, RunRecord, RunTrigger, StoreError,
-    TaskInstance, dag_hash,
+    Change, ChangeCursor, ChangeKind, DagRecord, Fence, MetadataStore, NewRun, RunQuery, RunRecord,
+    RunTrigger, StoreError, TaskInstance, dag_hash,
 };
 
 /// Runs every conformance case, each against a fresh store from `fresh`.
@@ -56,6 +56,13 @@ where
     queries_runs_newest_first_in_pages(fresh().await).await;
     filters_run_queries(fresh().await).await;
     reads_task_instances_of_many_runs(fresh().await).await;
+    records_changes_in_order(fresh().await).await;
+    pages_through_changes(fresh().await).await;
+    rejected_writes_record_no_changes(fresh().await).await;
+    records_registrations_only_when_the_definition_changes(fresh().await).await;
+    records_promotions(fresh().await).await;
+    waiting_returns_at_once_when_changes_are_there(fresh().await).await;
+    prunes_old_changes(fresh().await).await;
 }
 
 /// A two-task DAG (`a` -> `b`) of `empty` tasks named `name`.
@@ -854,4 +861,203 @@ async fn reads_task_instances_of_many_runs(store: impl MetadataStore) {
     assert_eq!(got["r1"], store.task_instances("r1").await.unwrap());
     assert_eq!(got["r10"]["a"].state, TaskState::Queued);
     assert!(store.task_instances_for(&[]).await.unwrap().is_empty());
+}
+
+async fn all_changes(store: &impl MetadataStore, after: Option<&ChangeCursor>) -> Vec<Change> {
+    store.changes_since(after, 1000).await.unwrap()
+}
+
+fn kinds(changes: &[Change]) -> Vec<ChangeKind> {
+    changes.iter().map(|c| c.kind.clone()).collect()
+}
+
+async fn records_changes_in_order(store: impl MetadataStore) {
+    assert!(all_changes(&store, None).await.is_empty());
+    assert_eq!(store.change_head().await.unwrap(), None);
+
+    let dag = two_task_dag("d");
+    let hash = dag_hash(&dag);
+    let before = chrono::Utc::now() - chrono::Duration::seconds(1);
+    store.register_dag(&dag, "s").await.unwrap();
+    store.set_dag_paused("d", true).await.unwrap();
+    store.create_run("r1", &dag).await.unwrap();
+    store
+        .commit_batch(
+            "r1",
+            vec![
+                (TaskState::Pending, with_state("a", TaskState::Queued, 0)),
+                (TaskState::Pending, with_state("b", TaskState::Skipped, 0)),
+            ],
+        )
+        .await
+        .unwrap();
+    store.set_run_state("r1", RunState::Success).await.unwrap();
+
+    let changes = all_changes(&store, None).await;
+    let mut got = kinds(&changes);
+    // The two task writes of one batch may come in either order.
+    got[3..5].sort_by_key(|k| format!("{k:?}"));
+    assert_eq!(
+        got,
+        [
+            ChangeKind::DagRegistered {
+                dag: "d".into(),
+                dag_hash: hash
+            },
+            ChangeKind::DagPaused {
+                dag: "d".into(),
+                paused: true
+            },
+            ChangeKind::RunCreated {
+                run_id: "r1".into(),
+                dag: "d".into(),
+                state: RunState::Running
+            },
+            ChangeKind::TaskState {
+                run_id: "r1".into(),
+                dag: "d".into(),
+                task_id: "a".into(),
+                state: TaskState::Queued,
+                try_number: 0
+            },
+            ChangeKind::TaskState {
+                run_id: "r1".into(),
+                dag: "d".into(),
+                task_id: "b".into(),
+                state: TaskState::Skipped,
+                try_number: 0
+            },
+            ChangeKind::RunState {
+                run_id: "r1".into(),
+                dag: "d".into(),
+                state: RunState::Success
+            },
+        ]
+    );
+    for pair in changes.windows(2) {
+        assert!(pair[0].cursor < pair[1].cursor, "{pair:?}");
+    }
+    assert!(changes.iter().all(|c| c.at >= before));
+    assert_eq!(
+        store.change_head().await.unwrap().as_ref(),
+        Some(&changes[5].cursor)
+    );
+}
+
+async fn pages_through_changes(store: impl MetadataStore) {
+    for i in 0..5 {
+        store
+            .create_run(&format!("r{i}"), &two_task_dag("d"))
+            .await
+            .unwrap();
+    }
+    let first = store.changes_since(None, 2).await.unwrap();
+    assert_eq!(first.len(), 2);
+    let rest = all_changes(&store, Some(&first[1].cursor)).await;
+    let runs: Vec<_> = first
+        .iter()
+        .chain(&rest)
+        .map(|c| match &c.kind {
+            ChangeKind::RunCreated { run_id, .. } => run_id.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(runs, ["r0", "r1", "r2", "r3", "r4"]);
+    let head = store.change_head().await.unwrap();
+    assert!(all_changes(&store, head.as_ref()).await.is_empty());
+}
+
+async fn rejected_writes_record_no_changes(store: impl MetadataStore) {
+    let dag = two_task_dag("d");
+    store.create_run("r1", &dag).await.unwrap();
+    let head = store.change_head().await.unwrap();
+
+    assert!(store.create_run("r1", &dag).await.is_err());
+    assert!(
+        store
+            .commit_batch(
+                "r1",
+                vec![
+                    (TaskState::Pending, with_state("a", TaskState::Queued, 0)),
+                    (TaskState::Queued, with_state("b", TaskState::Running, 1)),
+                ],
+            )
+            .await
+            .is_err()
+    );
+    let lease = store.acquire_lease("r1", "x", LONG).await.unwrap();
+    store.release_lease("r1", "x").await.unwrap();
+    assert!(
+        store
+            .set_run_state_fenced("r1", Some(&lease.fence()), RunState::Failed)
+            .await
+            .is_err()
+    );
+    assert!(store.set_dag_paused("nope", true).await.is_err());
+    assert!(all_changes(&store, head.as_ref()).await.is_empty());
+    assert_eq!(store.change_head().await.unwrap(), head);
+}
+
+async fn records_registrations_only_when_the_definition_changes(store: impl MetadataStore) {
+    store.register_dag(&two_task_dag("d"), "s").await.unwrap();
+    let head = store.change_head().await.unwrap();
+    // Heartbeats don't flood the feed.
+    store.register_dag(&two_task_dag("d"), "s").await.unwrap();
+    assert!(all_changes(&store, head.as_ref()).await.is_empty());
+    let changed = dag_with_max_active_runs("d", 3);
+    store.register_dag(&changed, "s").await.unwrap();
+    assert_eq!(
+        kinds(&all_changes(&store, head.as_ref()).await),
+        [ChangeKind::DagRegistered {
+            dag: "d".into(),
+            dag_hash: dag_hash(&changed)
+        }]
+    );
+}
+
+async fn records_promotions(store: impl MetadataStore) {
+    let dag = two_task_dag("d");
+    store.register_dag(&dag, "s").await.unwrap();
+    store
+        .create_run_with(NewRun::new("q", &dag).queued())
+        .await
+        .unwrap();
+    let head = store.change_head().await.unwrap();
+    store.start_queued_runs("d").await.unwrap();
+    assert_eq!(
+        kinds(&all_changes(&store, head.as_ref()).await),
+        [ChangeKind::RunState {
+            run_id: "q".into(),
+            dag: "d".into(),
+            state: RunState::Running
+        }]
+    );
+    // Nothing to start: nothing recorded.
+    let head = store.change_head().await.unwrap();
+    store.start_queued_runs("d").await.unwrap();
+    assert!(all_changes(&store, head.as_ref()).await.is_empty());
+}
+
+async fn waiting_returns_at_once_when_changes_are_there(store: impl MetadataStore) {
+    store.create_run("r1", &two_task_dag("d")).await.unwrap();
+    // Changes exist after "the beginning" and after an older cursor.
+    store.wait_for_changes(None).await.unwrap();
+    let first = store.change_head().await.unwrap().unwrap();
+    store.create_run("r2", &two_task_dag("d")).await.unwrap();
+    store.wait_for_changes(Some(&first)).await.unwrap();
+}
+
+async fn prunes_old_changes(store: impl MetadataStore) {
+    store.create_run("old", &two_task_dag("d")).await.unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    let cutoff = chrono::Utc::now();
+    std::thread::sleep(Duration::from_millis(20));
+    store.create_run("new", &two_task_dag("d")).await.unwrap();
+    assert_eq!(store.prune_changes(cutoff).await.unwrap(), 1);
+    let left = all_changes(&store, None).await;
+    assert_eq!(left.len(), 1);
+    assert!(
+        matches!(&left[0].kind, ChangeKind::RunCreated { run_id, .. } if run_id == "new"),
+        "{left:?}"
+    );
 }

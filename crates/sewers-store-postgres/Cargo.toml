@@ -13,7 +13,10 @@ serde.workspace = true
 serde_json.workspace = true
 sewers-core = { path = "../sewers-core" }
 sqlx.workspace = true
+# The change-feed listener task (sqlx already runs on tokio).
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tracing.workspace = true
 
 [dev-dependencies]
 sewers-core = { path = "../sewers-core", features = ["testing"] }
-tokio = { workspace = true, features = ["rt", "macros"] }
+tokio = { workspace = true, features = ["rt", "macros", "time"] }

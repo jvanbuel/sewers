@@ -14,8 +14,9 @@ use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, Tab
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sewers_core::{
-    DagRecord, DagSpec, Fence, Lease, MetadataStore, NewRun, RunPage, RunQuery, RunRecord,
-    RunState, StoreError, TaskInstance, TaskState, lease_expiry,
+    Change, ChangeCursor, ChangeKind, ChangeSignal, DagRecord, DagSpec, Fence, Lease,
+    MetadataStore, NewRun, RunPage, RunQuery, RunRecord, RunState, StoreError, TaskInstance,
+    TaskState, lease_expiry,
 };
 
 /// run_id -> JSON [`RunRecord`]
@@ -30,6 +31,9 @@ const ACTIVE: TableDefinition<&str, ()> = TableDefinition::new("active_runs");
 const RUNS_BY_TIME: TableDefinition<(i64, &str), ()> = TableDefinition::new("runs_by_time");
 /// (dag_name, created_at in ns, run_id) -> (): each DAG's runs in creation order.
 const RUNS_BY_DAG: TableDefinition<(&str, i64, &str), ()> = TableDefinition::new("runs_by_dag");
+/// seq -> JSON [`Change`]: the change feed, in commit order (redb has one
+/// writer at a time).
+const CHANGES: TableDefinition<u64, &str> = TableDefinition::new("changes");
 /// DAG name -> JSON [`DagRecord`]
 const REGISTRY: TableDefinition<&str, &str> = TableDefinition::new("dag_registry");
 /// run_id -> JSON [`LeaseRow`]
@@ -104,6 +108,7 @@ pub struct RedbStore {
 
 struct Inner {
     db: Database,
+    signal: ChangeSignal,
 }
 
 impl RedbStore {
@@ -120,6 +125,7 @@ impl RedbStore {
         db!(txn.open_table(REGISTRY))?;
         db!(txn.open_table(RUNS_BY_TIME))?;
         db!(txn.open_table(RUNS_BY_DAG))?;
+        db!(txn.open_table(CHANGES))?;
         // Files written before the indexes existed: build them once.
         let (runs, indexed) = (
             db!(db!(txn.open_table(RUNS))?.len())?,
@@ -139,8 +145,12 @@ impl RedbStore {
             }
         }
         db!(txn.commit())?;
+        let head = Inner::read_head(&db)?;
         Ok(Self {
-            inner: Arc::new(Inner { db }),
+            inner: Arc::new(Inner {
+                db,
+                signal: ChangeSignal::new(head),
+            }),
         })
     }
 
@@ -259,6 +269,31 @@ impl MetadataStore for RedbStore {
         self.blocking(move |db| db.start_queued_runs(&name)).await
     }
 
+    async fn changes_since(
+        &self,
+        after: Option<&ChangeCursor>,
+        limit: usize,
+    ) -> Result<Vec<Change>, StoreError> {
+        let after = after.copied();
+        self.blocking(move |db| db.changes_since(after.as_ref(), limit))
+            .await
+    }
+
+    async fn change_head(&self) -> Result<Option<ChangeCursor>, StoreError> {
+        self.blocking(|db| Inner::read_head(&db.db)).await
+    }
+
+    async fn wait_for_changes(&self, after: Option<&ChangeCursor>) -> Result<(), StoreError> {
+        // Every write goes through this process (redb locks the file), so
+        // the in-memory signal sees them all.
+        self.inner.signal.wait(after.copied()).await;
+        Ok(())
+    }
+
+    async fn prune_changes(&self, before: DateTime<Utc>) -> Result<u64, StoreError> {
+        self.blocking(move |db| db.prune_changes(before)).await
+    }
+
     async fn register_dag(&self, dag: &DagSpec, owner: &str) -> Result<DagRecord, StoreError> {
         let (dag, owner) = (dag.clone(), owner.to_owned());
         self.blocking(move |db| db.register_dag(&dag, &owner)).await
@@ -281,6 +316,79 @@ impl MetadataStore for RedbStore {
 }
 
 impl Inner {
+    fn read_head(db: &Database) -> Result<Option<ChangeCursor>, StoreError> {
+        let txn = db!(db.begin_read())?;
+        let changes = db!(txn.open_table(CHANGES))?;
+        Ok(db!(changes.last())?.map(|(seq, _)| ChangeCursor { seq: seq.value() }))
+    }
+
+    /// Records `kinds` in the change feed as part of `txn`, commits it, and
+    /// then wakes change-feed waiters.
+    fn commit_recording(
+        &self,
+        txn: redb::WriteTransaction,
+        kinds: Vec<ChangeKind>,
+    ) -> Result<(), StoreError> {
+        let mut head = None;
+        if !kinds.is_empty() {
+            let mut changes = db!(txn.open_table(CHANGES))?;
+            let mut seq = db!(changes.last())?.map_or(0, |(seq, _)| seq.value());
+            let at = Utc::now();
+            for kind in kinds {
+                seq += 1;
+                let change = Change {
+                    cursor: ChangeCursor { seq },
+                    at,
+                    kind,
+                };
+                db!(changes.insert(seq, ser(&change)?.as_str()))?;
+            }
+            head = Some(ChangeCursor { seq });
+        }
+        db!(txn.commit())?;
+        if let Some(head) = head {
+            self.signal.advance(head);
+        }
+        Ok(())
+    }
+
+    fn changes_since(
+        &self,
+        after: Option<&ChangeCursor>,
+        limit: usize,
+    ) -> Result<Vec<Change>, StoreError> {
+        let txn = db!(self.db.begin_read())?;
+        let changes = db!(txn.open_table(CHANGES))?;
+        let from = after.map_or(0, |a| a.seq.saturating_add(1));
+        let mut out = Vec::new();
+        for entry in db!(changes.range(from..))?.take(limit) {
+            out.push(de(db!(entry)?.1.value())?);
+        }
+        Ok(out)
+    }
+
+    /// Changes are appended in time order, so the old ones are a prefix.
+    fn prune_changes(&self, before: DateTime<Utc>) -> Result<u64, StoreError> {
+        let txn = db!(self.db.begin_write())?;
+        let pruned = {
+            let mut changes = db!(txn.open_table(CHANGES))?;
+            let mut old = Vec::new();
+            for entry in db!(changes.iter())? {
+                let (seq, raw) = db!(entry)?;
+                if de::<Change>(raw.value())?.at >= before {
+                    break;
+                }
+                old.push(seq.value());
+            }
+            for seq in &old {
+                db!(changes.remove(seq))?;
+            }
+            old.len() as u64
+        };
+        db!(txn.commit())?;
+        Ok(pruned)
+    }
+
     /// Atomically records `run` together with a `pending` instance for each
     /// task of `dag`, storing the DAG snapshot unless an identical one
     /// already exists.
@@ -307,7 +415,12 @@ impl Inner {
                 db!(tasks.insert((run_id, task.id.as_str()), ti.as_str()))?;
             }
         }
-        db!(txn.commit())?;
+        let created = ChangeKind::RunCreated {
+            run_id: run.run_id.clone(),
+            dag: run.dag_name.clone(),
+            state: run.state,
+        };
+        self.commit_recording(txn, vec![created])?;
         Ok(run)
     }
 
@@ -392,7 +505,12 @@ impl Inner {
             }
             record
         };
-        db!(txn.commit())?;
+        let change = ChangeKind::RunState {
+            run_id: run_id.to_owned(),
+            dag: record.dag_name.clone(),
+            state,
+        };
+        self.commit_recording(txn, vec![change])?;
         Ok(record)
     }
 
@@ -424,10 +542,12 @@ impl Inner {
         writes: &[(TaskState, TaskInstance)],
     ) -> Result<(), StoreError> {
         let txn = db!(self.db.begin_write())?;
+        let mut kinds = Vec::with_capacity(writes.len());
         {
-            if db!(db!(txn.open_table(RUNS))?.get(run_id))?.is_none() {
-                return Err(StoreError::UnknownRun(run_id.to_owned()));
-            }
+            let dag = match db!(db!(txn.open_table(RUNS))?.get(run_id))? {
+                Some(raw) => de::<RunRecord>(raw.value())?.dag_name,
+                None => return Err(StoreError::UnknownRun(run_id.to_owned())),
+            };
             check_fence(&txn, run_id, fence)?;
             let mut tasks = db!(txn.open_table(TASKS))?;
             for (expected, ti) in writes {
@@ -451,9 +571,16 @@ impl Inner {
                     });
                 }
                 db!(tasks.insert(key, ser(ti)?.as_str()))?;
+                kinds.push(ChangeKind::TaskState {
+                    run_id: run_id.to_owned(),
+                    dag: dag.clone(),
+                    task_id: ti.task_id.clone(),
+                    state: ti.state,
+                    try_number: ti.try_number,
+                });
             }
         }
-        db!(txn.commit())
+        self.commit_recording(txn, kinds)
     }
 
     fn acquire_lease(
@@ -594,12 +721,21 @@ impl Inner {
             }
             started
         };
-        db!(txn.commit())?;
+        let kinds = started
+            .iter()
+            .map(|run| ChangeKind::RunState {
+                run_id: run.run_id.clone(),
+                dag: run.dag_name.clone(),
+                state: run.state,
+            })
+            .collect();
+        self.commit_recording(txn, kinds)?;
         Ok(started)
     }
 
     fn register_dag(&self, dag: &DagSpec, owner: &str) -> Result<DagRecord, StoreError> {
         let hash = sewers_core::dag_hash(dag);
+        let now = Utc::now();
         let txn = db!(self.db.begin_write())?;
         let record = {
             let mut dags = db!(txn.open_table(DAGS))?;
@@ -611,11 +747,18 @@ impl Inner {
                 Some(raw) => Some(de::<DagRecord>(raw.value())?),
                 None => None,
             };
-            let record = DagRecord::registered(dag, hash, owner, Utc::now(), previous.as_ref());
+            let record = DagRecord::registered(dag, hash, owner, now, previous.as_ref());
             db!(registry.insert(dag.name.as_str(), ser(&record)?.as_str()))?;
             record
         };
-        db!(txn.commit())?;
+        let mut kinds = Vec::new();
+        if record.registered_at == now {
+            kinds.push(ChangeKind::DagRegistered {
+                dag: record.name.clone(),
+                dag_hash: record.dag_hash.clone(),
+            });
+        }
+        self.commit_recording(txn, kinds)?;
         Ok(record)
     }
 
@@ -652,7 +795,11 @@ impl Inner {
             db!(registry.insert(name, ser(&record)?.as_str()))?;
             record
         };
-        db!(txn.commit())?;
+        let change = ChangeKind::DagPaused {
+            dag: name.to_owned(),
+            paused,
+        };
+        self.commit_recording(txn, vec![change])?;
         Ok(record)
     }
 
@@ -757,6 +904,46 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(page.runs.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn waiters_wake_on_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RedbStore::open(dir.path().join("w.redb")).unwrap();
+        store.create_run("r0", &two_task_dag("d")).await.unwrap();
+        let head = store.change_head().await.unwrap();
+        let waiter = {
+            let store = store.clone();
+            tokio::spawn(async move { store.wait_for_changes(head.as_ref()).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!waiter.is_finished());
+        store.create_run("r1", &two_task_dag("d")).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+            .await
+            .expect("woken by the write")
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_change_feed_survives_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.redb");
+        let head = {
+            let store = RedbStore::open(&path).unwrap();
+            store.create_run("r1", &two_task_dag("d")).await.unwrap();
+            store.change_head().await.unwrap().unwrap()
+        };
+        let store = RedbStore::open(&path).unwrap();
+        assert_eq!(store.change_head().await.unwrap(), Some(head));
+        // New changes continue after the old ones, and waiting on the old
+        // head sees them.
+        store.create_run("r2", &two_task_dag("d")).await.unwrap();
+        let new = store.changes_since(Some(&head), 10).await.unwrap();
+        assert_eq!(new.len(), 1);
+        assert!(new[0].cursor > head);
+        store.wait_for_changes(Some(&head)).await.unwrap();
     }
 
     #[tokio::test]

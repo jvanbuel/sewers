@@ -9,11 +9,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use sewers_core::conformance::{self, two_task_dag};
 use sewers_core::{
-    Dag, MetadataStore, RunState, RunnerRegistry, StoreError, TaskInstance, TaskState,
+    ChangeKind, Dag, MetadataStore, RunState, RunnerRegistry, StoreError, TaskInstance, TaskState,
 };
 use sewers_store_postgres::PgStore;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{AssertSqlSafe, PgPool};
+
+static NEXT_DB: AtomicUsize = AtomicUsize::new(0);
 
 /// Hands out stores in fresh schemas and drops them all on `cleanup`.
 struct TestDb {
@@ -42,7 +44,12 @@ impl TestDb {
         Some(Self {
             admin,
             base,
-            prefix: format!("sewers_t{}_{nanos}", std::process::id()),
+            // The counter keeps tests started in the same nanosecond apart.
+            prefix: format!(
+                "sewers_t{}_{nanos}_{}",
+                std::process::id(),
+                NEXT_DB.fetch_add(1, Ordering::Relaxed)
+            ),
             next: AtomicUsize::new(0),
         })
     }
@@ -78,7 +85,9 @@ impl TestDb {
     async fn cleanup(self) {
         let schemas: Vec<String> =
             sqlx::query_scalar("SELECT nspname FROM pg_namespace WHERE starts_with(nspname, $1)")
-                .bind(&self.prefix)
+                // Schemas are `<prefix>_<n>`; the `_` keeps `…_1` from
+                // matching another test's `…_10`.
+                .bind(format!("{}_", self.prefix))
                 .fetch_all(&self.admin)
                 .await
                 .unwrap();
@@ -310,5 +319,86 @@ async fn concurrent_promoters_never_exceed_max_active_runs() {
         .filter(|r| r.state == RunState::Running)
         .count();
     assert_eq!(running, 3);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn waiters_wake_on_writes_from_other_processes() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let schema = db.schema().await;
+    let watcher = PgStore::from_pool(db.pool(&schema).await).await.unwrap();
+    let writer = PgStore::from_pool(db.pool(&schema).await).await.unwrap();
+    writer.create_run("r0", &two_task_dag("d")).await.unwrap();
+    let head = watcher.change_head().await.unwrap();
+    let waiter = {
+        let watcher = watcher.clone();
+        tokio::spawn(async move { watcher.wait_for_changes(head.as_ref()).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!waiter.is_finished(), "woke without a change");
+    writer.create_run("r1", &two_task_dag("d")).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+        .await
+        .expect("woken by the other process's write")
+        .unwrap()
+        .unwrap();
+    db.cleanup().await;
+}
+
+/// Readers follow the feed by sequence number, so a transaction must never
+/// commit a change with a smaller number after a reader has seen a larger
+/// one. Recording changes serialises writers from that point to commit.
+#[tokio::test]
+async fn readers_never_skip_changes_committed_late() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let schema = db.schema().await;
+    let store = PgStore::from_pool(db.pool(&schema).await).await.unwrap();
+    let pool = db.pool(&schema).await;
+    store.create_run("r0", &two_task_dag("d")).await.unwrap();
+    let r0 = store.change_head().await.unwrap();
+
+    // A slow writer records a change (taking the next number) but hasn't
+    // committed yet...
+    let mut slow = pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO changes (at, kind) VALUES (now(), '{\"type\": \"dag_paused\", \"dag\": \"slow\", \"paused\": true}')",
+    )
+    .execute(&mut *slow)
+    .await
+    .unwrap();
+    // ...so a fast writer can't commit a later-numbered change past it.
+    let fast = {
+        let store = store.clone();
+        tokio::spawn(async move { store.create_run("fast", &two_task_dag("d")).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!fast.is_finished(), "the fast writer overtook the slow one");
+    assert!(
+        store
+            .changes_since(r0.as_ref(), 100)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    slow.commit().await.unwrap();
+    fast.await.unwrap().unwrap();
+    let label = |c: &sewers_core::Change| match &c.kind {
+        ChangeKind::RunCreated { run_id, .. } => run_id.clone(),
+        ChangeKind::DagPaused { dag, .. } => dag.clone(),
+        other => panic!("unexpected {other:?}"),
+    };
+    let after: Vec<_> = store
+        .changes_since(r0.as_ref(), 100)
+        .await
+        .unwrap()
+        .iter()
+        .map(label)
+        .collect();
+    assert_eq!(after, ["slow", "fast"]);
     db.cleanup().await;
 }

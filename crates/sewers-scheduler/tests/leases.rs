@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use common::{Entry, Env, task};
 use sewers_core::{
-    DagRecord, DagSpec, Fence, Lease, MemoryStore, MetadataStore, NewRun, RunPage, RunQuery,
-    RunRecord, RunState, StoreError, TaskInstance, TaskState,
+    Change, ChangeCursor, DagRecord, DagSpec, Fence, Lease, MemoryStore, MetadataStore, NewRun,
+    RunPage, RunQuery, RunRecord, RunState, StoreError, TaskInstance, TaskState,
 };
 use sewers_scheduler::{Scheduler, SchedulerError};
 
@@ -363,6 +363,25 @@ impl MetadataStore for Stealable {
     }
     async fn start_queued_runs(&self, name: &str) -> Result<Vec<RunRecord>, StoreError> {
         self.inner.start_queued_runs(name).await
+    }
+    async fn changes_since(
+        &self,
+        after: Option<&ChangeCursor>,
+        limit: usize,
+    ) -> Result<Vec<Change>, StoreError> {
+        self.inner.changes_since(after, limit).await
+    }
+    async fn change_head(&self) -> Result<Option<ChangeCursor>, StoreError> {
+        self.inner.change_head().await
+    }
+    async fn wait_for_changes(&self, after: Option<&ChangeCursor>) -> Result<(), StoreError> {
+        self.inner.wait_for_changes(after).await
+    }
+    async fn prune_changes(
+        &self,
+        before: chrono::DateTime<chrono::Utc>,
+    ) -> Result<u64, StoreError> {
+        self.inner.prune_changes(before).await
     }
     async fn register_dag(&self, dag: &DagSpec, owner: &str) -> Result<DagRecord, StoreError> {
         self.inner.register_dag(dag, owner).await

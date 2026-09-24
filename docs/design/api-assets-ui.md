@@ -1,0 +1,505 @@
+# Proposal: REST API, partitioned assets and a web UI
+
+Status: **proposed**. Written against `main` at `3c94a0a`.
+
+Decisions already taken:
+
+| Question | Decision |
+|---|---|
+| Where does the API run? | **Standalone from day one**: `sewers api` can run on any host, next to or apart from the schedulers. `sewers serve --listen` also embeds it. |
+| Partitioned assets? | **Yes, from the start**: runs, materializations and triggers are partition-aware in the first version. |
+| UI authentication | **One static token**, from `SEWERS_API_TOKEN`. API clients send it as a Bearer header. The UI exchanges it once for an HttpOnly session cookie. |
+| Process | This document first; then implementation phase by phase, test-first, on `main`. |
+
+## 1. What a standalone API forces
+
+The API process only talks to the store. It never drives runs, never sees
+runners, and may run on a host without the DAG files or the task logs.
+Today several things only exist inside the `serve` process:
+
+| Today | Problem for a standalone API | Proposal |
+|---|---|---|
+| DAGs are YAML files passed to `serve` | The API can't list DAGs, or trigger one it has never seen | DAG registry in the store (§3.1) |
+| `list_runs()` returns every run | Unusable as an API over years of history | Filtered, keyset-paginated queries (§3.2) |
+| Daemons look for new runs once per lease TTL (30 s) | A run triggered via the API waits up to 30 s | Change feed with wake-up (§3.4) |
+| Attempt logs are files under `--logs` on the scheduler host | The API host can't read them | Log shipping to object storage (§5) |
+| Only the scheduler holding a run's lease writes it | API writes would bring back the A-B-A race the fences fixed | API mutations are store operations with their own preconditions, or commands applied by the lease holder (§3.6) |
+
+**redb and standalone don't mix.** redb takes an exclusive file lock, so
+only one process can open a `.redb` file. With redb, the API runs inside
+`serve --listen`. `sewers api` requires Postgres, and refuses a redb path
+with an error that explains this.
+
+## 2. Crates
+
+```
+sewers-core ──────────────┬──────────────┬───────────────┬──────────────┐
+  + assets, partitions    │              │               │              │
+  + store v2, change feed │              │               │              │
+  + LogStore trait        ▼              ▼               ▼              ▼
+                    sewers-scheduler  store-redb    store-postgres   sewers-logs
+                                                                   (local, object_store)
+                                  sewers-api  (axum + utoipa; core only)
+                                        │  └── web/ (SvelteKit, embedded with feature `ui`)
+                                        ▼
+                              sewers (facade + CLI: `api`, `serve --listen`, `backfill`, `asset`)
+```
+
+Layering rules added to `scripts/check-layering.sh`:
+
+- `sewers-api` depends on `sewers-core` (and `sewers-logs` for reading
+  logs) only: no scheduler, runners or store backends. The CLI picks the
+  store, as it does for the scheduler.
+- `sewers-core` still has no tokio, axum or utoipa.
+- Nothing but `sewers-api` depends on axum or utoipa.
+
+API response types (DTOs) live in `sewers-api` and derive `ToSchema`.
+Core records don't, so the storage format can change without changing the
+public API.
+
+## 3. Store v2
+
+Every addition below goes into `sewers_core::conformance`, so memory, redb
+and Postgres get the same executable contract. `MetadataStore` gets large,
+so it becomes an aggregate of supertraits, each with its own conformance
+module: `RunStore`, `DagRegistry`, `AssetStore` and `ChangeFeed`. A blanket
+impl keeps `S: MetadataStore` bounds working unchanged.
+
+### 3.1 DAG registry
+
+```rust
+pub struct DagRecord {
+    pub name: String,
+    pub dag_hash: String,              // current snapshot
+    pub paused: bool,
+    pub max_active_runs: u32,
+    pub registered_by: String,         // scheduler owner id
+    pub registered_at: DateTime<Utc>,
+    pub last_seen_at: DateTime<Utc>,   // refreshed by serving daemons
+}
+
+fn register_dag(&self, spec: &DagSpec, owner: &str) -> Result<DagRecord>; // upsert; keeps `paused`
+fn get_dag(&self, name: &str) -> Result<Option<DagRecord>>;
+fn list_dags(&self) -> Result<Vec<DagRecord>>;
+fn set_dag_paused(&self, name: &str, paused: bool) -> Result<DagRecord>;
+```
+
+- `serve` registers every DAG it loads at startup, and refreshes
+  `last_seen_at` every lease TTL. The UI flags DAGs no live daemon has seen
+  for 2×TTL.
+- If two daemons register different versions of a DAG, the last writer
+  wins, with a warning in the logs. Runs always execute their own snapshot,
+  so this only affects which version *new* runs get.
+- **Pause**: no new scheduled, asset-triggered or backfill runs are created
+  and queued runs are not started. Running runs continue. Pausing is state
+  in the store, so it applies to every daemon at once.
+
+### 3.2 Runs: queued state, partitions, triggers, queries
+
+```rust
+pub enum RunState { Queued, Running, Success, Failed }   // + Queued
+
+pub struct RunRecord {
+    // existing fields ...
+    pub partition: Option<PartitionKey>,
+    pub trigger: RunTrigger,          // Schedule | Manual { by } | Asset | Backfill { id }
+    pub started_at: Option<DateTime<Utc>>,
+}
+
+pub struct NewRun<'a> {
+    pub run_id: &'a str,
+    pub dag: &'a DagSpec,
+    pub logical_time: Option<DateTime<Utc>>,
+    pub partition: Option<PartitionKey>,
+    pub trigger: RunTrigger,
+    pub inputs: Vec<ConsumedMaterialization>,   // §4.4
+    pub state: RunState,                          // Queued, or Running for `sewers run`
+}
+fn create_run(&self, run: NewRun<'_>) -> Result<RunRecord>;
+
+/// Atomically moves up to `max_active_runs - running` of `dag`'s oldest
+/// queued runs to `running`, unless the DAG is paused. Returns them.
+fn start_queued_runs(&self, dag: &str) -> Result<Vec<RunRecord>>;
+
+fn query_runs(&self, q: RunQuery) -> Result<Page<RunRecord>>;
+// RunQuery { dag, states, partition, since, until, cursor, limit }, newest first
+fn task_instances_for(&self, run_ids: &[String]) -> Result<HashMap<String, BTreeMap<String, TaskInstance>>>;
+```
+
+- **Why a queued state.** The daemon enforces "one active run per DAG" by
+  reading `active_runs()` and then creating a run. That's only race-free
+  today because concurrent daemons compute the *same* run id for a tick.
+  Backfills, asset triggers and API triggers create *different* ids, so two
+  daemons could each start one. Instead, every run is created `queued` and
+  `start_queued_runs` promotes runs under a lock on the DAG's registry row
+  (Postgres `SELECT … FOR UPDATE`; redb and memory are single-writer). The
+  one-active-run rule becomes `max_active_runs` (default 1), enforced by
+  the store.
+- `sewers run` keeps creating `running` runs directly: it's an explicit
+  "run this now" and is exempt from `max_active_runs`, as today.
+- `task_instances_for` lets the grid view read N runs in one query, instead
+  of making one request per run.
+- Postgres needs indexes on `(dag_name, created_at DESC, run_id)` and a
+  partial index on `(dag_name) WHERE state IN ('queued', 'running')`.
+
+### 3.3 Clearing, cancelling, marking
+
+These are the operations the API and UI need beyond triggering. The state
+machine gains explicit "operator" transitions, separate from
+`can_transition_to`, which stays the driver's rules:
+
+| Operation | Precondition (checked atomically) | Effect |
+|---|---|---|
+| `clear_tasks(run, tasks, downstream)` on a **terminal** run | run state terminal | tasks (and optionally their downstream) → `pending`, run → `queued`. **`try_number` is kept**, so the next attempt gets a higher number and `SEWERS_TRY_NUMBER` still only grows. |
+| `mark_tasks(run, tasks, state)` on a terminal run | run terminal, target terminal | sets state, recomputes the run state |
+| anything on a **running** run | — | queued as a command (§3.6) |
+
+### 3.4 Change feed
+
+One mechanism serves daemon wake-ups, SSE for the UI and asset triggers:
+an append-only log of changes, written **in the same transaction** as the
+change itself.
+
+```rust
+pub struct Change { pub seq: u64, pub at: DateTime<Utc>, pub kind: ChangeKind }
+pub enum ChangeKind {
+    RunCreated { run_id, dag }, RunState { run_id, dag, state },
+    TaskState { run_id, task_id, state, try_number },
+    Materialized { asset, partition, seq }, DagRegistered { name }, DagPaused { name, paused },
+    Command { run_id },
+}
+fn changes_since(&self, after: u64, limit: usize) -> Result<Vec<Change>>;
+/// Resolves when a change after `after` may exist, or at `timeout`.
+fn wait_for_changes(&self, after: u64, timeout: Duration) -> impl Future<Output = ()>;
+```
+
+- **Consumers never miss a change.** A wake-up is only a hint; the feed
+  itself is the truth. A consumer remembers the last `seq` it saw and asks
+  for what came after it.
+- **Postgres needs care.** Sequence values are allocated in the order
+  transactions start, not the order they commit, so a reader can see 6
+  before 5 commits and skip 5 forever. Each row records `pg_current_xact_id()`,
+  and readers only return rows below the oldest transaction still running
+  (`pg_snapshot_xmin(pg_current_snapshot())`). This is the standard
+  transactional outbox technique; the conformance suite gets a test with
+  interleaved transactions.
+  `wait_for_changes` uses `LISTEN sewers_changes`, with the insert trigger
+  calling `NOTIFY`.
+- **redb and memory are single-writer**, so their order is trivially
+  correct; `wait_for_changes` uses an in-process `Notify`. The core crate
+  stays tokio-free: the trait returns a future, and the implementations
+  bring their own primitives.
+- **Retention**: `prune_changes(older_than)`, called by daemons. An SSE
+  client that falls further behind than that gets a "reset" event and
+  reloads.
+- **The daemon** replaces its lease-TTL adoption poll with this feed: it
+  wakes on `RunCreated` and `Command`, promotes queued runs, and re-scans
+  for orphans on a slower timer (a dead scheduler writes no changes).
+
+### 3.5 Assets
+
+See §4 for semantics. Store surface:
+
+```rust
+fn register_assets(&self, defs: &[AssetDef], source: &AssetSource) -> Result<()>;
+fn list_assets(&self) -> Result<Vec<AssetRecord>>;
+fn asset(&self, key: &AssetKey) -> Result<Option<AssetRecord>>;
+fn partition_status(&self, key: &AssetKey, range: PartitionRange) -> Result<Vec<PartitionStatus>>;
+fn materializations(&self, q: MaterializationQuery) -> Result<Page<Materialization>>;
+fn record_external_materialization(&self, key: &AssetKey, partition: Option<&PartitionKey>, meta: Json) -> Result<Materialization>;
+```
+
+A task's materializations are written by `commit_batch_fenced` itself: a
+`TaskWrite` that moves a task to `success` carries the materializations it
+produced. So a scheduler whose lease was taken (a stale fence) can't record
+materializations, and a crash between commit and recording is impossible.
+
+### 3.6 Commands for running runs
+
+The API can't write to a run another scheduler is driving without
+breaking fencing. Instead it appends a command:
+
+```rust
+pub enum Command { CancelRun, CancelTasks(Vec<String>), ClearTasks { tasks, downstream }, MarkTasks { tasks, state } }
+fn push_command(&self, run_id: &str, cmd: Command, by: &str) -> Result<CommandId>;
+fn take_commands(&self, run_id: &str, fence: &Fence) -> Result<Vec<(CommandId, Command)>>; // fenced
+```
+
+The driver holding the lease wakes on the `Command` change and applies
+commands between passes, with fenced writes. For example, it cancels an
+attempt through the `AbortHandle` it already holds. If a run has no live
+driver, the command waits until whoever adopts the run applies it.
+Commands against terminal runs are rejected; those use §3.3 instead.
+
+## 4. Partitioned assets
+
+### 4.1 Model
+
+- An **asset** is a named piece of data, such as `lake/orders`. Keys match
+  `[a-z0-9_.-]+(/[a-z0-9_.-]+)*`.
+- A **partitions definition** splits an asset into independently
+  materialized pieces:
+  ```yaml
+  partitions: { daily:  { start: 2026-01-01 } }                     # keys "2026-09-23"
+  partitions: { hourly: { start: 2026-01-01T00 } }                  # keys "2026-09-23T14"
+  partitions: { cron: "0 */6 * * *", start: 2026-01-01, format: "%Y-%m-%dT%H" }
+  partitions: { static: [eu, us, apac] }
+  ```
+  Time partitions are windows `[start, end)` in UTC. Multi-dimensional
+  partitions (time × region) are out of scope, but `PartitionKey` is an
+  opaque string, so they can be added later without a migration.
+- A **materialization** records that `(asset, partition)` was written by
+  `(run, task, try)`, or by an external system, at `seq`.
+
+### 4.2 YAML
+
+Partitioning belongs to the DAG, and all of a DAG's outputs share it. One
+run materializes one partition of each of its outputs. That's Dagster's
+"one partitions definition per job" constraint, and it maps onto the
+existing `logical_time`.
+
+```yaml
+name: orders_daily
+partitions: { daily: { start: 2026-01-01 } }
+schedule: partitions             # a run for each window, created when it closes
+max_active_runs: 4               # backfills run 4 days in parallel
+tasks:
+  - id: extract
+    run: { type: process, command: [./extract.sh] }
+  - id: load
+    depends_on: [extract]
+    outputs: [lake/orders]       # materializes lake/orders[<partition>] on success
+    run: { type: process, command: [./load.sh] }
+```
+
+```yaml
+name: revenue_daily
+partitions: { daily: { start: 2026-01-01 } }
+schedule:
+  assets: [lake/orders, lake/fx_rates]     # all inputs, same partition (identity)
+tasks:
+  - id: compute
+    outputs: [marts/revenue]
+    run: { type: process, command: [./revenue.sh] }
+```
+
+```yaml
+# Assets written by systems outside sewers. A file with only `assets:` is
+# loaded by `serve` like a DAG file.
+assets:
+  - key: lake/fx_rates
+    partitions: { daily: { start: 2026-01-01 } }
+    description: Pushed by the treasury export.
+```
+
+`schedule` becomes one of: a cron string (as today), `partitions`, or
+`{ assets: [...], mapping?: identity | window }`. A DAG can't be both
+cron-scheduled and asset-triggered.
+
+### 4.3 What tasks see
+
+For partitioned runs, `SEWERS_LOGICAL_TIME` is the window start, and three
+variables are added:
+
+| Variable | Example |
+|---|---|
+| `SEWERS_PARTITION` | `2026-09-23` or `eu` |
+| `SEWERS_PARTITION_START` / `_END` | `2026-09-23T00:00:00Z` / `2026-09-24T00:00:00Z` (time partitions only) |
+
+Tasks still run at least once, so being idempotent on the partition is
+exactly the rule the README already gives for `SEWERS_LOGICAL_TIME`.
+
+### 4.4 Asset-triggered runs
+
+Triggering compares **state**, not an event queue:
+
+- The run a consumer DAG created for partition `p` records which
+  materialization `seq` of each input it consumed (`NewRun::inputs`).
+- A consumer is **due** for `p` when every input has a materialization for
+  `p` (identity mapping) or for every upstream partition inside `p`'s
+  window (window mapping: hourly → daily). At least one of those must also
+  be newer than what the consumer's latest run for `p` consumed.
+- The run id is `<dag>__<p>__<short hash of the consumed seqs>`. Two
+  daemons evaluating the same state compute the same id, and one gets
+  `DuplicateRun`, the same mechanism scheduled ticks use today. No cursor
+  table is needed.
+- The daemon evaluates only consumers of assets named in `Materialized`
+  changes, so a materialization costs work proportional to its consumers,
+  not to the number of DAGs.
+- Consequences: an upstream backfill of 30 days produces up to 30
+  downstream runs, throttled by the consumer's `max_active_runs`. Five
+  re-materializations of one partition while the consumer is paused
+  produce **one** run after unpausing.
+- Unpartitioned consumers (Airflow Datasets semantics) use the same rule
+  with a single implicit partition: run when every input has something
+  newer than last time.
+
+### 4.5 Staleness and backfills
+
+- A partition is **missing** (never materialized), **materialized**, or
+  **stale**: an input partition it was built from has since been
+  materialized again. That's computable from the `inputs` recorded on the
+  run that produced it. The UI shows this per partition.
+- `sewers backfill <dag> --from 2026-01-01 --to 2026-03-31 [--missing-only]`
+  and `POST /dags/{dag}/backfills` create queued runs, one per partition,
+  with `RunTrigger::Backfill { id }`. `max_active_runs` throttles them.
+  A backfill record tracks its progress.
+- This also closes the "no catch-up" item in the README's "Not yet
+  implemented" list: `catchup: true` on a `schedule: partitions` DAG
+  queues the windows missed while no daemon was running.
+
+### 4.6 Registration checks
+
+Assets are shared across DAG files, possibly loaded by different daemons,
+so cross-DAG checks happen when a DAG is registered in the store:
+
+- an asset has at most one producing DAG, and external assets have none;
+- an identity-mapped consumer must use the same partitions definition as
+  every input;
+- a window-mapped consumer needs time partitions that divide evenly (hourly
+  into daily; not 6-hourly into weekly unless aligned).
+
+A DAG that fails these is logged and not served; the others continue. A
+single `sewers validate dags/*.yaml` performs the same checks offline.
+
+## 5. Logs
+
+Runners keep writing a local file per attempt, so nothing changes for
+them. The scheduler ships each file to a `LogStore`:
+
+```rust
+trait LogStore {                                  // in core; impls in sewers-logs
+    fn append(&self, attempt: &AttemptRef, chunk: Bytes) -> Future<Result<()>>;
+    fn read(&self, attempt: &AttemptRef, offset: u64) -> Future<Result<(Bytes, u64 /*next*/, bool /*complete*/)>>;
+}
+```
+
+- `LocalLogs` is today's behaviour. It only works when the API runs on the
+  scheduler host, as with `serve --listen`.
+- `ObjectStoreLogs` uses the `object_store` crate (S3, GCS, Azure or a
+  shared filesystem). Object stores can't append, so attempts are stored
+  as numbered chunks `logs/<run>/<task>/<try>/<nnnnnnnn>`. The scheduler
+  flushes a chunk every 5 s or 1 MiB, and a `complete` marker at the end.
+  Readers list the chunks and concatenate them; `follow` polls for new
+  chunks. Chunk timing makes live tailing lag by up to 5 s, which is
+  acceptable.
+- Configured with `--log-store s3://bucket/prefix` (env
+  `SEWERS_LOG_STORE`). `TaskInstance::log_path` becomes a log location
+  that is valid for either backend.
+
+## 6. REST API (`sewers-api`)
+
+axum 0.8, utoipa 5 and `utoipa-axum`'s `OpenApiRouter`. Every route is
+defined once, and the spec is derived from the same code. The docs page
+uses `utoipa-scalar`, not swagger-ui, whose crate downloads assets at build
+time.
+
+Everything lives under `/api/v1`. Errors are RFC 9457
+`application/problem+json`. Lists use keyset pagination with an opaque
+`cursor` and `limit` (default 50, max 500).
+
+| Method & path | Purpose |
+|---|---|
+| `GET /health` | liveness; reports store connectivity |
+| `GET /openapi.json`, `GET /docs` | spec and interactive docs (no auth) |
+| `POST /auth/session`, `DELETE /auth/session` | exchange token for cookie; log out |
+| `GET /dags` | registry, with last run per DAG, next fire and serving status |
+| `GET /dags/{dag}` | spec summary, schedule, partitions, assets |
+| `GET /dags/{dag}/graph` | nodes and edges, with input and output assets per task |
+| `PATCH /dags/{dag}` | `{ paused }` |
+| `GET /dags/{dag}/grid?limit=` | recent runs × tasks in one response |
+| `GET /dags/{dag}/runs` | filtered by state, partition and time |
+| `POST /dags/{dag}/runs` | trigger: `{ partition?, logical_time? }` → `202` with a queued run |
+| `POST /dags/{dag}/backfills`, `GET /backfills/{id}` | create and track backfills |
+| `GET /runs`, `GET /runs/{run}` | across DAGs; one run with its inputs |
+| `POST /runs/{run}/cancel` | command (§3.6) |
+| `GET /runs/{run}/tasks`, `GET /runs/{run}/tasks/{task}` | instances, attempts |
+| `POST /runs/{run}/tasks/{task}/clear` | `{ downstream }`: §3.3 when the run is terminal, a command otherwise |
+| `POST /runs/{run}/tasks/{task}/mark` | `{ state }` |
+| `GET /runs/{run}/tasks/{task}/attempts/{try}/log` | `?offset=`; `text/plain`, or SSE with `Accept: text/event-stream` to follow |
+| `GET /assets` | assets with producer, consumers and latest materialization |
+| `GET /assets/{key}` | definition and lineage (`key` percent-encoded) |
+| `GET /assets/{key}/partitions?from=&to=` | missing, materialized or stale per partition |
+| `GET /assets/{key}/materializations` | history |
+| `POST /assets/{key}/materializations` | external systems report `{ partition?, metadata? }` |
+| `GET /events` | SSE of the change feed; resume with `Last-Event-ID` (= `seq`) |
+
+### Authentication
+
+- `SEWERS_API_TOKEN` is required. `--no-auth` is allowed only when
+  listening on loopback. Tokens are compared in constant time.
+- API clients send `Authorization: Bearer <token>`.
+- The UI posts the token once to `/auth/session` and receives a session
+  cookie: HMAC-signed with a key derived from the token, carrying an
+  expiry, `HttpOnly`, `SameSite=Strict`, and `Secure` unless `--insecure-cookies`.
+  Rotating the token invalidates every session. A cookie is also what makes
+  SSE work, because the browser's `EventSource` can't send headers.
+- CSRF: cookie-authenticated mutations must carry an `Origin` header
+  matching the served origin. `SameSite=Strict` already blocks the common
+  cases.
+- Roles and OIDC are out of scope. The session layer is where they'd plug in.
+
+### Running it
+
+- `sewers serve dags/*.yaml --listen 0.0.0.0:8080`: embedded; any store.
+- `sewers api --db postgres://… --listen 0.0.0.0:8080 [--log-store s3://…]`:
+  standalone, stateless, and can be scaled horizontally.
+
+## 7. Web UI (`web/`)
+
+- **Stack**: SvelteKit 2 with Svelte 5 runes, TypeScript, `adapter-static`
+  in single-page mode. `@xyflow/svelte` with `elkjs` lays out DAG and
+  lineage graphs. Plain CSS with design tokens and a dark mode: no
+  component framework, until one proves necessary.
+- **Typed client**: `openapi-typescript` generates types from the committed
+  `web/src/lib/api/openapi.json`, and `openapi-fetch` uses them. The spec
+  comes from `cargo run -p sewers-api --example openapi`. CI regenerates
+  both and fails on a diff, so the API and UI can't drift apart silently.
+- **Live data**: one `EventSource` on `/api/v1/events` feeds a small store
+  that invalidates the queries each change affects. Pages don't poll.
+- **Pages**: DAG list; DAG detail with grid, graph and partitions tabs; run
+  detail with task list, attempts, errors and log viewer (follow mode); asset
+  catalogue; asset detail with lineage, partition status strip and
+  materialization history. Actions: trigger, pause, backfill, clear, mark
+  and cancel, with confirmation dialogs.
+- **Shipping**: the `ui` feature of `sewers-api` embeds `web/build` with
+  `rust-embed`, serving `index.html` for unknown non-API paths. A
+  `build.rs` fails with a clear message if the feature is on and
+  `web/build` is missing. Cargo never runs npm. Development: `npm run dev`,
+  with Vite proxying `/api` to a running `sewers serve --listen`.
+- **Tests**: `svelte-check` and Vitest for logic and components.
+  Playwright end-to-end tests against a real `sewers serve --listen` with a
+  temporary redb, using the preinstalled Chromium.
+- **CI**: a `web` job (npm ci, check, test, build, spec drift) whose output
+  the Rust job uses for `--features ui`.
+
+## 8. Phases
+
+Each phase is test-first per `CLAUDE.md`, ends with every check green, and
+lands on `main`.
+
+| # | Phase | Main tests |
+|---|---|---|
+| 1 | **Store v2**: registry, pause, `max_active_runs`, queued runs and atomic promotion, run queries, partition and trigger fields (unused so far), change feed with wake-up, clear and mark on terminal runs, commands. Postgres migrations 0005+. Daemon moves to the change feed. | conformance for every operation, including interleaved-transaction feed ordering on Postgres and concurrent promotion never exceeding `max_active_runs`; daemon tests for pause, promotion and wake-up latency |
+| 2 | **Read-only API**: `sewers-api`, auth, SSE, `sewers api`, `serve --listen`, OpenAPI example | handler tests with `tower::ServiceExt::oneshot` on `MemoryStore`; auth and CSRF cases; committed spec snapshot; CLI test for standalone `api` on Postgres |
+| 3 | **Logs**: `LogStore`, `sewers-logs` (local, object_store), shipping, log endpoints | chunking and follow semantics against `object_store`'s in-memory and local backends; end-to-end test reading a live attempt's log through the API |
+| 4 | **Read-only UI**: DAGs, grid, graph, runs, logs, live updates | Vitest; Playwright against `serve --listen` |
+| 5 | **Partitioned assets**: YAML, registration checks, materializations in `commit_batch_fenced`, partitioned runs and environment variables, `schedule: partitions`, catch-up, backfills | conformance (materializations atomic with commits, fenced); scheduler tests for partition windows, backfill throttling; end-to-end test with real processes reading `SEWERS_PARTITION` |
+| 6 | **Asset triggers**: identity and window mappings, staleness, external materializations | scheduler tests: fan-in, hourly→daily, two daemons create each asset run once, pause coalescing |
+| 7 | **Write API and UI actions**, asset pages | handler tests per endpoint; Playwright flows: trigger, clear, cancel, backfill |
+
+Phases 2–4 give a usable UI over today's features before assets land.
+Phase 1 already adds the partition fields, so API types don't change shape
+later.
+
+## 9. Open questions
+
+1. **Run parameters** (Airflow `conf`): should manual triggers accept a
+   JSON object passed to tasks? Easy to add in phase 1, but it weakens
+   "a run is determined by its DAG snapshot and partition".
+2. **Change feed and log retention defaults**: proposed 7 days for changes;
+   logs follow the object store's lifecycle rules.
+3. **Asset keys vs URIs**: keys are plain paths here. Airflow uses URIs
+   (`s3://…`). A URI could be optional metadata on the asset definition.
+4. **Asset checks** (data quality results attached to materializations):
+   natural follow-up, not in scope.

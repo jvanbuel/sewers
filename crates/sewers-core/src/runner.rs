@@ -30,6 +30,8 @@ pub struct TaskContext {
     pub run_id: String,
     pub task_id: String,
     pub try_number: u32,
+    /// The run's logical time (see `RunRecord::logical_time`).
+    pub logical_time: chrono::DateTime<chrono::Utc>,
     pub timeout: Option<Duration>,
     /// File that receives the attempt's combined stdout and stderr.
     pub log_path: PathBuf,
@@ -37,11 +39,21 @@ pub struct TaskContext {
 
 impl TaskContext {
     /// Variables exposed to every task, whatever its runner.
-    pub fn env(&self) -> [(&'static str, String); 3] {
+    ///
+    /// `SEWERS_LOGICAL_TIME` (RFC 3339, UTC) is the same for every attempt of
+    /// a run, which is what makes reruns idempotent. `SEWERS_TRY_NUMBER`
+    /// increases with every attempt of a task, whichever scheduler starts it,
+    /// so it can fence writes to external systems.
+    pub fn env(&self) -> [(&'static str, String); 4] {
         [
             ("SEWERS_RUN_ID", self.run_id.clone()),
             ("SEWERS_TASK_ID", self.task_id.clone()),
             ("SEWERS_TRY_NUMBER", self.try_number.to_string()),
+            (
+                "SEWERS_LOGICAL_TIME",
+                self.logical_time
+                    .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+            ),
         ]
     }
 
@@ -225,9 +237,19 @@ mod tests {
             run_id: "r".into(),
             task_id: "t".into(),
             try_number: 1,
+            logical_time: "2026-09-24T12:00:00Z".parse().unwrap(),
             timeout: None,
             log_path: PathBuf::from("/nonexistent/t.log"),
         }
+    }
+
+    #[test]
+    fn tasks_see_their_identity_in_the_environment() {
+        let env: std::collections::HashMap<_, _> = ctx().env().into_iter().collect();
+        assert_eq!(env["SEWERS_RUN_ID"], "r");
+        assert_eq!(env["SEWERS_TASK_ID"], "t");
+        assert_eq!(env["SEWERS_TRY_NUMBER"], "1");
+        assert_eq!(env["SEWERS_LOGICAL_TIME"], "2026-09-24T12:00:00Z");
     }
 
     fn spec(yaml: &str) -> DagSpec {

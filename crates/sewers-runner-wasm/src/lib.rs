@@ -463,6 +463,7 @@ mod tests {
                 run_id: "r".into(),
                 task_id: "t".into(),
                 try_number: 1,
+                logical_time: chrono::Utc::now(),
                 timeout,
                 log_path: self.dir.path().join("logs/t.log"),
             }

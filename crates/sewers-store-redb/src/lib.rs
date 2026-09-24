@@ -122,9 +122,15 @@ impl RedbStore {
 }
 
 impl MetadataStore for RedbStore {
-    async fn create_run(&self, run_id: &str, dag: &DagSpec) -> Result<RunRecord, StoreError> {
+    async fn create_run_for(
+        &self,
+        run_id: &str,
+        dag: &DagSpec,
+        logical_time: Option<DateTime<Utc>>,
+    ) -> Result<RunRecord, StoreError> {
         let (run_id, dag) = (run_id.to_owned(), dag.clone());
-        self.blocking(move |db| db.create_run(&run_id, &dag)).await
+        self.blocking(move |db| db.create_run(&run_id, &dag, logical_time))
+            .await
     }
 
     async fn get_run(&self, run_id: &str) -> Result<Option<RunRecord>, StoreError> {
@@ -196,8 +202,13 @@ impl Inner {
     /// Atomically records a new run of `dag` (state `running`) together with
     /// a `pending` instance for each task, storing the DAG snapshot unless an
     /// identical one already exists.
-    fn create_run(&self, run_id: &str, dag: &DagSpec) -> Result<RunRecord, StoreError> {
-        let run = RunRecord::new(run_id, dag);
+    fn create_run(
+        &self,
+        run_id: &str,
+        dag: &DagSpec,
+        logical_time: Option<DateTime<Utc>>,
+    ) -> Result<RunRecord, StoreError> {
+        let run = RunRecord::new(run_id, dag, logical_time);
         let txn = db!(self.db.begin_write())?;
         {
             let mut runs = db!(txn.open_table(RUNS))?;

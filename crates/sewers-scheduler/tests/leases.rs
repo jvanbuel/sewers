@@ -289,8 +289,13 @@ impl Stealable {
 }
 
 impl MetadataStore for Stealable {
-    async fn create_run(&self, run_id: &str, dag: &DagSpec) -> Result<RunRecord, StoreError> {
-        self.inner.create_run(run_id, dag).await
+    async fn create_run_for(
+        &self,
+        run_id: &str,
+        dag: &DagSpec,
+        logical_time: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<RunRecord, StoreError> {
+        self.inner.create_run_for(run_id, dag, logical_time).await
     }
     async fn get_run(&self, run_id: &str) -> Result<Option<RunRecord>, StoreError> {
         self.inner.get_run(run_id).await

@@ -41,6 +41,7 @@ where
     leases_need_a_known_run(fresh().await).await;
     fencing_tokens_increase_on_takeover_only(fresh().await).await;
     fenced_writes_need_the_current_lease(fresh().await).await;
+    records_logical_time(fresh().await).await;
 }
 
 /// A two-task DAG (`a` -> `b`) of `empty` tasks named `name`.
@@ -440,4 +441,57 @@ async fn fenced_writes_need_the_current_lease(store: impl MetadataStore) {
             .await,
         Err(StoreError::StaleLease { .. })
     ));
+}
+
+async fn records_logical_time(store: impl MetadataStore) {
+    let manual = store
+        .create_run("manual", &two_task_dag("one"))
+        .await
+        .unwrap();
+    assert_eq!(
+        manual.logical_time, manual.created_at,
+        "manual runs are for 'now'"
+    );
+
+    let tick: chrono::DateTime<chrono::Utc> = "2026-09-24T12:00:00Z".parse().unwrap();
+    let scheduled = store
+        .create_run_for("scheduled", &two_task_dag("one"), Some(tick))
+        .await
+        .unwrap();
+    assert_eq!(scheduled.logical_time, tick);
+    assert_ne!(scheduled.created_at, tick);
+
+    // Every read path returns it.
+    assert_eq!(
+        store
+            .get_run("scheduled")
+            .await
+            .unwrap()
+            .unwrap()
+            .logical_time,
+        tick
+    );
+    let listed = store.list_runs().await.unwrap();
+    assert_eq!(
+        listed
+            .iter()
+            .find(|r| r.run_id == "scheduled")
+            .unwrap()
+            .logical_time,
+        tick
+    );
+    let active = store.active_runs().await.unwrap();
+    assert_eq!(
+        active
+            .iter()
+            .find(|r| r.run_id == "scheduled")
+            .unwrap()
+            .logical_time,
+        tick
+    );
+    let done = store
+        .set_run_state("scheduled", RunState::Success)
+        .await
+        .unwrap();
+    assert_eq!(done.logical_time, tick);
 }

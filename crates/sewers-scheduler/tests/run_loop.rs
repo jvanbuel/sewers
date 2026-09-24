@@ -416,3 +416,40 @@ async fn a_panicking_runner_fails_the_task_instead_of_hanging_the_run() {
     );
     assert_eq!(env.state_of(&run_id, "cleanup").await.0, TaskState::Success);
 }
+
+#[tokio::test]
+async fn attempts_see_the_runs_logical_time() {
+    let env = Env::new();
+    let dag = env.dag(&format!(
+        "name: logical\ndefaults: {{ retries: 1 }}\ntasks:\n{}",
+        task("t", &[], "fail_times: 1")
+    ));
+    // Manual run: its creation time, the same on every attempt.
+    let (run_id, _) = env.sched.trigger(&dag).await.unwrap();
+    let created = env
+        .store()
+        .get_run(&run_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .created_at;
+    let ctxs = env.probe.contexts();
+    assert_eq!(ctxs.len(), 2);
+    assert!(ctxs.iter().all(|c| c.logical_time == created), "{ctxs:?}");
+
+    // Scheduled run: its tick.
+    let tick: chrono::DateTime<chrono::Utc> = "2026-09-24T12:00:00Z".parse().unwrap();
+    let run_id = env.sched.create_run_at(&dag, tick).await.unwrap();
+    env.sched.drive(&run_id).await.unwrap();
+    let scheduled: Vec<_> = env
+        .probe
+        .contexts()
+        .into_iter()
+        .filter(|c| c.run_id == run_id)
+        .collect();
+    assert_eq!(scheduled.len(), 2);
+    assert!(
+        scheduled.iter().all(|c| c.logical_time == tick),
+        "{scheduled:?}"
+    );
+}

@@ -21,7 +21,7 @@ use sqlx::{PgPool, Row};
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
-const RUN_COLUMNS: &str = "run_id, dag_name, dag_hash, state, created_at, ended_at";
+const RUN_COLUMNS: &str = "run_id, dag_name, dag_hash, state, logical_time, created_at, ended_at";
 
 fn backend(e: impl std::error::Error + Send + Sync + 'static) -> StoreError {
     StoreError::backend(e)
@@ -53,6 +53,7 @@ fn run_from_row(row: PgRow) -> Result<RunRecord, StoreError> {
         dag_hash: row.try_get("dag_hash").map_err(backend)?,
         state: parse_enum(row.try_get("state").map_err(backend)?)?,
         created_at: row.try_get("created_at").map_err(backend)?,
+        logical_time: row.try_get("logical_time").map_err(backend)?,
         ended_at: row.try_get("ended_at").map_err(backend)?,
     })
 }
@@ -122,20 +123,27 @@ impl PgStore {
 }
 
 impl MetadataStore for PgStore {
-    async fn create_run(&self, run_id: &str, dag: &DagSpec) -> Result<RunRecord, StoreError> {
-        let mut run = RunRecord::new(run_id, dag);
+    async fn create_run_for(
+        &self,
+        run_id: &str,
+        dag: &DagSpec,
+        logical_time: Option<DateTime<Utc>>,
+    ) -> Result<RunRecord, StoreError> {
+        let mut run = RunRecord::new(run_id, dag, logical_time);
         run.created_at = micros(run.created_at);
+        run.logical_time = micros(run.logical_time);
         let task_ids: Vec<&str> = dag.tasks.iter().map(|t| t.id.as_str()).collect();
 
         let mut tx = self.pool.begin().await.map_err(backend)?;
         let inserted = sqlx::query(
-            "INSERT INTO runs (run_id, dag_name, dag_hash, state, created_at)
-             VALUES ($1, $2, $3, $4, $5) ON CONFLICT (run_id) DO NOTHING",
+            "INSERT INTO runs (run_id, dag_name, dag_hash, state, logical_time, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (run_id) DO NOTHING",
         )
         .bind(&run.run_id)
         .bind(&run.dag_name)
         .bind(&run.dag_hash)
         .bind(enum_name(run.state))
+        .bind(run.logical_time)
         .bind(run.created_at)
         .execute(&mut *tx)
         .await

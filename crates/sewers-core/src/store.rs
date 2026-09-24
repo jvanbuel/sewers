@@ -17,6 +17,7 @@ use crate::dag::DagSpec;
 use crate::state::{RunState, TaskState};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "StoredRunRecord")]
 pub struct RunRecord {
     pub run_id: String,
     pub dag_name: String,
@@ -25,19 +26,57 @@ pub struct RunRecord {
     /// YAML on disk has since changed. Identical definitions share a snapshot.
     pub dag_hash: String,
     pub state: RunState,
+    /// The point in time this run is *for*: its schedule tick, or its
+    /// creation time for manual runs. Stable across retries and takeovers,
+    /// so tasks can use it to process the same data slice every time.
+    pub logical_time: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
     pub ended_at: Option<DateTime<Utc>>,
 }
 
+/// On-disk form, accepting records written before `logical_time` existed.
+#[derive(Deserialize)]
+struct StoredRunRecord {
+    run_id: String,
+    dag_name: String,
+    dag_hash: String,
+    state: RunState,
+    #[serde(default)]
+    logical_time: Option<DateTime<Utc>>,
+    created_at: DateTime<Utc>,
+    ended_at: Option<DateTime<Utc>>,
+}
+
+impl From<StoredRunRecord> for RunRecord {
+    fn from(r: StoredRunRecord) -> Self {
+        Self {
+            logical_time: r.logical_time.unwrap_or(r.created_at),
+            run_id: r.run_id,
+            dag_name: r.dag_name,
+            dag_hash: r.dag_hash,
+            state: r.state,
+            created_at: r.created_at,
+            ended_at: r.ended_at,
+        }
+    }
+}
+
 impl RunRecord {
-    /// A fresh `running` record for a new run of `dag`.
-    pub fn new(run_id: impl Into<String>, dag: &DagSpec) -> Self {
+    /// A fresh `running` record for a new run of `dag`, for `logical_time`
+    /// (its creation time when `None`).
+    pub fn new(
+        run_id: impl Into<String>,
+        dag: &DagSpec,
+        logical_time: Option<DateTime<Utc>>,
+    ) -> Self {
+        let created_at = Utc::now();
         Self {
             run_id: run_id.into(),
             dag_name: dag.name.clone(),
             dag_hash: dag_hash(dag),
             state: RunState::Running,
-            created_at: Utc::now(),
+            logical_time: logical_time.unwrap_or(created_at),
+            created_at,
             ended_at: None,
         }
     }
@@ -170,13 +209,24 @@ impl StoreError {
 /// `sewers_core::conformance` (feature `testing`) is the executable version
 /// of this contract; every implementation should run it.
 pub trait MetadataStore: Clone + Send + Sync + 'static {
-    /// Records a new `running` run of `dag` with a `pending` instance per
-    /// task, storing the DAG snapshot unless an identical one exists.
+    /// Records a new `running` run of `dag` for `logical_time` (its creation
+    /// time when `None`) with a `pending` instance per task, storing the DAG
+    /// snapshot unless an identical one exists.
+    fn create_run_for(
+        &self,
+        run_id: &str,
+        dag: &DagSpec,
+        logical_time: Option<DateTime<Utc>>,
+    ) -> impl Future<Output = Result<RunRecord, StoreError>> + Send;
+
+    /// [`MetadataStore::create_run_for`] a manual run (logical time = now).
     fn create_run(
         &self,
         run_id: &str,
         dag: &DagSpec,
-    ) -> impl Future<Output = Result<RunRecord, StoreError>> + Send;
+    ) -> impl Future<Output = Result<RunRecord, StoreError>> + Send {
+        self.create_run_for(run_id, dag, None)
+    }
 
     fn get_run(
         &self,
@@ -276,5 +326,16 @@ mod tests {
         // Error-chain printers (anyhow's `{:#}`) append `source()`; the
         // message already includes it, so there must be none.
         assert!(err.source().is_none());
+    }
+
+    #[test]
+    fn records_written_before_logical_time_default_to_creation_time() {
+        let legacy = r#"{"run_id":"r1","dag_name":"d","dag_hash":"h","state":"running",
+            "created_at":"2026-01-02T03:04:05Z","ended_at":null}"#;
+        let run: RunRecord = serde_json::from_str(legacy).unwrap();
+        assert_eq!(run.logical_time, run.created_at);
+        // And the current form round-trips.
+        let back: RunRecord = serde_json::from_str(&serde_json::to_string(&run).unwrap()).unwrap();
+        assert_eq!(back, run);
     }
 }

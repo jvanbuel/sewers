@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 
 use crate::dag::DagSpec;
 use crate::state::{RunState, TaskState};
@@ -61,12 +61,17 @@ fn oldest_first(mut runs: Vec<RunRecord>) -> Vec<RunRecord> {
 }
 
 impl MetadataStore for MemoryStore {
-    async fn create_run(&self, run_id: &str, dag: &DagSpec) -> Result<RunRecord, StoreError> {
+    async fn create_run_for(
+        &self,
+        run_id: &str,
+        dag: &DagSpec,
+        logical_time: Option<DateTime<Utc>>,
+    ) -> Result<RunRecord, StoreError> {
         let mut db = self.lock();
         if db.runs.contains_key(run_id) {
             return Err(StoreError::DuplicateRun(run_id.to_owned()));
         }
-        let record = RunRecord::new(run_id, dag);
+        let record = RunRecord::new(run_id, dag, logical_time);
         db.dags
             .entry(record.dag_hash.clone())
             .or_insert_with(|| dag.clone());

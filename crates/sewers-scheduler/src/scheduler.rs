@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use chrono::Utc;
 use sewers_core::{
-    Dag, Fence, MetadataStore, Readiness, RunState, RunnerRegistry, StoreError, TaskContext,
-    TaskInstance, TaskOutcome, TaskState, UpstreamCounts,
+    Dag, Fence, MetadataStore, Readiness, RunRecord, RunState, RunnerRegistry, StoreError,
+    TaskContext, TaskInstance, TaskOutcome, TaskState, UpstreamCounts,
 };
 use tokio::sync::mpsc;
 
@@ -125,7 +125,9 @@ impl<S: MetadataStore> Scheduler<S> {
         tick: chrono::DateTime<Utc>,
     ) -> Result<String, SchedulerError> {
         let run_id = format!("{}__{}", dag.name(), tick.format("%Y%m%dT%H%M%SZ"));
-        self.store.create_run(&run_id, dag.spec()).await?;
+        self.store
+            .create_run_for(&run_id, dag.spec(), Some(tick))
+            .await?;
         Ok(run_id)
     }
 
@@ -238,7 +240,7 @@ impl<S: MetadataStore> Scheduler<S> {
             });
         }
         let instances = self.store.task_instances(run_id).await?;
-        let mut run = RunDriver::new(self.clone(), run_id.to_owned(), dag, fence, instances)?;
+        let mut run = RunDriver::new(self.clone(), &record, dag, fence, instances)?;
         run.recover()?;
         let state = run.event_loop().await?;
         Ok(RunReport {
@@ -284,6 +286,7 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
 struct RunDriver<S> {
     sched: Scheduler<S>,
     run_id: String,
+    logical_time: chrono::DateTime<Utc>,
     /// Every write carries it, so none lands once the run changed hands.
     fence: Fence,
     dag: Dag,
@@ -311,11 +314,12 @@ struct RunDriver<S> {
 impl<S: MetadataStore> RunDriver<S> {
     fn new(
         sched: Scheduler<S>,
-        run_id: String,
+        record: &RunRecord,
         dag: Dag,
         fence: Fence,
         mut persisted: BTreeMap<String, TaskInstance>,
     ) -> Result<Self, SchedulerError> {
+        let run_id = record.run_id.clone();
         let instances = dag
             .spec()
             .tasks
@@ -346,6 +350,7 @@ impl<S: MetadataStore> RunDriver<S> {
         Ok(Self {
             sched,
             run_id,
+            logical_time: record.logical_time,
             fence,
             dag,
             instances,
@@ -539,6 +544,7 @@ impl<S: MetadataStore> RunDriver<S> {
         })?;
         let spec = &self.dag.spec().tasks[pos];
         let ctx = TaskContext {
+            logical_time: self.logical_time,
             run_id: self.run_id.clone(),
             task_id: spec.id.clone(),
             try_number,

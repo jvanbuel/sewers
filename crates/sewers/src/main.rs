@@ -161,7 +161,7 @@ async fn with_store<S: MetadataStore>(
             let daemon = Daemon::new(sched, dags)?;
             daemon
                 .run(async {
-                    let _ = tokio::signal::ctrl_c().await;
+                    shutdown_signal().await;
                     eprintln!("shutting down; unfinished runs resume on next start");
                 })
                 .await?;
@@ -224,12 +224,36 @@ async fn drive<S: MetadataStore>(sched: &Scheduler<S>, run_id: &str) -> anyhow::
             println!("run {run_id} finished: {state}");
             Ok(if state == RunState::Success { ExitCode::SUCCESS } else { ExitCode::FAILURE })
         }
-        _ = tokio::signal::ctrl_c() => {
+        () = shutdown_signal() => {
             // Every transition is already committed; just stop. In-flight
             // child processes are killed when their handles drop.
             eprintln!("interrupted; continue with `sewers resume {run_id}`");
             Ok(ExitCode::from(130))
         }
+    }
+}
+
+/// Ctrl-C, or SIGTERM (what systemd, `docker stop` and Kubernetes send):
+/// either way, stop cleanly and hand leases back.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
     }
 }
 

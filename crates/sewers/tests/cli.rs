@@ -346,3 +346,33 @@ async fn two_serve_processes_share_a_schedule() {
         .await
         .unwrap();
 }
+
+/// systemd (and `docker stop`) send SIGTERM: `serve` must shut down as it
+/// does on Ctrl-C, handing its leases back.
+#[cfg(unix)]
+#[test]
+fn serve_shuts_down_gracefully_on_sigterm() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("long.yaml"),
+        "name: long\nschedule: \"* * * * * *\"\ntasks:\n  - { id: t, run: { type: empty } }\n  - { id: u, depends_on: [t], run: { type: empty } }\n",
+    )
+    .unwrap();
+    let child = sewers(dir.path())
+        .args(["serve", "long.yaml"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    // SAFETY: plain syscall on our own child.
+    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "killed by the signal instead of shutting down: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("shutting down"));
+}

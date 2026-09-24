@@ -1969,6 +1969,7 @@ dependencies = [
 name = "sewers-runner-process"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "libc",
  "serde",
  "serde_yaml_ng",
@@ -1982,6 +1983,7 @@ name = "sewers-runner-wasm"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "serde",
  "serde_yaml_ng",
  "sewers-core",

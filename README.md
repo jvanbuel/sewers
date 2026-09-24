@@ -150,8 +150,9 @@ upstream failed) or `skipped`.
 A run fails if any task is `failed` or `upstream_failed`; `skipped` tasks
 don't fail it.
 
-Every task also sees `SEWERS_RUN_ID`, `SEWERS_TASK_ID` and
-`SEWERS_TRY_NUMBER`. Combined stdout/stderr of each attempt goes to
+Every task also sees `SEWERS_RUN_ID`, `SEWERS_TASK_ID`, `SEWERS_TRY_NUMBER`
+and `SEWERS_LOGICAL_TIME` (see [Deployment and task
+semantics](#deployment-and-task-semantics)). Combined stdout/stderr of each attempt goes to
 `<logs>/<run_id>/<task_id>/attempt-<n>.log`.
 
 ## Usage
@@ -208,6 +209,47 @@ local redb file; the schema is created on first use (put
 the default). Passwords are masked in error messages. `RUST_LOG`
 controls log verbosity.
 
+## Deployment and task semantics
+
+### Tasks run at least once
+
+A task can run more than once: after a retry, or when a scheduler dies and
+another one takes its run over while the first attempt is still going.
+sewers guarantees that its *own* records are never corrupted by this (writes
+are fenced, see above), but side effects in other systems are the task's
+business. Two variables make that easy:
+
+| Variable | Meaning |
+| --- | --- |
+| `SEWERS_LOGICAL_TIME` | The point in time the run is for (RFC 3339, UTC): its schedule tick, or its creation time for manual runs. Identical for every attempt, so a rerun processes the same data slice. |
+| `SEWERS_TRY_NUMBER` | Increases with every attempt of a task, whichever scheduler starts it. A scheduler that lost the run can no longer start attempts. |
+| `SEWERS_RUN_ID`, `SEWERS_TASK_ID` | Which run and task this attempt belongs to. |
+
+So:
+
+- **Make tasks idempotent** with respect to `SEWERS_LOGICAL_TIME`: overwrite
+  the partition for that time (`INSERT OVERWRITE`, `MERGE`, upsert keyed on
+  it) instead of appending.
+- **Fence external writes** where overlapping attempts could interfere: have
+  the destination accept a write for `(run, task)` only if its
+  `SEWERS_TRY_NUMBER` is at least the highest one seen, so a stale attempt
+  can't overwrite a newer one.
+
+### No orphaned task processes
+
+On timeout or cancellation sewers kills the task's whole process group. If
+the scheduler itself is killed (`kill -9`, OOM), it can't; that is the job
+of whatever runs it, and every production process manager does it:
+
+- **systemd**: see [`deploy/sewers.service`](deploy/sewers.service). The
+  service's control group contains every task process (even ones that
+  detached with `setsid`) and is killed when the scheduler stops or dies.
+- **Containers / Kubernetes**: when the container's main process exits, the
+  kernel kills everything in its PID namespace.
+
+`sewers serve` and `run` treat SIGTERM like Ctrl-C (stop and release leases),
+so `systemctl stop`, `docker stop` and pod termination shut down cleanly.
+
 ## Layout
 
 A Cargo workspace; the scheduler depends only on `sewers-core`, never on a
@@ -245,8 +287,9 @@ to `run()` for each attempt. A store implementation should pass
 
 - Backfill/catch-up of missed schedule ticks, and more than one concurrent
   run per DAG under `serve`.
-- After a `kill -9` of the scheduler itself, task processes that were
-  running are not killed (timeouts and Ctrl-C do kill the whole process group).
+- Killing task processes that escape their process group (`setsid`) on a
+  *timeout*; on scheduler death the service's control group or container
+  covers them (see "No orphaned task processes").
 - Exactly-once task execution. Writes are fenced (see above), so a
   scheduler that lost a run can't change it any more, but an attempt that
   was already running when its scheduler died or stalled may overlap with

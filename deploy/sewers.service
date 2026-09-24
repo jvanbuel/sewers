@@ -1,0 +1,33 @@
+# Example systemd unit for `sewers serve`.
+#
+# The unit's control group is what guarantees that no task processes outlive
+# the scheduler: when the service stops or the scheduler dies, systemd kills
+# every process in the group, including ones a task detached with setsid.
+#
+#   sudo cp deploy/sewers.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now sewers
+
+[Unit]
+Description=sewers DAG scheduler
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=sewers
+WorkingDirectory=/var/lib/sewers
+Environment=SEWERS_DB=postgresql://sewers@localhost/sewers
+Environment=SEWERS_LOGS=/var/log/sewers
+Environment=SEWERS_LEASE_TTL=30
+ExecStart=/usr/local/bin/sewers serve /etc/sewers/dags/etl.yaml
+
+# SIGTERM makes `serve` stop cleanly and hand its run leases back, so another
+# scheduler (or this one after a restart) resumes its runs immediately.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+# The default, spelled out: on stop or crash, kill the whole control group.
+KillMode=control-group
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

@@ -26,15 +26,33 @@ pub struct RunRecord {
     /// YAML on disk has since changed. Identical definitions share a snapshot.
     pub dag_hash: String,
     pub state: RunState,
+    /// What created the run.
+    pub trigger: RunTrigger,
+    /// The partition this run materialises, for partitioned DAGs.
+    pub partition: Option<String>,
     /// The point in time this run is *for*: its schedule tick, or its
     /// creation time for manual runs. Stable across retries and takeovers,
     /// so tasks can use it to process the same data slice every time.
     pub logical_time: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
+    /// When it left `queued` (its creation time if it never queued).
+    pub started_at: Option<DateTime<Utc>>,
     pub ended_at: Option<DateTime<Utc>>,
 }
 
-/// On-disk form, accepting records written before `logical_time` existed.
+/// What created a run.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum RunTrigger {
+    /// `sewers run`, or an explicit trigger through a tool.
+    #[default]
+    Manual,
+    /// The DAG's `schedule`.
+    Schedule,
+}
+
+/// On-disk form, accepting records written by older versions.
 #[derive(Deserialize)]
 struct StoredRunRecord {
     run_id: String,
@@ -42,41 +60,111 @@ struct StoredRunRecord {
     dag_hash: String,
     state: RunState,
     #[serde(default)]
+    trigger: RunTrigger,
+    #[serde(default)]
+    partition: Option<String>,
+    #[serde(default)]
     logical_time: Option<DateTime<Utc>>,
     created_at: DateTime<Utc>,
+    /// Absent (outer `None`) before queueing existed, when every run
+    /// started on creation; `null` for a run that hasn't started.
+    #[serde(default, deserialize_with = "present")]
+    started_at: Option<Option<DateTime<Utc>>>,
     ended_at: Option<DateTime<Utc>>,
+}
+
+/// Tells a present `null` (`Some(None)`) from an absent field (`None`).
+fn present<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(d).map(Some)
 }
 
 impl From<StoredRunRecord> for RunRecord {
     fn from(r: StoredRunRecord) -> Self {
         Self {
             logical_time: r.logical_time.unwrap_or(r.created_at),
+            started_at: r.started_at.unwrap_or(Some(r.created_at)),
             run_id: r.run_id,
             dag_name: r.dag_name,
             dag_hash: r.dag_hash,
             state: r.state,
+            trigger: r.trigger,
+            partition: r.partition,
             created_at: r.created_at,
             ended_at: r.ended_at,
         }
     }
 }
 
-impl RunRecord {
-    /// A fresh `running` record for a new run of `dag`, for `logical_time`
-    /// (its creation time when `None`).
-    pub fn new(
-        run_id: impl Into<String>,
-        dag: &DagSpec,
-        logical_time: Option<DateTime<Utc>>,
-    ) -> Self {
-        let created_at = Utc::now();
+/// A run to create; see [`MetadataStore::create_run_with`].
+///
+/// Defaults to a manual run for "now" that starts immediately.
+#[derive(Debug, Clone)]
+pub struct NewRun<'a> {
+    pub run_id: &'a str,
+    pub dag: &'a DagSpec,
+    /// Defaults to the creation time.
+    pub logical_time: Option<DateTime<Utc>>,
+    pub partition: Option<String>,
+    pub trigger: RunTrigger,
+    /// Created `queued` (waiting for [`MetadataStore::start_queued_runs`])
+    /// rather than `running`.
+    pub queued: bool,
+}
+
+impl<'a> NewRun<'a> {
+    pub fn new(run_id: &'a str, dag: &'a DagSpec) -> Self {
         Self {
-            run_id: run_id.into(),
-            dag_name: dag.name.clone(),
-            dag_hash: dag_hash(dag),
-            state: RunState::Running,
-            logical_time: logical_time.unwrap_or(created_at),
-            created_at,
+            run_id,
+            dag,
+            logical_time: None,
+            partition: None,
+            trigger: RunTrigger::Manual,
+            queued: false,
+        }
+    }
+
+    pub fn at(mut self, logical_time: DateTime<Utc>) -> Self {
+        self.logical_time = Some(logical_time);
+        self
+    }
+
+    pub fn partition(mut self, key: impl Into<String>) -> Self {
+        self.partition = Some(key.into());
+        self
+    }
+
+    pub fn trigger(mut self, trigger: RunTrigger) -> Self {
+        self.trigger = trigger;
+        self
+    }
+
+    pub fn queued(mut self) -> Self {
+        self.queued = true;
+        self
+    }
+}
+
+impl RunRecord {
+    /// The record a store writes for `new`, created at `now`.
+    pub fn new(new: &NewRun<'_>, now: DateTime<Utc>) -> Self {
+        Self {
+            run_id: new.run_id.to_owned(),
+            dag_name: new.dag.name.clone(),
+            dag_hash: dag_hash(new.dag),
+            state: if new.queued {
+                RunState::Queued
+            } else {
+                RunState::Running
+            },
+            trigger: new.trigger.clone(),
+            partition: new.partition.clone(),
+            logical_time: new.logical_time.unwrap_or(now),
+            created_at: now,
+            started_at: (!new.queued).then_some(now),
             ended_at: None,
         }
     }
@@ -260,23 +348,22 @@ impl StoreError {
 /// `sewers_core::conformance` (feature `testing`) is the executable version
 /// of this contract; every implementation should run it.
 pub trait MetadataStore: Clone + Send + Sync + 'static {
-    /// Records a new `running` run of `dag` for `logical_time` (its creation
-    /// time when `None`) with a `pending` instance per task, storing the DAG
-    /// snapshot unless an identical one exists.
-    fn create_run_for(
+    /// Records a new run (`queued` or `running`, see [`NewRun`]) with a
+    /// `pending` instance per task, storing the DAG snapshot unless an
+    /// identical one exists. Fails with [`StoreError::DuplicateRun`] if the
+    /// id is taken.
+    fn create_run_with(
         &self,
-        run_id: &str,
-        dag: &DagSpec,
-        logical_time: Option<DateTime<Utc>>,
+        run: NewRun<'_>,
     ) -> impl Future<Output = Result<RunRecord, StoreError>> + Send;
 
-    /// [`MetadataStore::create_run_for`] a manual run (logical time = now).
-    fn create_run(
-        &self,
-        run_id: &str,
-        dag: &DagSpec,
-    ) -> impl Future<Output = Result<RunRecord, StoreError>> + Send {
-        self.create_run_for(run_id, dag, None)
+    /// A manual, `running` run of `dag` for "now".
+    fn create_run<'a>(
+        &'a self,
+        run_id: &'a str,
+        dag: &'a DagSpec,
+    ) -> impl Future<Output = Result<RunRecord, StoreError>> + Send + 'a {
+        self.create_run_with(NewRun::new(run_id, dag))
     }
 
     fn get_run(
@@ -287,8 +374,8 @@ pub trait MetadataStore: Clone + Send + Sync + 'static {
     /// All runs, oldest first.
     fn list_runs(&self) -> impl Future<Output = Result<Vec<RunRecord>, StoreError>> + Send;
 
-    /// Runs not yet in a terminal state, oldest first. Must not scan
-    /// finished runs.
+    /// Runs not yet in a terminal state (`queued` or `running`), oldest
+    /// first. Must not scan finished runs.
     fn active_runs(&self) -> impl Future<Output = Result<Vec<RunRecord>, StoreError>> + Send;
 
     fn dag_snapshot(
@@ -363,6 +450,16 @@ pub trait MetadataStore: Clone + Send + Sync + 'static {
         owner: &str,
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
+    /// Atomically moves the oldest `queued` runs of DAG `name` to
+    /// `running` (stamping `started_at`) while fewer than its
+    /// `max_active_runs` are running, and returns them. Starts nothing
+    /// while the DAG is paused; fails with [`StoreError::UnknownDag`] if it
+    /// was never registered. Concurrent callers never exceed the limit.
+    fn start_queued_runs(
+        &self,
+        name: &str,
+    ) -> impl Future<Output = Result<Vec<RunRecord>, StoreError>> + Send;
+
     // --- DAG registry ---
 
     /// Makes `dag` the current definition of its name, storing its snapshot,
@@ -406,11 +503,27 @@ mod tests {
     }
 
     #[test]
-    fn records_written_before_logical_time_default_to_creation_time() {
+    fn records_from_older_versions_get_defaults() {
         let legacy = r#"{"run_id":"r1","dag_name":"d","dag_hash":"h","state":"running",
             "created_at":"2026-01-02T03:04:05Z","ended_at":null}"#;
         let run: RunRecord = serde_json::from_str(legacy).unwrap();
         assert_eq!(run.logical_time, run.created_at);
+        assert_eq!(run.started_at, Some(run.created_at));
+        assert_eq!(run.trigger, RunTrigger::Manual);
+        assert_eq!(run.partition, None);
+        // A queued run keeps its unset `started_at` through a round trip.
+        let queued: RunRecord = serde_json::from_str(
+            r#"{"run_id":"r2","dag_name":"d","dag_hash":"h","state":"queued",
+            "trigger":{"kind":"schedule"},"partition":null,
+            "logical_time":"2026-01-02T03:04:05Z","created_at":"2026-01-02T03:04:05Z",
+            "started_at":null,"ended_at":null}"#,
+        )
+        .unwrap();
+        assert_eq!(queued.started_at, None);
+        assert_eq!(queued.trigger, RunTrigger::Schedule);
+        let back: RunRecord =
+            serde_json::from_str(&serde_json::to_string(&queued).unwrap()).unwrap();
+        assert_eq!(back, queued);
         // And the current form round-trips.
         let back: RunRecord = serde_json::from_str(&serde_json::to_string(&run).unwrap()).unwrap();
         assert_eq!(back, run);

@@ -3,7 +3,7 @@ mod common;
 use std::time::Duration;
 
 use common::{Env, task};
-use sewers_core::{Dag, MetadataStore, RunRecord, RunState};
+use sewers_core::{Dag, MetadataStore, NewRun, RunRecord, RunState, RunTrigger};
 use sewers_scheduler::{Daemon, SchedulerError};
 
 const EVERY_SECOND: &str = "* * * * * *";
@@ -256,4 +256,79 @@ async fn unpausing_resumes_firing() {
         runs.iter().all(|r| r.logical_time >= unpaused_at),
         "a tick fired while paused: {runs:?}"
     );
+}
+
+#[tokio::test]
+async fn max_active_runs_lets_scheduled_runs_overlap() {
+    let env = Env::new();
+    let dag = env.dag(&format!(
+        "name: wide\nschedule: \"{EVERY_SECOND}\"\nmax_active_runs: 2\ntasks:\n{}",
+        task("t", &[], "sleep_ms: 3000")
+    ));
+    env.serve(vec![dag], 2.5).await;
+    let runs = env.runs("wide").await;
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    assert!(runs.iter().all(|r| r.trigger == RunTrigger::Schedule));
+    assert!(runs.iter().all(|r| r.started_at.is_some()), "{runs:?}");
+}
+
+/// A queued run created by another process (e.g. the API), and the daemon
+/// that should start it; the short TTL makes it look for work often.
+async fn queue_elsewhere(env: &Env, dag: &Dag, run_id: &str) {
+    env.store().register_dag(dag.spec(), "api").await.unwrap();
+    env.store()
+        .create_run_with(NewRun::new(run_id, dag.spec()).queued())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn starts_queued_runs_created_elsewhere() {
+    let env = Env::new();
+    let dag = env.scheduled("queued", None, "");
+    queue_elsewhere(&env, &dag, "q1").await;
+    Daemon::new(env.scheduler("d", Duration::from_millis(200)), vec![])
+        .unwrap()
+        .run(tokio::time::sleep(Duration::from_millis(1000)))
+        .await
+        .unwrap();
+    let run = env.store().get_run("q1").await.unwrap().unwrap();
+    assert_eq!(run.state, RunState::Success);
+}
+
+#[tokio::test]
+async fn queued_runs_wait_for_a_free_slot() {
+    let env = Env::new();
+    let dag = env.scheduled("serial", None, "sleep_ms: 300");
+    queue_elsewhere(&env, &dag, "q1").await;
+    std::thread::sleep(Duration::from_millis(2));
+    queue_elsewhere(&env, &dag, "q2").await;
+    Daemon::new(env.scheduler("d", Duration::from_millis(200)), vec![])
+        .unwrap()
+        .run(tokio::time::sleep(Duration::from_millis(1500)))
+        .await
+        .unwrap();
+    for id in ["q1", "q2"] {
+        let run = env.store().get_run(id).await.unwrap().unwrap();
+        assert_eq!(run.state, RunState::Success, "{id}");
+    }
+    assert_eq!(env.probe.peak_concurrency(), 1, "max_active_runs is 1");
+    let q1 = env.store().get_run("q1").await.unwrap().unwrap();
+    let q2 = env.store().get_run("q2").await.unwrap().unwrap();
+    assert!(q2.started_at.unwrap() >= q1.ended_at.unwrap());
+}
+
+#[tokio::test]
+async fn queued_runs_of_paused_dags_stay_queued() {
+    let env = Env::new();
+    let dag = env.scheduled("held", None, "");
+    queue_elsewhere(&env, &dag, "q1").await;
+    env.store().set_dag_paused("held", true).await.unwrap();
+    Daemon::new(env.scheduler("d", Duration::from_millis(200)), vec![])
+        .unwrap()
+        .run(tokio::time::sleep(Duration::from_millis(800)))
+        .await
+        .unwrap();
+    let run = env.store().get_run("q1").await.unwrap().unwrap();
+    assert_eq!(run.state, RunState::Queued);
 }

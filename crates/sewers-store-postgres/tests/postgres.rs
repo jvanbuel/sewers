@@ -274,3 +274,41 @@ async fn racing_schedulers_get_one_lease() {
     }
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn concurrent_promoters_never_exceed_max_active_runs() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let schema = db.schema().await;
+    // Separate pools, as separate scheduler processes would have.
+    let mut stores = Vec::new();
+    for _ in 0..4 {
+        stores.push(PgStore::from_pool(db.pool(&schema).await).await.unwrap());
+    }
+    let dag = conformance::dag_with_max_active_runs("lim", 3);
+    stores[0].register_dag(&dag, "s").await.unwrap();
+    for i in 0..20 {
+        stores[0]
+            .create_run_with(sewers_core::NewRun::new(&format!("r{i:02}"), &dag).queued())
+            .await
+            .unwrap();
+    }
+    let (a, b, c, d) = tokio::join!(
+        stores[0].start_queued_runs("lim"),
+        stores[1].start_queued_runs("lim"),
+        stores[2].start_queued_runs("lim"),
+        stores[3].start_queued_runs("lim"),
+    );
+    let total: usize = [a, b, c, d].into_iter().map(|r| r.unwrap().len()).sum();
+    assert_eq!(total, 3);
+    let running = stores[0]
+        .active_runs()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.state == RunState::Running)
+        .count();
+    assert_eq!(running, 3);
+    db.cleanup().await;
+}

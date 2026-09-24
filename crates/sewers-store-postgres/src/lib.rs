@@ -13,8 +13,8 @@ use chrono::{DateTime, SubsecRound, Utc};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sewers_core::{
-    DagRecord, DagSpec, Fence, Lease, MetadataStore, RunRecord, RunState, StoreError, TaskInstance,
-    TaskState,
+    DagRecord, DagSpec, Fence, Lease, MetadataStore, NewRun, RunRecord, RunState, RunTrigger,
+    StoreError, TaskInstance, TaskState,
 };
 use sqlx::postgres::{PgPoolOptions, PgRow};
 use sqlx::types::Json;
@@ -25,7 +25,8 @@ static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 const DAG_COLUMNS: &str =
     "name, dag_hash, paused, max_active_runs, registered_by, registered_at, last_seen_at";
 
-const RUN_COLUMNS: &str = "run_id, dag_name, dag_hash, state, logical_time, created_at, ended_at";
+const RUN_COLUMNS: &str = "run_id, dag_name, dag_hash, state, trigger, partition_key, \
+     logical_time, created_at, started_at, ended_at";
 
 fn backend(e: impl std::error::Error + Send + Sync + 'static) -> StoreError {
     StoreError::backend(e)
@@ -56,8 +57,14 @@ fn run_from_row(row: PgRow) -> Result<RunRecord, StoreError> {
         dag_name: row.try_get("dag_name").map_err(backend)?,
         dag_hash: row.try_get("dag_hash").map_err(backend)?,
         state: parse_enum(row.try_get("state").map_err(backend)?)?,
+        trigger: row
+            .try_get::<Json<RunTrigger>, _>("trigger")
+            .map_err(backend)?
+            .0,
+        partition: row.try_get("partition_key").map_err(backend)?,
         created_at: row.try_get("created_at").map_err(backend)?,
         logical_time: row.try_get("logical_time").map_err(backend)?,
+        started_at: row.try_get("started_at").map_err(backend)?,
         ended_at: row.try_get("ended_at").map_err(backend)?,
     })
 }
@@ -141,28 +148,30 @@ impl PgStore {
 }
 
 impl MetadataStore for PgStore {
-    async fn create_run_for(
-        &self,
-        run_id: &str,
-        dag: &DagSpec,
-        logical_time: Option<DateTime<Utc>>,
-    ) -> Result<RunRecord, StoreError> {
-        let mut run = RunRecord::new(run_id, dag, logical_time);
-        run.created_at = micros(run.created_at);
-        run.logical_time = micros(run.logical_time);
+    async fn create_run_with(&self, new: NewRun<'_>) -> Result<RunRecord, StoreError> {
+        let (run_id, dag) = (new.run_id, new.dag);
+        let run = RunRecord::new(&new, micros(Utc::now()));
+        let run = RunRecord {
+            logical_time: micros(run.logical_time),
+            ..run
+        };
         let task_ids: Vec<&str> = dag.tasks.iter().map(|t| t.id.as_str()).collect();
 
         let mut tx = self.pool.begin().await.map_err(backend)?;
         let inserted = sqlx::query(
-            "INSERT INTO runs (run_id, dag_name, dag_hash, state, logical_time, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (run_id) DO NOTHING",
+            "INSERT INTO runs (run_id, dag_name, dag_hash, state, trigger, partition_key,
+                               logical_time, created_at, started_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (run_id) DO NOTHING",
         )
         .bind(&run.run_id)
         .bind(&run.dag_name)
         .bind(&run.dag_hash)
         .bind(enum_name(run.state))
+        .bind(Json(&run.trigger))
+        .bind(&run.partition)
         .bind(run.logical_time)
         .bind(run.created_at)
+        .bind(run.started_at)
         .execute(&mut *tx)
         .await
         .map_err(backend)?;
@@ -218,7 +227,8 @@ impl MetadataStore for PgStore {
     async fn active_runs(&self) -> Result<Vec<RunRecord>, StoreError> {
         // Matches the partial index `runs_active_idx`.
         sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT {RUN_COLUMNS} FROM runs WHERE state = 'running' ORDER BY created_at, run_id"
+            "SELECT {RUN_COLUMNS} FROM runs WHERE state IN ('queued', 'running')
+             ORDER BY created_at, run_id"
         )))
         .fetch_all(&self.pool)
         .await
@@ -471,6 +481,54 @@ impl MetadataStore for PgStore {
         .await
         .map_err(backend)?;
         Ok(())
+    }
+
+    async fn start_queued_runs(&self, name: &str) -> Result<Vec<RunRecord>, StoreError> {
+        let mut tx = self.pool.begin().await.map_err(backend)?;
+        // The DAG's registry row lock serialises promoters, so the count
+        // below stays true until commit and the limit is never exceeded.
+        let dag: Option<(bool, i32)> =
+            sqlx::query_as("SELECT paused, max_active_runs FROM dags WHERE name = $1 FOR UPDATE")
+                .bind(name)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(backend)?;
+        let Some((paused, max_active_runs)) = dag else {
+            return Err(StoreError::UnknownDag(name.to_owned()));
+        };
+        if paused {
+            return Ok(Vec::new());
+        }
+        let running: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM runs WHERE dag_name = $1 AND state = 'running'",
+        )
+        .bind(name)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(backend)?;
+        let free = (i64::from(max_active_runs) - running).max(0);
+        if free == 0 {
+            return Ok(Vec::new());
+        }
+        let mut started = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE runs SET state = 'running', started_at = $3
+             WHERE run_id IN (
+                 SELECT run_id FROM runs WHERE dag_name = $1 AND state = 'queued'
+                 ORDER BY created_at, run_id COLLATE \"C\" LIMIT $2)
+             RETURNING {RUN_COLUMNS}"
+        )))
+        .bind(name)
+        .bind(free)
+        .bind(micros(Utc::now()))
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(backend)?
+        .into_iter()
+        .map(run_from_row)
+        .collect::<Result<Vec<_>, _>>()?;
+        tx.commit().await.map_err(backend)?;
+        started.sort_by(|a, b| (a.created_at, &a.run_id).cmp(&(b.created_at, &b.run_id)));
+        Ok(started)
     }
 
     async fn register_dag(&self, dag: &DagSpec, owner: &str) -> Result<DagRecord, StoreError> {

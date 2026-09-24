@@ -18,7 +18,8 @@ use crate::dag::{Dag, DagSpec};
 use crate::runner::RunnerRegistry;
 use crate::state::{RunState, TaskState};
 use crate::store::{
-    DagRecord, Fence, MetadataStore, RunRecord, StoreError, TaskInstance, dag_hash,
+    DagRecord, Fence, MetadataStore, NewRun, RunRecord, RunTrigger, StoreError, TaskInstance,
+    dag_hash,
 };
 
 /// Runs every conformance case, each against a fresh store from `fresh`.
@@ -47,6 +48,11 @@ where
     registers_dags(fresh().await).await;
     reregistering_updates_the_current_version(fresh().await).await;
     pausing_survives_reregistration(fresh().await).await;
+    records_how_runs_were_created(fresh().await).await;
+    queued_runs_are_active_but_not_started(fresh().await).await;
+    starts_queued_runs_up_to_max_active_runs(fresh().await).await;
+    manual_runs_count_toward_max_active_runs(fresh().await).await;
+    paused_and_unknown_dags_start_nothing(fresh().await).await;
 }
 
 /// A two-task DAG (`a` -> `b`) of `empty` tasks named `name`.
@@ -467,7 +473,7 @@ async fn records_logical_time(store: impl MetadataStore) {
 
     let tick: chrono::DateTime<chrono::Utc> = "2026-09-24T12:00:00Z".parse().unwrap();
     let scheduled = store
-        .create_run_for("scheduled", &two_task_dag("one"), Some(tick))
+        .create_run_with(NewRun::new("scheduled", &two_task_dag("one")).at(tick))
         .await
         .unwrap();
     assert_eq!(scheduled.logical_time, tick);
@@ -584,4 +590,122 @@ async fn pausing_survives_reregistration(store: impl MetadataStore) {
     assert!(re.paused, "re-registering must not unpause");
     assert!(!store.set_dag_paused("p", false).await.unwrap().paused);
     assert!(!store.get_dag("p").await.unwrap().unwrap().paused);
+}
+
+fn ids(runs: Vec<RunRecord>) -> Vec<String> {
+    runs.into_iter().map(|r| r.run_id).collect()
+}
+
+/// Creates queued runs of `dag` with distinct creation times, oldest first.
+async fn queue(store: &impl MetadataStore, dag: &DagSpec, run_ids: &[&str]) {
+    for id in run_ids {
+        let run = store
+            .create_run_with(NewRun::new(id, dag).queued())
+            .await
+            .unwrap();
+        assert_eq!(run.state, RunState::Queued);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+async fn records_how_runs_were_created(store: impl MetadataStore) {
+    let manual = store.create_run("m", &two_task_dag("one")).await.unwrap();
+    assert_eq!(manual.trigger, RunTrigger::Manual);
+    assert_eq!(manual.partition, None);
+    assert_eq!(manual.started_at, Some(manual.created_at));
+
+    let tick: chrono::DateTime<chrono::Utc> = "2026-09-24T00:00:00Z".parse().unwrap();
+    let sched = store
+        .create_run_with(
+            NewRun::new("s", &two_task_dag("one"))
+                .at(tick)
+                .trigger(RunTrigger::Schedule)
+                .partition("2026-09-24")
+                .queued(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sched.trigger, RunTrigger::Schedule);
+    assert_eq!(sched.partition.as_deref(), Some("2026-09-24"));
+    assert_eq!(sched.logical_time, tick);
+    assert_eq!(sched.started_at, None);
+    // Every read path returns the same record.
+    assert_eq!(store.get_run("s").await.unwrap().as_ref(), Some(&sched));
+    let listed = store.list_runs().await.unwrap();
+    assert_eq!(listed.iter().find(|r| r.run_id == "s"), Some(&sched));
+    let active = store.active_runs().await.unwrap();
+    assert_eq!(active.iter().find(|r| r.run_id == "s"), Some(&sched));
+}
+
+async fn queued_runs_are_active_but_not_started(store: impl MetadataStore) {
+    let dag = two_task_dag("q");
+    queue(&store, &dag, &["q1"]).await;
+    assert_eq!(ids(store.active_runs().await.unwrap()), ["q1"]);
+    let tis = store.task_instances("q1").await.unwrap();
+    assert!(tis.values().all(|ti| ti.state == TaskState::Pending));
+    // A queued run can be cancelled (failed) without ever starting.
+    let failed = store.set_run_state("q1", RunState::Failed).await.unwrap();
+    assert!(failed.ended_at.is_some());
+    assert!(store.active_runs().await.unwrap().is_empty());
+}
+
+async fn starts_queued_runs_up_to_max_active_runs(store: impl MetadataStore) {
+    let dag = dag_with_max_active_runs("lim", 2);
+    store.register_dag(&dag, "s").await.unwrap();
+    queue(&store, &dag, &["r3", "r1", "r2"]).await;
+    // Another DAG's queue is separate.
+    let other = two_task_dag("other");
+    store.register_dag(&other, "s").await.unwrap();
+    queue(&store, &other, &["o1"]).await;
+
+    let before = chrono::Utc::now() - chrono::Duration::seconds(1);
+    let started = store.start_queued_runs("lim").await.unwrap();
+    assert_eq!(ids(started.clone()), ["r3", "r1"], "oldest first, up to 2");
+    for run in &started {
+        assert_eq!(run.state, RunState::Running);
+        assert!(run.started_at.is_some_and(|t| t >= before), "{run:?}");
+        assert_eq!(
+            store.get_run(&run.run_id).await.unwrap().as_ref(),
+            Some(run)
+        );
+    }
+    assert!(store.start_queued_runs("lim").await.unwrap().is_empty());
+    assert_eq!(
+        store.get_run("r2").await.unwrap().unwrap().state,
+        RunState::Queued
+    );
+
+    // A finished run frees a slot.
+    store.set_run_state("r3", RunState::Success).await.unwrap();
+    assert_eq!(ids(store.start_queued_runs("lim").await.unwrap()), ["r2"]);
+    assert!(store.start_queued_runs("lim").await.unwrap().is_empty());
+    assert_eq!(ids(store.start_queued_runs("other").await.unwrap()), ["o1"]);
+}
+
+async fn manual_runs_count_toward_max_active_runs(store: impl MetadataStore) {
+    let dag = two_task_dag("m");
+    store.register_dag(&dag, "s").await.unwrap();
+    store.create_run("manual", &dag).await.unwrap();
+    queue(&store, &dag, &["q"]).await;
+    assert!(store.start_queued_runs("m").await.unwrap().is_empty());
+    store
+        .set_run_state("manual", RunState::Failed)
+        .await
+        .unwrap();
+    assert_eq!(ids(store.start_queued_runs("m").await.unwrap()), ["q"]);
+}
+
+async fn paused_and_unknown_dags_start_nothing(store: impl MetadataStore) {
+    let err = store.start_queued_runs("nope").await.unwrap_err();
+    assert!(
+        matches!(err, StoreError::UnknownDag(ref n) if n == "nope"),
+        "{err}"
+    );
+    let dag = two_task_dag("p");
+    store.register_dag(&dag, "s").await.unwrap();
+    queue(&store, &dag, &["p1"]).await;
+    store.set_dag_paused("p", true).await.unwrap();
+    assert!(store.start_queued_runs("p").await.unwrap().is_empty());
+    store.set_dag_paused("p", false).await.unwrap();
+    assert_eq!(ids(store.start_queued_runs("p").await.unwrap()), ["p1"]);
 }

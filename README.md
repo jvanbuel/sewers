@@ -101,6 +101,7 @@ runner that isn't compiled in is rejected when it is loaded.
 name: etl
 schedule: "0 3 * * *"        # cron, UTC; 6 fields to include seconds (optional)
 max_active_tasks: 4          # per-run concurrency limit (default 16)
+max_active_runs: 1           # runs of this DAG executing at once (default 1)
 defaults:                    # inherited unless a task overrides them
   retries: 1
   retry_delay_secs: 1
@@ -181,8 +182,8 @@ With PostgreSQL (`--db postgres://…`) any number of `sewers serve` / `run` /
   in flight.
 - **Schedules.** Scheduled runs are named after their tick
   (`<dag>__<YYYYMMDDTHHMMSSZ>`), so a tick creates one run whichever daemon
-  fires first, and the one-active-run-per-DAG rule is checked against the
-  database.
+  fires first. Runs are created `queued` and started by the database,
+  which enforces each DAG's `max_active_runs` across every scheduler.
 - **Fencing.** Each lease has a token that increases whenever the run
   changes hands; every write a scheduler makes carries it and is refused
   once the lease has moved on. A scheduler that was cut off or paused
@@ -194,10 +195,13 @@ With PostgreSQL (`--db postgres://…`) any number of `sewers serve` / `run` /
 ### `serve`
 
 `serve` is event-driven like the run loop: it sleeps until the earliest cron
-fire time, a run finishing, or Ctrl-C. It keeps at most one active run per
-DAG (a tick that lands while the previous run is still going is skipped and
-logged) and does not catch up ticks missed while it was down. On start it
-resumes every unfinished run in the database. On Ctrl-C, in-flight runs stop
+fire time, a run finishing, or Ctrl-C. It registers the DAGs it serves in
+the database (other processes can then list, pause and queue runs of
+them), and starts queued runs while a DAG has fewer than `max_active_runs`
+running; a paused DAG neither fires nor starts queued runs. A tick that
+lands while the DAG already has `max_active_runs` unfinished runs is
+skipped and logged, and ticks missed while no daemon was up are not caught
+up. On start it resumes every unfinished run in the database. On Ctrl-C, in-flight runs stop
 where they are (process tasks' process groups are killed) and are resumed by
 the next `serve` or `resume`.
 

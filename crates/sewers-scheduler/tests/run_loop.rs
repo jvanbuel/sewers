@@ -440,6 +440,14 @@ async fn attempts_see_the_runs_logical_time() {
     // Scheduled run: its tick.
     let tick: chrono::DateTime<chrono::Utc> = "2026-09-24T12:00:00Z".parse().unwrap();
     let run_id = env.sched.create_run_at(&dag, tick).await.unwrap();
+    env.store()
+        .register_dag(dag.spec(), env.sched.owner())
+        .await
+        .unwrap();
+    assert_eq!(
+        env.sched.start_queued(dag.name()).await.unwrap(),
+        std::slice::from_ref(&run_id)
+    );
     env.sched.drive(&run_id).await.unwrap();
     let scheduled: Vec<_> = env
         .probe
@@ -452,4 +460,23 @@ async fn attempts_see_the_runs_logical_time() {
         scheduled.iter().all(|c| c.logical_time == tick),
         "{scheduled:?}"
     );
+}
+
+#[tokio::test]
+async fn scheduled_runs_queue_until_started() {
+    let env = Env::new();
+    let dag = env.dag(&format!("name: q\ntasks:\n{}", task("t", &[], "")));
+    let tick: chrono::DateTime<chrono::Utc> = "2026-09-24T12:00:00Z".parse().unwrap();
+    let run_id = env.sched.create_run_at(&dag, tick).await.unwrap();
+    let run = env.store().get_run(&run_id).await.unwrap().unwrap();
+    assert_eq!(run.state, RunState::Queued);
+    assert_eq!(run.trigger, sewers_core::RunTrigger::Schedule);
+
+    // Driving a queued run would bypass max_active_runs.
+    let err = env.sched.drive(&run_id).await.unwrap_err();
+    assert!(
+        matches!(err, SchedulerError::RunQueued(ref id) if *id == run_id),
+        "{err}"
+    );
+    assert!(env.probe.contexts().is_empty());
 }

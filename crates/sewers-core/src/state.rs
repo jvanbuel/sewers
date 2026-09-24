@@ -71,6 +71,9 @@ impl fmt::Display for TaskState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunState {
+    /// Created, waiting for a slot under the DAG's `max_active_runs` (see
+    /// `MetadataStore::start_queued_runs`).
+    Queued,
     Running,
     Success,
     Failed,
@@ -78,13 +81,14 @@ pub enum RunState {
 
 impl RunState {
     pub fn is_terminal(self) -> bool {
-        !matches!(self, Self::Running)
+        matches!(self, Self::Success | Self::Failed)
     }
 }
 
 impl fmt::Display for RunState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::Queued => "queued",
             Self::Running => "running",
             Self::Success => "success",
             Self::Failed => "failed",

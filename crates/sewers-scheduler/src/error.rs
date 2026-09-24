@@ -29,6 +29,8 @@ pub enum SchedulerError {
     },
     #[error("lost the lease on run `{run}` to `{owner}`; stopped driving it")]
     LeaseLost { run: String, owner: String },
+    #[error("run `{0}` is queued; a daemon starts it when its DAG has a free slot")]
+    RunQueued(String),
     #[error("DAG `{0}` is defined more than once")]
     DuplicateDag(String),
 }

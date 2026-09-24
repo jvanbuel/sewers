@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use chrono::Utc;
 use sewers_core::{
-    Dag, Fence, MetadataStore, Readiness, RunRecord, RunState, RunnerRegistry, StoreError,
-    TaskContext, TaskInstance, TaskOutcome, TaskState, UpstreamCounts,
+    Dag, Fence, MetadataStore, NewRun, Readiness, RunRecord, RunState, RunTrigger, RunnerRegistry,
+    StoreError, TaskContext, TaskInstance, TaskOutcome, TaskState, UpstreamCounts,
 };
 use tokio::sync::mpsc;
 
@@ -115,9 +115,10 @@ impl<S: MetadataStore> Scheduler<S> {
         self.lease_ttl
     }
 
-    /// Records a run of `dag` for the schedule tick `tick`. The id depends
-    /// only on the DAG and the tick, so schedulers sharing a store that fire
-    /// the same tick create it once; the others get
+    /// Records a `queued` run of `dag` for the schedule tick `tick`; start it
+    /// with [`Scheduler::start_queued`]. The id depends only on the DAG and
+    /// the tick, so schedulers sharing a store that fire the same tick
+    /// create it once; the others get
     /// `SchedulerError::Store(StoreError::DuplicateRun)`.
     pub async fn create_run_at(
         &self,
@@ -126,9 +127,27 @@ impl<S: MetadataStore> Scheduler<S> {
     ) -> Result<String, SchedulerError> {
         let run_id = format!("{}__{}", dag.name(), tick.format("%Y%m%dT%H%M%SZ"));
         self.store
-            .create_run_for(&run_id, dag.spec(), Some(tick))
+            .create_run_with(
+                NewRun::new(&run_id, dag.spec())
+                    .at(tick)
+                    .trigger(RunTrigger::Schedule)
+                    .queued(),
+            )
             .await?;
         Ok(run_id)
+    }
+
+    /// Starts queued runs of DAG `name` while it has free slots (see
+    /// [`MetadataStore::start_queued_runs`]) and returns their ids; the
+    /// caller drives them.
+    pub async fn start_queued(&self, name: &str) -> Result<Vec<String>, SchedulerError> {
+        Ok(self
+            .store
+            .start_queued_runs(name)
+            .await?
+            .into_iter()
+            .map(|r| r.run_id)
+            .collect())
     }
 
     pub fn store(&self) -> &S {
@@ -163,8 +182,9 @@ impl<S: MetadataStore> Scheduler<S> {
     /// `queued` go back to `pending`, and tasks left `running` count as a
     /// failed attempt (retried if they have retries left) because their
     /// outcome was never observed. Fails without touching the run if one of
-    /// its runner types is not registered, or with
-    /// [`SchedulerError::RunLeased`] if another scheduler is driving it.
+    /// its runner types is not registered, with
+    /// [`SchedulerError::RunLeased`] if another scheduler is driving it, or
+    /// with [`SchedulerError::RunQueued`] if it hasn't been started.
     pub async fn drive(&self, run_id: &str) -> Result<RunState, SchedulerError> {
         Ok(self.drive_with_stats(run_id).await?.state)
     }
@@ -181,6 +201,9 @@ impl<S: MetadataStore> Scheduler<S> {
                 state: record.state,
                 stats: RunStats::default(),
             });
+        }
+        if record.state == RunState::Queued {
+            return Err(SchedulerError::RunQueued(run_id.to_owned()));
         }
         let spec = self
             .store

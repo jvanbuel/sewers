@@ -14,8 +14,8 @@ use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, Tab
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sewers_core::{
-    DagRecord, DagSpec, Fence, Lease, MetadataStore, RunRecord, RunState, StoreError, TaskInstance,
-    TaskState, lease_expiry,
+    DagRecord, DagSpec, Fence, Lease, MetadataStore, NewRun, RunRecord, RunState, StoreError,
+    TaskInstance, TaskState, lease_expiry,
 };
 
 /// run_id -> JSON [`RunRecord`]
@@ -125,15 +125,10 @@ impl RedbStore {
 }
 
 impl MetadataStore for RedbStore {
-    async fn create_run_for(
-        &self,
-        run_id: &str,
-        dag: &DagSpec,
-        logical_time: Option<DateTime<Utc>>,
-    ) -> Result<RunRecord, StoreError> {
-        let (run_id, dag) = (run_id.to_owned(), dag.clone());
-        self.blocking(move |db| db.create_run(&run_id, &dag, logical_time))
-            .await
+    async fn create_run_with(&self, new: NewRun<'_>) -> Result<RunRecord, StoreError> {
+        let run = RunRecord::new(&new, Utc::now());
+        let dag = new.dag.clone();
+        self.blocking(move |db| db.create_run(run, &dag)).await
     }
 
     async fn get_run(&self, run_id: &str) -> Result<Option<RunRecord>, StoreError> {
@@ -200,6 +195,11 @@ impl MetadataStore for RedbStore {
             .await
     }
 
+    async fn start_queued_runs(&self, name: &str) -> Result<Vec<RunRecord>, StoreError> {
+        let name = name.to_owned();
+        self.blocking(move |db| db.start_queued_runs(&name)).await
+    }
+
     async fn register_dag(&self, dag: &DagSpec, owner: &str) -> Result<DagRecord, StoreError> {
         let (dag, owner) = (dag.clone(), owner.to_owned());
         self.blocking(move |db| db.register_dag(&dag, &owner)).await
@@ -222,16 +222,11 @@ impl MetadataStore for RedbStore {
 }
 
 impl Inner {
-    /// Atomically records a new run of `dag` (state `running`) together with
-    /// a `pending` instance for each task, storing the DAG snapshot unless an
-    /// identical one already exists.
-    fn create_run(
-        &self,
-        run_id: &str,
-        dag: &DagSpec,
-        logical_time: Option<DateTime<Utc>>,
-    ) -> Result<RunRecord, StoreError> {
-        let run = RunRecord::new(run_id, dag, logical_time);
+    /// Atomically records `run` together with a `pending` instance for each
+    /// task of `dag`, storing the DAG snapshot unless an identical one
+    /// already exists.
+    fn create_run(&self, run: RunRecord, dag: &DagSpec) -> Result<RunRecord, StoreError> {
+        let run_id = run.run_id.as_str();
         let txn = db!(self.db.begin_write())?;
         {
             let mut runs = db!(txn.open_table(RUNS))?;
@@ -447,6 +442,53 @@ impl Inner {
         };
         db!(txn.commit())?;
         Ok(lease)
+    }
+
+    /// redb has a single writer, so reading the counts and promoting in one
+    /// write transaction is race-free.
+    fn start_queued_runs(&self, name: &str) -> Result<Vec<RunRecord>, StoreError> {
+        let txn = db!(self.db.begin_write())?;
+        let started = {
+            let dag: DagRecord = match db!(db!(txn.open_table(REGISTRY))?.get(name))? {
+                Some(raw) => de(raw.value())?,
+                None => return Err(StoreError::UnknownDag(name.to_owned())),
+            };
+            if dag.paused {
+                return Ok(Vec::new());
+            }
+            let active = db!(txn.open_table(ACTIVE))?;
+            let mut runs = db!(txn.open_table(RUNS))?;
+            let mut running = 0usize;
+            let mut queued = Vec::new();
+            for entry in db!(active.iter())? {
+                let (run_id, _) = db!(entry)?;
+                let Some(raw) = db!(runs.get(run_id.value()))? else {
+                    continue;
+                };
+                let run: RunRecord = de(raw.value())?;
+                if run.dag_name != name {
+                    continue;
+                }
+                match run.state {
+                    RunState::Running => running += 1,
+                    RunState::Queued => queued.push(run),
+                    _ => {}
+                }
+            }
+            queued.sort_by(|a, b| (a.created_at, &a.run_id).cmp(&(b.created_at, &b.run_id)));
+            let now = Utc::now();
+            let free = (dag.max_active_runs as usize).saturating_sub(running);
+            let mut started = Vec::new();
+            for mut run in queued.into_iter().take(free) {
+                run.state = RunState::Running;
+                run.started_at = Some(now);
+                db!(runs.insert(run.run_id.as_str(), ser(&run)?.as_str()))?;
+                started.push(run);
+            }
+            started
+        };
+        db!(txn.commit())?;
+        Ok(started)
     }
 
     fn register_dag(&self, dag: &DagSpec, owner: &str) -> Result<DagRecord, StoreError> {

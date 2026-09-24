@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use common::{Entry, Env, task};
 use sewers_core::{
-    DagRecord, DagSpec, Fence, Lease, MemoryStore, MetadataStore, RunRecord, RunState, StoreError,
-    TaskInstance, TaskState,
+    DagRecord, DagSpec, Fence, Lease, MemoryStore, MetadataStore, NewRun, RunRecord, RunState,
+    StoreError, TaskInstance, TaskState,
 };
 use sewers_scheduler::{Scheduler, SchedulerError};
 
@@ -289,13 +289,8 @@ impl Stealable {
 }
 
 impl MetadataStore for Stealable {
-    async fn create_run_for(
-        &self,
-        run_id: &str,
-        dag: &DagSpec,
-        logical_time: Option<chrono::DateTime<chrono::Utc>>,
-    ) -> Result<RunRecord, StoreError> {
-        self.inner.create_run_for(run_id, dag, logical_time).await
+    async fn create_run_with(&self, run: NewRun<'_>) -> Result<RunRecord, StoreError> {
+        self.inner.create_run_with(run).await
     }
     async fn get_run(&self, run_id: &str) -> Result<Option<RunRecord>, StoreError> {
         self.inner.get_run(run_id).await
@@ -353,6 +348,9 @@ impl MetadataStore for Stealable {
     }
     async fn release_lease(&self, run_id: &str, owner: &str) -> Result<(), StoreError> {
         self.inner.release_lease(run_id, owner).await
+    }
+    async fn start_queued_runs(&self, name: &str) -> Result<Vec<RunRecord>, StoreError> {
+        self.inner.start_queued_runs(name).await
     }
     async fn register_dag(&self, dag: &DagSpec, owner: &str) -> Result<DagRecord, StoreError> {
         self.inner.register_dag(dag, owner).await

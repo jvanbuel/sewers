@@ -3,12 +3,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 
 use crate::dag::DagSpec;
 use crate::state::{RunState, TaskState};
 use crate::store::{
-    DagRecord, Fence, Lease, MetadataStore, RunRecord, StoreError, TaskInstance, lease_expiry,
+    DagRecord, Fence, Lease, MetadataStore, NewRun, RunRecord, StoreError, TaskInstance,
+    lease_expiry,
 };
 
 /// Non-durable [`MetadataStore`]; clones share the same data.
@@ -58,22 +59,18 @@ impl MemoryStore {
 }
 
 fn oldest_first(mut runs: Vec<RunRecord>) -> Vec<RunRecord> {
-    runs.sort_by_key(|r| r.created_at);
+    runs.sort_by(|a, b| (a.created_at, &a.run_id).cmp(&(b.created_at, &b.run_id)));
     runs
 }
 
 impl MetadataStore for MemoryStore {
-    async fn create_run_for(
-        &self,
-        run_id: &str,
-        dag: &DagSpec,
-        logical_time: Option<DateTime<Utc>>,
-    ) -> Result<RunRecord, StoreError> {
+    async fn create_run_with(&self, new: NewRun<'_>) -> Result<RunRecord, StoreError> {
+        let (run_id, dag) = (new.run_id, new.dag);
         let mut db = self.lock();
         if db.runs.contains_key(run_id) {
             return Err(StoreError::DuplicateRun(run_id.to_owned()));
         }
-        let record = RunRecord::new(run_id, dag, logical_time);
+        let record = RunRecord::new(&new, Utc::now());
         db.dags
             .entry(record.dag_hash.clone())
             .or_insert_with(|| dag.clone());
@@ -226,6 +223,44 @@ impl MetadataStore for MemoryStore {
             db.leases.remove(run_id);
         }
         Ok(())
+    }
+
+    async fn start_queued_runs(&self, name: &str) -> Result<Vec<RunRecord>, StoreError> {
+        let mut db = self.lock();
+        let dag = db
+            .registry
+            .get(name)
+            .ok_or_else(|| StoreError::UnknownDag(name.to_owned()))?;
+        if dag.paused {
+            return Ok(Vec::new());
+        }
+        let limit = dag.max_active_runs as usize;
+        let active: Vec<RunRecord> = db
+            .active
+            .iter()
+            .filter_map(|id| db.runs.get(id))
+            .filter(|r| r.dag_name == name)
+            .cloned()
+            .collect();
+        let running = active
+            .iter()
+            .filter(|r| r.state == RunState::Running)
+            .count();
+        let queued = oldest_first(
+            active
+                .into_iter()
+                .filter(|r| r.state == RunState::Queued)
+                .collect(),
+        );
+        let now = Utc::now();
+        let mut started = Vec::new();
+        for run in queued.into_iter().take(limit.saturating_sub(running)) {
+            let record = db.runs.get_mut(&run.run_id).expect("listed above");
+            record.state = RunState::Running;
+            record.started_at = Some(now);
+            started.push(record.clone());
+        }
+        Ok(started)
     }
 
     async fn register_dag(&self, dag: &DagSpec, owner: &str) -> Result<DagRecord, StoreError> {

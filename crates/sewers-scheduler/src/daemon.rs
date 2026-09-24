@@ -3,9 +3,15 @@
 //! Like the scheduler loop, the daemon is purely event-driven: it sleeps until
 //! the earliest next cron fire time, a run finishing, or shutdown.
 //!
-//! Policies: at most one active run per DAG (a tick that lands while the
-//! previous run is still going is skipped), and no catch-up of ticks missed
-//! while the daemon was down.
+//! Runs are created `queued` and started by the store's
+//! `start_queued_runs`, which enforces each DAG's `max_active_runs` across
+//! every daemon. The daemon promotes a DAG's queued runs when it fires a
+//! tick, when one of its runs finishes, and on its periodic scan (which
+//! also picks up runs queued by other processes).
+//!
+//! Policies: a tick is skipped while the DAG already has `max_active_runs`
+//! unfinished runs (so slow runs don't pile up a backlog), and ticks missed
+//! while the daemon was down are not caught up.
 //!
 //! Every DAG served is registered in the store at start, and re-registered
 //! every lease TTL as a heartbeat. A DAG paused in the store (by any
@@ -17,7 +23,7 @@
 //! just this process; and every lease TTL each daemon looks for unfinished
 //! runs nobody holds a lease on (their scheduler died) and adopts them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::time::Duration;
 
@@ -90,7 +96,7 @@ impl<S: MetadataStore> Daemon<S> {
                         Ok((id, _)) => *id,
                         Err(e) => e.id(),
                     };
-                    let (_, run_id) = owners.remove(&id).expect("every driver is registered");
+                    let (dag, run_id) = owners.remove(&id).expect("every driver is registered");
                     match joined {
                         Ok((_, Ok(state))) => tracing::info!(run = %run_id, %state, "run finished"),
                         Ok((_, Err(SchedulerError::RunLeased { owner, .. }))) => {
@@ -101,23 +107,31 @@ impl<S: MetadataStore> Daemon<S> {
                         // run stays unfinished and is adopted again later.
                         Err(e) => tracing::error!(run = %run_id, "run driver panicked: {e}"),
                     }
+                    // A slot may have freed up.
+                    self.promote(&mut drivers, &mut owners, &dag).await;
                 }
                 _ = adopt.tick() => {
                     if let Err(e) = self.register_dags().await {
                         tracing::warn!("could not re-register DAGs: {e}");
                     }
                     let driving: HashSet<&str> = owners.values().map(|(_, r)| r.as_str()).collect();
-                    let orphans: Vec<_> = self
-                        .sched
-                        .store()
-                        .active_runs()
-                        .await?
-                        .into_iter()
-                        .filter(|r| !driving.contains(r.run_id.as_str()))
-                        .collect();
+                    let mut orphans = Vec::new();
+                    let mut with_queue = BTreeSet::new();
+                    for run in self.sched.store().active_runs().await? {
+                        match run.state {
+                            RunState::Queued => {
+                                with_queue.insert(run.dag_name);
+                            }
+                            _ if !driving.contains(run.run_id.as_str()) => orphans.push(run),
+                            _ => {}
+                        }
+                    }
                     for run in orphans {
                         // Fails fast with RunLeased if a live scheduler has it.
                         self.spawn_driver(&mut drivers, &mut owners, run.dag_name, run.run_id);
+                    }
+                    for dag in with_queue {
+                        self.promote(&mut drivers, &mut owners, &dag).await;
                     }
                 }
                 () = timer => {
@@ -136,14 +150,15 @@ impl<S: MetadataStore> Daemon<S> {
                         continue;
                     }
                     let active = self.sched.store().active_runs().await?;
-                    if active.iter().any(|r| r.dag_name == dag.name()) {
-                        tracing::warn!(dag = %dag.name(), "previous run still active; skipping tick");
+                    let unfinished = active.iter().filter(|r| r.dag_name == dag.name()).count();
+                    if unfinished >= dag.spec().max_active_runs as usize {
+                        tracing::warn!(dag = %dag.name(), unfinished, "previous runs still active; skipping tick");
                         continue;
                     }
                     match self.sched.create_run_at(dag, at).await {
                         Ok(run_id) => {
-                            tracing::info!(dag = %dag.name(), run = %run_id, "scheduled run started");
-                            self.spawn_driver(&mut drivers, &mut owners, dag.name().to_owned(), run_id);
+                            tracing::info!(dag = %dag.name(), run = %run_id, "scheduled run queued");
+                            self.promote(&mut drivers, &mut owners, dag.name()).await;
                         }
                         Err(SchedulerError::Store(StoreError::DuplicateRun(run_id))) => {
                             tracing::debug!(run = %run_id, "tick already fired by another daemon");
@@ -177,6 +192,28 @@ impl<S: MetadataStore> Daemon<S> {
                 .await?;
         }
         Ok(())
+    }
+
+    /// Starts whatever queued runs of `dag` fit under its `max_active_runs`
+    /// and drives them. Failures are logged; the next scan retries.
+    async fn promote(
+        &self,
+        drivers: &mut JoinSet<Driven>,
+        owners: &mut HashMap<tokio::task::Id, (String, String)>,
+        dag: &str,
+    ) {
+        match self.sched.start_queued(dag).await {
+            Ok(started) => {
+                for run_id in started {
+                    tracing::info!(%dag, run = %run_id, "run started");
+                    self.spawn_driver(drivers, owners, dag.to_owned(), run_id);
+                }
+            }
+            // Runs of a DAG nobody registered (e.g. `sewers run` against an
+            // old store) never queue, so there's nothing to start.
+            Err(SchedulerError::Store(StoreError::UnknownDag(_))) => {}
+            Err(e) => tracing::warn!(%dag, "could not start queued runs: {e}"),
+        }
     }
 
     fn spawn_driver(

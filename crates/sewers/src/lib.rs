@@ -7,6 +7,7 @@
 //!   [`MetadataStore`] / [`TaskRunner`] traits.
 //! * [`sewers_scheduler`]: the run loop ([`Scheduler`]) and cron [`Daemon`].
 //! * [`sewers_store_redb`]: the embedded [`RedbStore`].
+//! * `sewers_store_postgres` (feature `postgres`, on by default): `PgStore`.
 //! * `sewers_runner_process` / `sewers_runner_wasm` (features `process`,
 //!   `wasm`, both on by default): the built-in task runners.
 //!
@@ -17,6 +18,9 @@ use std::path::PathBuf;
 pub use sewers_core::*;
 pub use sewers_scheduler::{Daemon, RunReport, RunStats, Scheduler, SchedulerError};
 pub use sewers_store_redb::RedbStore;
+
+#[cfg(feature = "postgres")]
+pub use sewers_store_postgres::PgStore;
 
 #[cfg(feature = "process")]
 pub use sewers_runner_process::{ProcessConfig, ProcessRunner};

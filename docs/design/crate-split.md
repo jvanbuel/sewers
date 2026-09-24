@@ -282,8 +282,9 @@ that the split is mechanical.
 
 ## What this enables
 
-- A `sewers-store-postgres` crate, the missing piece for running several
-  schedulers against one database, without touching the scheduler.
+- A `sewers-store-postgres` crate without touching the scheduler (done:
+  it passes the same conformance suite). Several schedulers on one
+  database additionally need run leases; see the README.
 - New runners (Docker, HTTP, Kubernetes job) as independent crates.
 - Embedding the scheduler in another service with `MemoryStore` or its own
   store, without pulling in wasmtime.

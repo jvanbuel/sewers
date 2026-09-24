@@ -18,6 +18,12 @@ cargo test -p sewers --no-default-features
 ./scripts/check-layering.sh
 ```
 
+Postgres-backed tests (`sewers-store-postgres`, and the CLI's Postgres test)
+skip unless `SEWERS_TEST_POSTGRES_URL` points at a server, e.g.
+`postgresql://postgres@127.0.0.1:5432/sewers_test`. CI provides one; set it
+locally whenever you touch a store, the conformance suite or the CLI's store
+selection.
+
 ## Layout
 
 Workspace crates (see `docs/design/crate-split.md`):
@@ -27,8 +33,9 @@ Workspace crates (see `docs/design/crate-split.md`):
 | `crates/sewers-core` | DAG model, state machine, trigger rules, `TaskRunner`/`RunnerRegistry`, `MetadataStore` + `MemoryStore`, store conformance suite (feature `testing`). No tokio. |
 | `crates/sewers-scheduler` | Run loop and cron daemon, generic over the store. Must not depend on backends or runners. |
 | `crates/sewers-store-redb` | `RedbStore`. |
+| `crates/sewers-store-postgres` | `PgStore` (sqlx; migrations in `migrations/`). |
 | `crates/sewers-runner-process`, `crates/sewers-runner-wasm` | Runners; each owns its config schema and `prepare()`. |
-| `crates/sewers` | Facade re-exports, `default_runners()` (the only place runner features are read) and the CLI. |
+| `crates/sewers` | Facade re-exports, `default_runners()` (the only place runner features are read), and the CLI, which picks `PgStore` for `postgres://` `--db` values (feature `postgres`) and `RedbStore` otherwise. |
 
 Tests:
 

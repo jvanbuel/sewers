@@ -101,7 +101,7 @@ pub enum StoreError {
     Corrupt(String),
     /// Backend-specific failure (I/O, connection, ...).
     #[error("storage backend error: {0}")]
-    Backend(#[source] Box<dyn std::error::Error + Send + Sync>),
+    Backend(Box<dyn std::error::Error + Send + Sync>),
 }
 
 impl StoreError {
@@ -162,4 +162,20 @@ pub trait MetadataStore: Clone + Send + Sync + 'static {
         run_id: &str,
         state: RunState,
     ) -> impl Future<Output = Result<RunRecord, StoreError>> + Send;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error as _;
+
+    use super::*;
+
+    #[test]
+    fn backend_errors_are_reported_once() {
+        let err = StoreError::backend(std::io::Error::other("disk on fire"));
+        assert_eq!(err.to_string(), "storage backend error: disk on fire");
+        // Error-chain printers (anyhow's `{:#}`) append `source()`; the
+        // message already includes it, so there must be none.
+        assert!(err.source().is_none());
+    }
 }

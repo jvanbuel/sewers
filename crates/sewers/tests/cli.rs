@@ -111,3 +111,90 @@ fn walk(dir: &std::path::Path) -> usize {
         })
         .unwrap_or(0)
 }
+
+/// `run` + `status` against Postgres, in a throwaway schema selected through
+/// the URL's `options` parameter. Needs SEWERS_TEST_POSTGRES_URL.
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn postgres_url_selects_the_postgres_store() {
+    let Ok(base) = std::env::var("SEWERS_TEST_POSTGRES_URL") else {
+        eprintln!("skipping: SEWERS_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let schema = format!("sewers_cli_{}", std::process::id());
+    let admin = sqlx::PgPool::connect(&base).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let sep = if base.contains('?') { '&' } else { '?' };
+    let url = format!("{base}{sep}options=-c%20search_path%3D{schema}");
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("pg.yaml"),
+        "name: pg\ntasks:\n  - { id: a, run: { type: empty } }\n  - { id: b, depends_on: [a], run: { type: empty } }\n",
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let out = sewers(dir.path())
+            .args(["--db", &url, "run", "pg.yaml"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let out = sewers(dir.path())
+        .args(["--db", &url, "status"])
+        .output()
+        .unwrap();
+    let listing = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(
+        listing
+            .lines()
+            .filter(|l| l.starts_with("success") && l.contains("pg__"))
+            .count(),
+        2,
+        "{listing}"
+    );
+    assert!(
+        !dir.path().join("meta.redb").exists(),
+        "redb must not be used"
+    );
+
+    let tables: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_tables WHERE schemaname = $1")
+        .bind(&schema)
+        .fetch_one(&admin)
+        .await
+        .unwrap();
+    assert!(tables >= 3, "migrations did not run in {schema}");
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await
+        .unwrap();
+}
+
+#[cfg(not(feature = "postgres"))]
+#[test]
+fn postgres_urls_need_the_postgres_feature() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("d.yaml"),
+        "name: d\ntasks:\n  - { id: t, run: { type: empty } }\n",
+    )
+    .unwrap();
+    let out = sewers(dir.path())
+        .args(["--db", "postgresql://nobody@127.0.0.1:1/x", "run", "d.yaml"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("`postgres` feature"), "{stderr}");
+    assert!(
+        !dir.path().join("postgresql:").exists(),
+        "URL was treated as a file path"
+    );
+}

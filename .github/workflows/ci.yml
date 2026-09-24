@@ -10,6 +10,20 @@ env:
 jobs:
   check:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: sewers_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 5s
+          --health-timeout 5s --health-retries 10
+    env:
+      # Makes the sewers-store-postgres and CLI Postgres tests run for real
+      # (they skip when it is unset).
+      SEWERS_TEST_POSTGRES_URL: postgresql://postgres:postgres@localhost:5432/sewers_test
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

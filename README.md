@@ -177,7 +177,11 @@ where they are (process tasks' process groups are killed) and are resumed by
 the next `serve` or `resume`.
 
 `--db` (default `sewers.redb`, env `SEWERS_DB`) and `--logs` (default `logs`,
-env `SEWERS_LOGS`) select where metadata and task logs live. `RUST_LOG`
+env `SEWERS_LOGS`) select where metadata and task logs live. A
+`postgres://` or `postgresql://` URL for `--db` uses PostgreSQL instead of a
+local redb file; the schema is created on first use (put
+`options=-c%20search_path%3D<schema>` in the URL to use a schema other than
+the default). Passwords are masked in error messages. `RUST_LOG`
 controls log verbosity.
 
 ## Layout
@@ -189,7 +193,8 @@ storage backend or runner (enforced by `scripts/check-layering.sh`).
 | --- | --- |
 | `sewers-core` | DAG model and validation, state machine, trigger rules, the `TaskRunner` / `MetadataStore` traits, `MemoryStore` |
 | `sewers-scheduler` | Event loop (readiness, concurrency, retries, recovery) and the cron `Daemon` |
-| `sewers-store-redb` | Embedded redb `MetadataStore` |
+| `sewers-store-redb` | Embedded redb `MetadataStore` (default) |
+| `sewers-store-postgres` | PostgreSQL `MetadataStore` (sqlx, embedded migrations) |
 | `sewers-runner-process` | `type: process` |
 | `sewers-runner-wasm` | `type: wasm` (wasmtime) |
 | `sewers` | Re-exports, `default_runners()`, and the `sewers` CLI |
@@ -218,6 +223,9 @@ to `run()` for each attempt. A store implementation should pass
   run per DAG under `serve`.
 - After a `kill -9` of the scheduler itself, task processes that were
   running are not killed (timeouts and Ctrl-C do kill the whole process group).
-- Multiple scheduler processes sharing one database (redb takes an exclusive
-  file lock). The path there is a `sewers-store-postgres` crate implementing
-  `MetadataStore`; no scheduler changes needed.
+- Multiple scheduler processes against one database. With PostgreSQL the
+  store is shared and concurrent writes to a run are detected (a second
+  writer gets a conflict error instead of overwriting), but nothing stops
+  two schedulers from picking up the same unfinished run. That needs run
+  leases (an owner plus an expiry, renewed while driving) in
+  `MetadataStore` and the scheduler.

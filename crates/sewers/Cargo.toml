@@ -15,6 +15,7 @@ sewers-core = { path = "../sewers-core" }
 sewers-runner-process = { path = "../sewers-runner-process", optional = true }
 sewers-runner-wasm = { path = "../sewers-runner-wasm", optional = true }
 sewers-scheduler = { path = "../sewers-scheduler" }
+sewers-store-postgres = { path = "../sewers-store-postgres", optional = true }
 sewers-store-redb = { path = "../sewers-store-redb" }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal"] }
@@ -22,12 +23,15 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [features]
-default = ["process", "wasm"]
+default = ["process", "wasm", "postgres"]
 process = ["dep:sewers-runner-process"]
 wasm = ["dep:sewers-runner-wasm"]
+postgres = ["dep:sewers-store-postgres"]
 
 [dev-dependencies]
+sqlx.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["rt", "macros"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 libc.workspace = true

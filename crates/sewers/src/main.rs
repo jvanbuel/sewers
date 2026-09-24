@@ -100,9 +100,38 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             print!("{}", Dag::from_yaml_file(dag, &runners)?.to_dot());
             Ok(ExitCode::SUCCESS)
         }
+        _ => {
+            let db = cli.db.to_string_lossy().into_owned();
+            if is_postgres_url(&db) {
+                #[cfg(feature = "postgres")]
+                {
+                    let store = sewers::PgStore::connect(&db)
+                        .await
+                        .with_context(|| format!("cannot open metadata db {}", redact(&db)))?;
+                    return with_store(&cli, store, runners).await;
+                }
+                #[cfg(not(feature = "postgres"))]
+                anyhow::bail!(
+                    "--db {} is a PostgreSQL URL, but this sewers was built without the `postgres` feature",
+                    redact(&db)
+                );
+            }
+            with_store(&cli, open_redb(&cli.db)?, runners).await
+        }
+    }
+}
+
+/// The commands that need run metadata, for whichever store `--db` selects.
+async fn with_store<S: MetadataStore>(
+    cli: &Cli,
+    store: S,
+    runners: RunnerRegistry,
+) -> anyhow::Result<ExitCode> {
+    let sched = Scheduler::new(store, Arc::new(runners), &cli.logs);
+    match &cli.command {
+        Command::Validate { .. } | Command::Graph { .. } => unreachable!("handled without a store"),
         Command::Run { dag } => {
-            let dag = Dag::from_yaml_file(dag, &runners)?;
-            let sched = scheduler(&cli, runners)?;
+            let dag = Dag::from_yaml_file(dag, sched.runners())?;
             let run_id = sched.create_run(&dag).await?;
             println!("run {run_id}");
             drive(&sched, &run_id).await
@@ -111,13 +140,14 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let dags = dags
                 .iter()
                 .map(|p| {
-                    Dag::from_yaml_file(p, &runners).with_context(|| format!("{}", p.display()))
+                    Dag::from_yaml_file(p, sched.runners())
+                        .with_context(|| format!("{}", p.display()))
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?;
             for dag in dags.iter().filter(|d| d.spec().schedule.is_none()) {
                 tracing::warn!(dag = %dag.name(), "no schedule; it will never fire");
             }
-            let daemon = Daemon::new(scheduler(&cli, runners)?, dags)?;
+            let daemon = Daemon::new(sched, dags)?;
             daemon
                 .run(async {
                     let _ = tokio::signal::ctrl_c().await;
@@ -126,12 +156,9 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 .await?;
             Ok(ExitCode::SUCCESS)
         }
-        Command::Resume { run_id } => {
-            let sched = scheduler(&cli, runners)?;
-            drive(&sched, run_id).await
-        }
+        Command::Resume { run_id } => drive(&sched, run_id).await,
         Command::Status { run_id } => {
-            let store = open_store(&cli.db)?;
+            let store = sched.store();
             match run_id {
                 None => {
                     for run in store.list_runs().await? {
@@ -175,19 +202,11 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     }
 }
 
-fn open_store(path: &Path) -> anyhow::Result<RedbStore> {
+fn open_redb(path: &Path) -> anyhow::Result<RedbStore> {
     RedbStore::open(path).with_context(|| format!("cannot open metadata db {}", path.display()))
 }
 
-fn scheduler(cli: &Cli, runners: RunnerRegistry) -> anyhow::Result<Scheduler<RedbStore>> {
-    Ok(Scheduler::new(
-        open_store(&cli.db)?,
-        Arc::new(runners),
-        &cli.logs,
-    ))
-}
-
-async fn drive(sched: &Scheduler<RedbStore>, run_id: &str) -> anyhow::Result<ExitCode> {
+async fn drive<S: MetadataStore>(sched: &Scheduler<S>, run_id: &str) -> anyhow::Result<ExitCode> {
     tokio::select! {
         state = sched.drive(run_id) => {
             let state = state?;
@@ -200,5 +219,60 @@ async fn drive(sched: &Scheduler<RedbStore>, run_id: &str) -> anyhow::Result<Exi
             eprintln!("interrupted; continue with `sewers resume {run_id}`");
             Ok(ExitCode::from(130))
         }
+    }
+}
+
+fn is_postgres_url(db: &str) -> bool {
+    db.starts_with("postgres://") || db.starts_with("postgresql://")
+}
+
+/// `postgres://user:secret@host/db` -> `postgres://user:***@host/db`, for
+/// error messages and logs.
+fn redact(db: &str) -> String {
+    let Some((scheme, rest)) = db.split_once("://") else {
+        return db.to_owned();
+    };
+    // Credentials end at the first `@` of the authority, which itself ends
+    // at the first `/`, `?` or `#`.
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    match authority.rsplit_once('@') {
+        Some((userinfo, host)) if userinfo.contains(':') => {
+            let user = userinfo.split_once(':').map_or(userinfo, |(u, _)| u);
+            format!("{scheme}://{user}:***@{host}{}", &rest[authority_end..])
+        }
+        _ => db.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacts_passwords_only() {
+        assert_eq!(
+            redact("postgresql://app:s3cr%40t@db:5432/sewers?sslmode=require"),
+            "postgresql://app:***@db:5432/sewers?sslmode=require"
+        );
+        assert_eq!(
+            redact("postgres://app@db/sewers"),
+            "postgres://app@db/sewers"
+        );
+        assert_eq!(redact("postgres://db/sewers"), "postgres://db/sewers");
+        assert_eq!(redact("sewers.redb"), "sewers.redb");
+        // An `@` in the query string is not a credential separator.
+        assert_eq!(
+            redact("postgres://db/sewers?application_name=a@b"),
+            "postgres://db/sewers?application_name=a@b"
+        );
+    }
+
+    #[test]
+    fn recognises_postgres_urls() {
+        assert!(is_postgres_url("postgres://db/x"));
+        assert!(is_postgres_url("postgresql://db/x"));
+        assert!(!is_postgres_url("sewers.redb"));
+        assert!(!is_postgres_url("./postgres/sewers.redb"));
     }
 }

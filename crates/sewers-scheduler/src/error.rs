@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use sewers_core::{DagError, StoreError, TaskState};
 
 #[derive(Debug, thiserror::Error)]
@@ -20,6 +21,14 @@ pub enum SchedulerError {
     },
     #[error("run `{0}` stalled: no task running or awaiting retry")]
     Stalled(String),
+    #[error("run `{run}` is being driven by `{owner}` (lease until {expires_at})")]
+    RunLeased {
+        run: String,
+        owner: String,
+        expires_at: DateTime<Utc>,
+    },
+    #[error("lost the lease on run `{run}` to `{owner}`; stopped driving it")]
+    LeaseLost { run: String, owner: String },
     #[error("DAG `{0}` is defined more than once")]
     DuplicateDag(String),
 }

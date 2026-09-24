@@ -85,6 +85,68 @@ async fn resumes_unfinished_runs_on_start() {
 }
 
 #[tokio::test]
+async fn two_daemons_fire_each_tick_once() {
+    let env = Env::new();
+    let dag = env.scheduled("shared", Some(EVERY_SECOND), "sleep_ms: 50");
+    let ttl = Duration::from_secs(30);
+    let a = Daemon::new(env.scheduler("a", ttl), vec![dag.clone()]).unwrap();
+    let b = Daemon::new(env.scheduler("b", ttl), vec![dag]).unwrap();
+    let stop = || tokio::time::sleep(Duration::from_millis(2500));
+    let (ra, rb) = tokio::join!(a.run(stop()), b.run(stop()));
+    ra.unwrap();
+    rb.unwrap();
+
+    let runs = env.runs("shared").await;
+    assert!(
+        (2..=3).contains(&runs.len()),
+        "{} runs: {runs:?}",
+        runs.len()
+    );
+    assert!(runs.iter().filter(|r| r.state == RunState::Success).count() >= 2);
+    for (run, starts) in env.starts_per_run() {
+        assert_eq!(starts, 1, "run {run} was driven more than once");
+    }
+}
+
+#[tokio::test]
+async fn daemons_share_the_one_active_run_per_dag_rule() {
+    let env = Env::new();
+    let dag = env.scheduled("slow", Some(EVERY_SECOND), "sleep_ms: 3000");
+    let ttl = Duration::from_secs(30);
+    let a = Daemon::new(env.scheduler("a", ttl), vec![dag.clone()]).unwrap();
+    let b = Daemon::new(env.scheduler("b", ttl), vec![dag]).unwrap();
+    let stop = || tokio::time::sleep(Duration::from_millis(2500));
+    let (ra, rb) = tokio::join!(a.run(stop()), b.run(stop()));
+    ra.unwrap();
+    rb.unwrap();
+    assert_eq!(env.runs("slow").await.len(), 1);
+}
+
+#[tokio::test]
+async fn adopts_a_dead_schedulers_run_once_its_lease_expires() {
+    let env = Env::new();
+    let run_id = env
+        .sched
+        .create_run(&env.scheduled("orphan", None, ""))
+        .await
+        .unwrap();
+    env.store()
+        .acquire_lease(&run_id, "dead", Duration::from_millis(400))
+        .await
+        .unwrap();
+
+    // Short TTL: the daemon looks for adoptable runs every TTL.
+    Daemon::new(env.scheduler("heir", Duration::from_millis(200)), vec![])
+        .unwrap()
+        .run(tokio::time::sleep(Duration::from_millis(1500)))
+        .await
+        .unwrap();
+
+    let run = env.store().get_run(&run_id).await.unwrap().unwrap();
+    assert_eq!(run.state, RunState::Success);
+}
+
+#[tokio::test]
 async fn shutdown_leaves_in_flight_runs_resumable() {
     let env = Env::new();
     env.serve(
@@ -95,6 +157,12 @@ async fn shutdown_leaves_in_flight_runs_resumable() {
     let runs = env.runs("long").await;
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].state, RunState::Running);
+    // Its lease was handed back, so a restarted daemon (another owner here)
+    // can resume it immediately rather than after the TTL.
+    env.store()
+        .acquire_lease(&runs[0].run_id, "restarted", Duration::from_secs(30))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

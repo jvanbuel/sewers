@@ -6,13 +6,19 @@
 //! Policies: at most one active run per DAG (a tick that lands while the
 //! previous run is still going is skipped), and no catch-up of ticks missed
 //! while the daemon was down.
+//!
+//! Several daemons may serve the same DAGs against one store. Scheduled runs
+//! are named after their tick, so each tick creates one run whichever daemon
+//! fires first; the one-active-run rule is checked against the store, not
+//! just this process; and every lease TTL each daemon looks for unfinished
+//! runs nobody holds a lease on (their scheduler died) and adopts them.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use sewers_core::{Dag, MetadataStore, RunState};
+use sewers_core::{Dag, MetadataStore, RunState, StoreError};
 use tokio::task::JoinSet;
 
 use crate::{Scheduler, SchedulerError};
@@ -37,22 +43,18 @@ impl<S: MetadataStore> Daemon<S> {
     }
 
     /// Serves until `shutdown` completes. Runs still in flight are abandoned
-    /// in their persisted state and resumed by the next `serve` or `resume`.
+    /// in their persisted state (their leases released) and resumed by the
+    /// next `serve` or `resume`, or adopted by another daemon.
     pub async fn run(self, shutdown: impl Future<Output = ()>) -> Result<(), SchedulerError> {
-        // DAG names with a run currently being driven.
-        let mut active: HashSet<String> = HashSet::new();
         let mut drivers: JoinSet<Driven> = JoinSet::new();
         // Driver task -> (DAG name, run id), so even a panicked driver can be
-        // attributed and its DAG freed for the next tick.
+        // attributed.
         let mut owners: HashMap<tokio::task::Id, (String, String)> = HashMap::new();
 
-        // The daemon owns the store, so any unfinished run is orphaned.
-        let leftovers = self.sched.store().active_runs().await?;
-        for run in leftovers {
-            tracing::info!(run = %run.run_id, "resuming unfinished run");
-            active.insert(run.dag_name.clone());
-            self.spawn_driver(&mut drivers, &mut owners, run.dag_name, run.run_id);
-        }
+        // Adopt unfinished runs now and then every lease TTL: at start these
+        // are our own previous process's; later, runs whose scheduler died.
+        let mut adopt = tokio::time::interval(self.sched.lease_ttl());
+        adopt.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         let now = Utc::now();
         let mut next_fire: Vec<Option<DateTime<Utc>>> =
@@ -82,14 +84,31 @@ impl<S: MetadataStore> Daemon<S> {
                         Ok((id, _)) => *id,
                         Err(e) => e.id(),
                     };
-                    let (dag, run_id) = owners.remove(&id).expect("every driver is registered");
-                    active.remove(&dag);
+                    let (_, run_id) = owners.remove(&id).expect("every driver is registered");
                     match joined {
                         Ok((_, Ok(state))) => tracing::info!(run = %run_id, %state, "run finished"),
+                        Ok((_, Err(SchedulerError::RunLeased { owner, .. }))) => {
+                            tracing::debug!(run = %run_id, %owner, "run is driven elsewhere");
+                        }
                         Ok((_, Err(e))) => tracing::error!(run = %run_id, "run errored: {e}"),
                         // A scheduler bug; keep serving the other DAGs. The
-                        // run stays unfinished and is resumed on restart.
+                        // run stays unfinished and is adopted again later.
                         Err(e) => tracing::error!(run = %run_id, "run driver panicked: {e}"),
+                    }
+                }
+                _ = adopt.tick() => {
+                    let driving: HashSet<&str> = owners.values().map(|(_, r)| r.as_str()).collect();
+                    let orphans: Vec<_> = self
+                        .sched
+                        .store()
+                        .active_runs()
+                        .await?
+                        .into_iter()
+                        .filter(|r| !driving.contains(r.run_id.as_str()))
+                        .collect();
+                    for run in orphans {
+                        // Fails fast with RunLeased if a live scheduler has it.
+                        self.spawn_driver(&mut drivers, &mut owners, run.dag_name, run.run_id);
                     }
                 }
                 () = timer => {
@@ -97,19 +116,37 @@ impl<S: MetadataStore> Daemon<S> {
                     let dag = &self.dags[i];
                     // Never schedule in the past: missed ticks are dropped.
                     next_fire[i] = dag.next_fire_after(at.max(Utc::now()));
-                    if active.contains(dag.name()) {
+                    let active = self.sched.store().active_runs().await?;
+                    if active.iter().any(|r| r.dag_name == dag.name()) {
                         tracing::warn!(dag = %dag.name(), "previous run still active; skipping tick");
                         continue;
                     }
-                    let run_id = self.sched.create_run(dag).await?;
-                    tracing::info!(dag = %dag.name(), run = %run_id, "scheduled run started");
-                    active.insert(dag.name().to_owned());
-                    self.spawn_driver(&mut drivers, &mut owners, dag.name().to_owned(), run_id);
+                    match self.sched.create_run_at(dag, at).await {
+                        Ok(run_id) => {
+                            tracing::info!(dag = %dag.name(), run = %run_id, "scheduled run started");
+                            self.spawn_driver(&mut drivers, &mut owners, dag.name().to_owned(), run_id);
+                        }
+                        Err(SchedulerError::Store(StoreError::DuplicateRun(run_id))) => {
+                            tracing::debug!(run = %run_id, "tick already fired by another daemon");
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
             }
         }
-        // Dropping the drivers cancels them; process tasks' groups are killed.
+        // Dropping the drivers cancels them (and their in-flight attempts);
+        // hand their leases back so a restart can resume them immediately.
         drivers.shutdown().await;
+        for (_, run_id) in owners.into_values() {
+            if let Err(e) = self
+                .sched
+                .store()
+                .release_lease(&run_id, self.sched.owner())
+                .await
+            {
+                tracing::warn!(run = %run_id, "could not release lease: {e}");
+            }
+        }
         Ok(())
     }
 

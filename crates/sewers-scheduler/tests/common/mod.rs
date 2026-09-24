@@ -139,6 +139,22 @@ impl Env {
         Dag::from_yaml_str(yaml, Path::new("/dags"), &self.registry).unwrap()
     }
 
+    /// Another scheduler on the same store, with its own lease identity.
+    pub fn scheduler(&self, owner: &str, ttl: Duration) -> Scheduler<MemoryStore> {
+        Scheduler::new(self.store().clone(), self.registry.clone(), "/logs")
+            .with_owner(owner)
+            .with_lease_ttl(ttl)
+    }
+
+    /// How many attempts were started per run id.
+    pub fn starts_per_run(&self) -> HashMap<String, usize> {
+        let mut starts = HashMap::new();
+        for ctx in self.probe.contexts() {
+            *starts.entry(ctx.run_id).or_default() += 1;
+        }
+        starts
+    }
+
     pub fn store(&self) -> &MemoryStore {
         self.sched.store()
     }

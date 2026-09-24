@@ -40,13 +40,44 @@ pub struct RunReport {
     pub stats: RunStats,
 }
 
+const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(30);
+
 /// Creates and drives runs against any [`MetadataStore`], dispatching tasks
 /// to the runners in a [`RunnerRegistry`].
+///
+/// Several schedulers may share one store: a run is only driven while this
+/// scheduler holds its lease (see [`MetadataStore::acquire_lease`]), which is
+/// renewed every third of [`Scheduler::lease_ttl`] and released when the
+/// run finishes. If a scheduler dies, others can take its runs over once the
+/// lease expires. Tasks run at least once: an attempt the dead scheduler
+/// had started may run again.
 #[derive(Clone)]
 pub struct Scheduler<S> {
     store: S,
     runners: Arc<RunnerRegistry>,
     logs_dir: PathBuf,
+    owner: String,
+    lease_ttl: Duration,
+}
+
+/// `host:pid:start-nanos:n`: unique per scheduler value in this process, and
+/// across processes and restarts.
+fn default_owner() -> String {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    static PREFIX: OnceLock<String> = OnceLock::new();
+    let prefix = PREFIX.get_or_init(|| {
+        let host = std::env::var("HOSTNAME")
+            .ok()
+            .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
+            .map(|h| h.trim().to_owned())
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| "sewers".into());
+        let started = Utc::now().timestamp_nanos_opt().unwrap_or_default();
+        format!("{host}:{}:{started}", std::process::id())
+    });
+    format!("{prefix}:{}", NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
 impl<S: MetadataStore> Scheduler<S> {
@@ -56,7 +87,46 @@ impl<S: MetadataStore> Scheduler<S> {
             store,
             runners,
             logs_dir: logs_dir.into(),
+            owner: default_owner(),
+            lease_ttl: DEFAULT_LEASE_TTL,
         }
+    }
+
+    /// Identifies this scheduler in run leases. Defaults to a value unique
+    /// to this scheduler (host, process and a counter).
+    pub fn with_owner(mut self, owner: impl Into<String>) -> Self {
+        self.owner = owner.into();
+        self
+    }
+
+    /// How long a run lease lasts without renewal (renewed every third of
+    /// it while driving). Defaults to 30s. A shorter TTL means faster
+    /// takeover after a crash, at the cost of more store writes.
+    pub fn with_lease_ttl(mut self, ttl: Duration) -> Self {
+        self.lease_ttl = ttl.max(Duration::from_millis(30));
+        self
+    }
+
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    pub fn lease_ttl(&self) -> Duration {
+        self.lease_ttl
+    }
+
+    /// Records a run of `dag` for the schedule tick `tick`. The id depends
+    /// only on the DAG and the tick, so schedulers sharing a store that fire
+    /// the same tick create it once; the others get
+    /// `SchedulerError::Store(StoreError::DuplicateRun)`.
+    pub async fn create_run_at(
+        &self,
+        dag: &Dag,
+        tick: chrono::DateTime<Utc>,
+    ) -> Result<String, SchedulerError> {
+        let run_id = format!("{}__{}", dag.name(), tick.format("%Y%m%dT%H%M%SZ"));
+        self.store.create_run(&run_id, dag.spec()).await?;
+        Ok(run_id)
     }
 
     pub fn store(&self) -> &S {
@@ -91,7 +161,8 @@ impl<S: MetadataStore> Scheduler<S> {
     /// `queued` go back to `pending`, and tasks left `running` count as a
     /// failed attempt (retried if they have retries left) because their
     /// outcome was never observed. Fails without touching the run if one of
-    /// its runner types is not registered.
+    /// its runner types is not registered, or with
+    /// [`SchedulerError::RunLeased`] if another scheduler is driving it.
     pub async fn drive(&self, run_id: &str) -> Result<RunState, SchedulerError> {
         Ok(self.drive_with_stats(run_id).await?.state)
     }
@@ -119,8 +190,48 @@ impl<S: MetadataStore> Scheduler<S> {
             })?;
         self.runners.check(&spec)?;
         let dag = Dag::from_spec(spec)?;
-        let instances = self.store.task_instances(run_id).await?;
 
+        self.store
+            .acquire_lease(run_id, &self.owner, self.lease_ttl)
+            .await
+            .map_err(|e| match e {
+                StoreError::LeaseHeld {
+                    run,
+                    owner,
+                    expires_at,
+                } => SchedulerError::RunLeased {
+                    run,
+                    owner,
+                    expires_at,
+                },
+                e => e.into(),
+            })?;
+        let result = self.drive_leased(run_id, dag).await;
+        // A lost lease belongs to someone else now; anything else is ours to
+        // give back so nobody has to wait out the TTL.
+        if !matches!(result, Err(SchedulerError::LeaseLost { .. }))
+            && let Err(e) = self.store.release_lease(run_id, &self.owner).await
+        {
+            tracing::warn!(run = %run_id, "could not release lease: {e}");
+        }
+        result
+    }
+
+    async fn drive_leased(&self, run_id: &str, dag: Dag) -> Result<RunReport, SchedulerError> {
+        // The run may have finished between the first read and taking the
+        // lease (another scheduler completed it).
+        let record = self
+            .store
+            .get_run(run_id)
+            .await?
+            .ok_or_else(|| SchedulerError::UnknownRun(run_id.to_owned()))?;
+        if record.state.is_terminal() {
+            return Ok(RunReport {
+                state: record.state,
+                stats: RunStats::default(),
+            });
+        }
+        let instances = self.store.task_instances(run_id).await?;
         let mut run = RunDriver::new(self.clone(), run_id.to_owned(), dag, instances)?;
         run.recover()?;
         let state = run.event_loop().await?;
@@ -131,13 +242,22 @@ impl<S: MetadataStore> Scheduler<S> {
     }
 }
 
-/// Drives one run. All decisions are made against in-memory state; changes
-/// are buffered and committed in one transaction per loop pass, before any
-/// newly started task is dispatched.
-///
-/// The loop's work is O(V + E) over the whole run: a pending task is only
-/// re-evaluated when one of its upstreams reaches a terminal state, trigger
-/// rules read running per-task counts, and queued tasks wait in a FIFO.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl<S> Drop for RunDriver<S> {
+    fn drop(&mut self) {
+        for attempt in self.in_flight.values() {
+            attempt.abort();
+        }
+    }
+}
+
 fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
     payload
         .downcast_ref::<&str>()
@@ -146,6 +266,15 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
         .unwrap_or_else(|| "non-string panic payload".into())
 }
 
+/// Drives one run. All decisions are made against in-memory state; changes
+/// are buffered and committed in one transaction per loop pass, before any
+/// newly started task is dispatched.
+///
+/// The loop's work is O(V + E) over the whole run: a pending task is only
+/// re-evaluated when one of its upstreams reaches a terminal state, trigger
+/// rules read running per-task counts, and queued tasks wait in a FIFO.
+///
+/// Dropping the driver aborts its in-flight attempts.
 struct RunDriver<S> {
     sched: Scheduler<S>,
     run_id: String,
@@ -164,6 +293,8 @@ struct RunDriver<S> {
     unfinished: usize,
     running: usize,
     retries_pending: usize,
+    /// Dispatched attempts that haven't reported back, by task position.
+    in_flight: HashMap<usize, tokio::task::AbortHandle>,
     stats: RunStats,
     tx: mpsc::UnboundedSender<Event>,
     rx: mpsc::UnboundedReceiver<Event>,
@@ -216,6 +347,7 @@ impl<S: MetadataStore> RunDriver<S> {
             unfinished,
             running: 0,
             retries_pending: 0,
+            in_flight: HashMap::new(),
             stats: RunStats::default(),
             tx,
             rx,
@@ -257,6 +389,9 @@ impl<S: MetadataStore> RunDriver<S> {
     }
 
     async fn event_loop(&mut self) -> Result<RunState, SchedulerError> {
+        let mut renew = tokio::time::interval(self.sched.lease_ttl / 3);
+        renew.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        renew.tick().await; // The first tick is immediate; the lease is fresh.
         loop {
             self.promote()?;
             self.start_ready()?;
@@ -273,10 +408,39 @@ impl<S: MetadataStore> RunDriver<S> {
 
             // Sleep until something happens, then take everything that has
             // arrived so one commit covers the whole burst.
-            let event = self.rx.recv().await.expect("sender is owned by self");
-            self.handle(event)?;
-            while let Ok(event) = self.rx.try_recv() {
-                self.handle(event)?;
+            tokio::select! {
+                event = self.rx.recv() => {
+                    self.handle(event.expect("sender is owned by self"))?;
+                    while let Ok(event) = self.rx.try_recv() {
+                        self.handle(event)?;
+                    }
+                }
+                _ = renew.tick() => self.renew_lease().await?,
+            }
+        }
+    }
+
+    /// Extends our lease. Losing it to another scheduler ends the drive (and
+    /// dropping the driver cancels in-flight attempts); a transient store
+    /// error is retried on the next tick, well before the lease expires.
+    async fn renew_lease(&mut self) -> Result<(), SchedulerError> {
+        let sched = &self.sched;
+        match sched
+            .store
+            .acquire_lease(&self.run_id, &sched.owner, sched.lease_ttl)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(StoreError::LeaseHeld { owner, .. }) => {
+                tracing::error!(run = %self.run_id, %owner, "lost the run lease; stopping");
+                Err(SchedulerError::LeaseLost {
+                    run: self.run_id.clone(),
+                    owner,
+                })
+            }
+            Err(e) => {
+                tracing::warn!(run = %self.run_id, "lease renewal failed, will retry: {e}");
+                Ok(())
             }
         }
     }
@@ -285,6 +449,7 @@ impl<S: MetadataStore> RunDriver<S> {
         match event {
             Event::TaskFinished { pos, outcome } => {
                 self.running -= 1;
+                self.in_flight.remove(&pos);
                 self.finish_attempt(pos, outcome)
             }
             Event::RetryDue { pos } => {
@@ -392,12 +557,16 @@ impl<S: MetadataStore> RunDriver<S> {
                 .expect("runner types are checked before driving")
                 .clone();
             let tx = self.tx.clone();
-            tokio::spawn(async move {
+            let supervisor = tokio::spawn(async move {
                 // Run the attempt in its own task so a panicking runner
                 // becomes a failed attempt instead of a lost event (which
-                // would leave the run waiting forever).
-                let attempt = tokio::spawn(async move { runner.run(&spec.config, &ctx).await });
-                let outcome = match attempt.await {
+                // would leave the run waiting forever). Aborting the
+                // supervisor aborts the attempt too.
+                let mut attempt =
+                    AbortOnDrop(tokio::spawn(
+                        async move { runner.run(&spec.config, &ctx).await },
+                    ));
+                let outcome = match (&mut attempt.0).await {
                     Ok(outcome) => outcome,
                     Err(e) if e.is_panic() => TaskOutcome::Failed(format!(
                         "runner panicked: {}",
@@ -408,6 +577,7 @@ impl<S: MetadataStore> RunDriver<S> {
                 };
                 let _ = tx.send(Event::TaskFinished { pos, outcome });
             });
+            self.in_flight.insert(pos, supervisor.abort_handle());
         }
     }
 

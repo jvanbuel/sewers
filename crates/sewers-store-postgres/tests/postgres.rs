@@ -235,3 +235,42 @@ async fn creates_large_runs_in_bulk() {
     assert!(store.active_runs().await.unwrap().is_empty());
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn racing_schedulers_get_one_lease() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let schema = db.schema().await;
+    let first = PgStore::from_pool(db.pool(&schema).await).await.unwrap();
+    let second = PgStore::from_pool(db.pool(&schema).await).await.unwrap();
+    let ttl = std::time::Duration::from_secs(60);
+    for round in 0..20 {
+        let run_id = format!("r{round}");
+        first
+            .create_run(&run_id, &two_task_dag("one"))
+            .await
+            .unwrap();
+        let (x, y) = tokio::join!(
+            first.acquire_lease(&run_id, "scheduler-1", ttl),
+            second.acquire_lease(&run_id, "scheduler-2", ttl),
+        );
+        let winner = match (&x, &y) {
+            (Ok(l), Err(StoreError::LeaseHeld { owner, .. }))
+            | (Err(StoreError::LeaseHeld { owner, .. }), Ok(l)) => {
+                assert_eq!(&l.owner, owner, "round {round}: loser names the winner");
+                l.owner.clone()
+            }
+            other => panic!("round {round}: expected exactly one winner, got {other:?}"),
+        };
+        // The loser still can't take it; the winner can renew.
+        let loser = if winner == "scheduler-1" {
+            "scheduler-2"
+        } else {
+            "scheduler-1"
+        };
+        assert!(first.acquire_lease(&run_id, loser, ttl).await.is_err());
+        second.acquire_lease(&run_id, &winner, ttl).await.unwrap();
+    }
+    db.cleanup().await;
+}

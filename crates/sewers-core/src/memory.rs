@@ -7,7 +7,7 @@ use chrono::Utc;
 
 use crate::dag::DagSpec;
 use crate::state::{RunState, TaskState};
-use crate::store::{MetadataStore, RunRecord, StoreError, TaskInstance};
+use crate::store::{Lease, MetadataStore, RunRecord, StoreError, TaskInstance, lease_expiry};
 
 /// Non-durable [`MetadataStore`]; clones share the same data.
 #[derive(Clone, Default)]
@@ -21,6 +21,7 @@ struct Inner {
     tasks: BTreeMap<String, BTreeMap<String, TaskInstance>>,
     dags: HashMap<String, DagSpec>,
     active: BTreeSet<String>,
+    leases: HashMap<String, Lease>,
 }
 
 impl MemoryStore {
@@ -142,6 +143,43 @@ impl MetadataStore for MemoryStore {
             db.active.insert(run_id.to_owned());
         }
         Ok(record)
+    }
+    async fn acquire_lease(
+        &self,
+        run_id: &str,
+        owner: &str,
+        ttl: std::time::Duration,
+    ) -> Result<Lease, StoreError> {
+        let mut db = self.lock();
+        if !db.runs.contains_key(run_id) {
+            return Err(StoreError::UnknownRun(run_id.to_owned()));
+        }
+        let now = Utc::now();
+        if let Some(held) = db.leases.get(run_id)
+            && held.owner != owner
+            && held.expires_at > now
+        {
+            return Err(StoreError::LeaseHeld {
+                run: run_id.to_owned(),
+                owner: held.owner.clone(),
+                expires_at: held.expires_at,
+            });
+        }
+        let lease = Lease {
+            run_id: run_id.to_owned(),
+            owner: owner.to_owned(),
+            expires_at: lease_expiry(now, ttl),
+        };
+        db.leases.insert(run_id.to_owned(), lease.clone());
+        Ok(lease)
+    }
+
+    async fn release_lease(&self, run_id: &str, owner: &str) -> Result<(), StoreError> {
+        let mut db = self.lock();
+        if db.leases.get(run_id).is_some_and(|l| l.owner == owner) {
+            db.leases.remove(run_id);
+        }
+        Ok(())
     }
 }
 

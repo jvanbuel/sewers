@@ -13,7 +13,7 @@ use chrono::{DateTime, SubsecRound, Utc};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sewers_core::{
-    DagSpec, MetadataStore, RunRecord, RunState, StoreError, TaskInstance, TaskState,
+    DagSpec, Lease, MetadataStore, RunRecord, RunState, StoreError, TaskInstance, TaskState,
 };
 use sqlx::postgres::{PgPoolOptions, PgRow};
 use sqlx::types::Json;
@@ -326,5 +326,74 @@ impl MetadataStore for PgStore {
         .map(run_from_row)
         .transpose()?
         .ok_or_else(|| StoreError::UnknownRun(run_id.to_owned()))
+    }
+    async fn acquire_lease(
+        &self,
+        run_id: &str,
+        owner: &str,
+        ttl: std::time::Duration,
+    ) -> Result<Lease, StoreError> {
+        let ttl_micros = i64::try_from(ttl.as_micros()).unwrap_or(i64::MAX);
+        // A lease released or expiring between the two statements below
+        // makes the diagnosis ambiguous; a couple of retries settle it.
+        for _ in 0..3 {
+            // Expiry is computed and compared with the server's clock, so
+            // the schedulers' own clocks never have to agree.
+            let expires_at: Option<DateTime<Utc>> = sqlx::query_scalar(
+                "UPDATE runs
+                 SET lease_owner = $2,
+                     lease_expires_at = now() + $3::bigint * interval '1 microsecond'
+                 WHERE run_id = $1
+                   AND (lease_owner IS NULL OR lease_owner = $2 OR lease_expires_at <= now())
+                 RETURNING lease_expires_at",
+            )
+            .bind(run_id)
+            .bind(owner)
+            .bind(ttl_micros)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(backend)?;
+            if let Some(expires_at) = expires_at {
+                return Ok(Lease {
+                    run_id: run_id.to_owned(),
+                    owner: owner.to_owned(),
+                    expires_at,
+                });
+            }
+            // Nothing updated: either no such run, or someone else holds it.
+            let holder: Option<(Option<String>, Option<DateTime<Utc>>)> =
+                sqlx::query_as("SELECT lease_owner, lease_expires_at FROM runs WHERE run_id = $1")
+                    .bind(run_id)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(backend)?;
+            match holder {
+                None => return Err(StoreError::UnknownRun(run_id.to_owned())),
+                Some((Some(holder), Some(expires_at))) => {
+                    return Err(StoreError::LeaseHeld {
+                        run: run_id.to_owned(),
+                        owner: holder,
+                        expires_at,
+                    });
+                }
+                Some(_) => continue,
+            }
+        }
+        Err(StoreError::Corrupt(format!(
+            "lease on run `{run_id}` kept changing while acquiring it"
+        )))
+    }
+
+    async fn release_lease(&self, run_id: &str, owner: &str) -> Result<(), StoreError> {
+        sqlx::query(
+            "UPDATE runs SET lease_owner = NULL, lease_expires_at = NULL
+             WHERE run_id = $1 AND lease_owner = $2",
+        )
+        .bind(run_id)
+        .bind(owner)
+        .execute(&self.pool)
+        .await
+        .map_err(backend)?;
+        Ok(())
     }
 }

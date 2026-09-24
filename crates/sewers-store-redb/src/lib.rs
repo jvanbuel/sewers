@@ -9,12 +9,13 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use sewers_core::{
-    DagSpec, MetadataStore, RunRecord, RunState, StoreError, TaskInstance, TaskState,
+    DagSpec, Lease, MetadataStore, RunRecord, RunState, StoreError, TaskInstance, TaskState,
+    lease_expiry,
 };
 
 /// run_id -> JSON [`RunRecord`]
@@ -25,6 +26,14 @@ const TASKS: TableDefinition<(&str, &str), &str> = TableDefinition::new("task_in
 const DAGS: TableDefinition<&str, &str> = TableDefinition::new("dag_snapshots");
 /// run_id -> () for every run that is not terminal yet
 const ACTIVE: TableDefinition<&str, ()> = TableDefinition::new("active_runs");
+/// run_id -> JSON [`LeaseRow`]
+const LEASES: TableDefinition<&str, &str> = TableDefinition::new("leases");
+
+#[derive(Serialize, Deserialize)]
+struct LeaseRow {
+    owner: String,
+    expires_at: DateTime<Utc>,
+}
 
 macro_rules! db {
     ($e:expr) => {
@@ -60,6 +69,7 @@ impl RedbStore {
         db!(txn.open_table(TASKS))?;
         db!(txn.open_table(DAGS))?;
         db!(txn.open_table(ACTIVE))?;
+        db!(txn.open_table(LEASES))?;
         db!(txn.commit())?;
         Ok(Self {
             inner: Arc::new(Inner { db }),
@@ -128,6 +138,22 @@ impl MetadataStore for RedbStore {
     async fn set_run_state(&self, run_id: &str, state: RunState) -> Result<RunRecord, StoreError> {
         let run_id = run_id.to_owned();
         self.blocking(move |db| db.set_run_state(&run_id, state))
+            .await
+    }
+    async fn acquire_lease(
+        &self,
+        run_id: &str,
+        owner: &str,
+        ttl: std::time::Duration,
+    ) -> Result<Lease, StoreError> {
+        let (run_id, owner) = (run_id.to_owned(), owner.to_owned());
+        self.blocking(move |db| db.acquire_lease(&run_id, &owner, ttl))
+            .await
+    }
+
+    async fn release_lease(&self, run_id: &str, owner: &str) -> Result<(), StoreError> {
+        let (run_id, owner) = (run_id.to_owned(), owner.to_owned());
+        self.blocking(move |db| db.release_lease(&run_id, &owner))
             .await
     }
 }
@@ -294,6 +320,59 @@ impl Inner {
                     });
                 }
                 db!(tasks.insert(key, ser(ti)?.as_str()))?;
+            }
+        }
+        db!(txn.commit())
+    }
+
+    fn acquire_lease(
+        &self,
+        run_id: &str,
+        owner: &str,
+        ttl: std::time::Duration,
+    ) -> Result<Lease, StoreError> {
+        let txn = db!(self.db.begin_write())?;
+        let lease = {
+            if db!(db!(txn.open_table(RUNS))?.get(run_id))?.is_none() {
+                return Err(StoreError::UnknownRun(run_id.to_owned()));
+            }
+            let mut leases = db!(txn.open_table(LEASES))?;
+            let now = Utc::now();
+            if let Some(raw) = db!(leases.get(run_id))? {
+                let held: LeaseRow = de(raw.value())?;
+                if held.owner != owner && held.expires_at > now {
+                    return Err(StoreError::LeaseHeld {
+                        run: run_id.to_owned(),
+                        owner: held.owner,
+                        expires_at: held.expires_at,
+                    });
+                }
+            }
+            let row = LeaseRow {
+                owner: owner.to_owned(),
+                expires_at: lease_expiry(now, ttl),
+            };
+            db!(leases.insert(run_id, ser(&row)?.as_str()))?;
+            Lease {
+                run_id: run_id.to_owned(),
+                owner: row.owner,
+                expires_at: row.expires_at,
+            }
+        };
+        db!(txn.commit())?;
+        Ok(lease)
+    }
+
+    fn release_lease(&self, run_id: &str, owner: &str) -> Result<(), StoreError> {
+        let txn = db!(self.db.begin_write())?;
+        {
+            let mut leases = db!(txn.open_table(LEASES))?;
+            let held_by_owner = match db!(leases.get(run_id))? {
+                Some(raw) => de::<LeaseRow>(raw.value())?.owner == owner,
+                None => false,
+            };
+            if held_by_owner {
+                db!(leases.remove(run_id))?;
             }
         }
         db!(txn.commit())

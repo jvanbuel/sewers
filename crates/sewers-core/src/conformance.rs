@@ -12,6 +12,7 @@
 //! violation.
 
 use std::path::Path;
+use std::time::Duration;
 
 use crate::dag::{Dag, DagSpec};
 use crate::runner::RunnerRegistry;
@@ -34,6 +35,10 @@ where
     tracks_active_runs(fresh().await).await;
     lists_runs_oldest_first(fresh().await).await;
     unknown_runs_are_reported(fresh().await).await;
+    leases_are_exclusive_and_renewable(fresh().await).await;
+    expired_leases_can_be_taken_over(fresh().await).await;
+    released_leases_are_free(fresh().await).await;
+    leases_need_a_known_run(fresh().await).await;
 }
 
 /// A two-task DAG (`a` -> `b`) of `empty` tasks named `name`.
@@ -234,5 +239,81 @@ async fn unknown_runs_are_reported(store: impl MetadataStore) {
     assert!(
         matches!(err, StoreError::UnknownRun(ref id) if id == "nope"),
         "commit_batch: {err}"
+    );
+}
+
+const LONG: Duration = Duration::from_secs(60);
+
+async fn leases_are_exclusive_and_renewable(store: impl MetadataStore) {
+    store.create_run("r1", &two_task_dag("one")).await.unwrap();
+    let first = store.acquire_lease("r1", "a", LONG).await.unwrap();
+    assert_eq!((first.run_id.as_str(), first.owner.as_str()), ("r1", "a"));
+    assert!(first.expires_at > chrono::Utc::now() + chrono::Duration::seconds(50));
+
+    let err = store.acquire_lease("r1", "b", LONG).await.unwrap_err();
+    assert!(
+        matches!(err, StoreError::LeaseHeld { ref owner, expires_at, .. }
+            if owner == "a" && expires_at == first.expires_at),
+        "{err}"
+    );
+
+    // Re-acquiring as the holder renews (the expiry moves forward).
+    std::thread::sleep(Duration::from_millis(5));
+    let renewed = store.acquire_lease("r1", "a", LONG).await.unwrap();
+    assert!(
+        renewed.expires_at > first.expires_at,
+        "{renewed:?} vs {first:?}"
+    );
+
+    // Leases are per run.
+    store.create_run("r2", &two_task_dag("one")).await.unwrap();
+    store.acquire_lease("r2", "b", LONG).await.unwrap();
+}
+
+async fn expired_leases_can_be_taken_over(store: impl MetadataStore) {
+    store.create_run("r1", &two_task_dag("one")).await.unwrap();
+    store
+        .acquire_lease("r1", "dead", Duration::from_millis(200))
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.acquire_lease("r1", "b", LONG).await,
+        Err(StoreError::LeaseHeld { .. })
+    ));
+    std::thread::sleep(Duration::from_millis(400));
+    let taken = store.acquire_lease("r1", "b", LONG).await.unwrap();
+    assert_eq!(taken.owner, "b");
+    // The old holder's renewal now fails: it has lost the run.
+    let err = store.acquire_lease("r1", "dead", LONG).await.unwrap_err();
+    assert!(
+        matches!(err, StoreError::LeaseHeld { ref owner, .. } if owner == "b"),
+        "{err}"
+    );
+}
+
+async fn released_leases_are_free(store: impl MetadataStore) {
+    store.create_run("r1", &two_task_dag("one")).await.unwrap();
+    store.acquire_lease("r1", "a", LONG).await.unwrap();
+    // Releasing someone else's lease does nothing.
+    store.release_lease("r1", "b").await.unwrap();
+    assert!(matches!(
+        store.acquire_lease("r1", "b", LONG).await,
+        Err(StoreError::LeaseHeld { .. })
+    ));
+    store.release_lease("r1", "a").await.unwrap();
+    assert_eq!(
+        store.acquire_lease("r1", "b", LONG).await.unwrap().owner,
+        "b"
+    );
+    // Releasing an unleased or already-released run is fine too.
+    store.release_lease("r1", "b").await.unwrap();
+    store.release_lease("r1", "b").await.unwrap();
+}
+
+async fn leases_need_a_known_run(store: impl MetadataStore) {
+    let err = store.acquire_lease("nope", "a", LONG).await.unwrap_err();
+    assert!(
+        matches!(err, StoreError::UnknownRun(ref id) if id == "nope"),
+        "{err}"
     );
 }

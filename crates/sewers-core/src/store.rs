@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -68,6 +69,23 @@ impl TaskInstance {
     }
 }
 
+/// A scheduler's exclusive, expiring claim on driving one run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lease {
+    pub run_id: String,
+    pub owner: String,
+    /// By the store's clock; the lease must be renewed before this.
+    pub expires_at: DateTime<Utc>,
+}
+
+/// `now + ttl`, saturating instead of overflowing for absurd TTLs.
+pub fn lease_expiry(now: DateTime<Utc>, ttl: Duration) -> DateTime<Utc> {
+    chrono::TimeDelta::from_std(ttl)
+        .ok()
+        .and_then(|ttl| now.checked_add_signed(ttl))
+        .unwrap_or(DateTime::<Utc>::MAX_UTC)
+}
+
 /// Stable content hash of a DAG definition (SHA-256 of its JSON form).
 pub fn dag_hash(spec: &DagSpec) -> String {
     use sha2::{Digest, Sha256};
@@ -96,6 +114,12 @@ pub enum StoreError {
         task: String,
         expected: TaskState,
         actual: TaskState,
+    },
+    #[error("run `{run}` is being driven by `{owner}` (lease until {expires_at})")]
+    LeaseHeld {
+        run: String,
+        owner: String,
+        expires_at: DateTime<Utc>,
     },
     #[error("corrupt record: {0}")]
     Corrupt(String),
@@ -162,6 +186,25 @@ pub trait MetadataStore: Clone + Send + Sync + 'static {
         run_id: &str,
         state: RunState,
     ) -> impl Future<Output = Result<RunRecord, StoreError>> + Send;
+
+    /// Claims `run_id` for `owner` until `ttl` from now, by the store's own
+    /// clock (so scheduler hosts' clocks don't have to agree). Succeeds when
+    /// the run is unclaimed, its lease has expired, or `owner` already holds
+    /// it (which is how a lease is renewed); otherwise fails with
+    /// [`StoreError::LeaseHeld`] naming the current holder.
+    fn acquire_lease(
+        &self,
+        run_id: &str,
+        owner: &str,
+        ttl: Duration,
+    ) -> impl Future<Output = Result<Lease, StoreError>> + Send;
+
+    /// Gives up `owner`'s lease on `run_id`. A no-op if `owner` doesn't hold it.
+    fn release_lease(
+        &self,
+        run_id: &str,
+        owner: &str,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
 }
 
 #[cfg(test)]

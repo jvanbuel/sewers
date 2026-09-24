@@ -29,6 +29,6 @@ pub use runner::{
 };
 pub use state::{RunState, TaskState};
 pub use store::{
-    Lease, MetadataStore, RunRecord, StoreError, TaskInstance, dag_hash, lease_expiry,
+    Fence, Lease, MetadataStore, RunRecord, StoreError, TaskInstance, dag_hash, lease_expiry,
 };
 pub use trigger::{Readiness, TriggerRule, UpstreamCounts};

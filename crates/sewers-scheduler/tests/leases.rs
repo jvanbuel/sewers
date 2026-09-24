@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use common::{Entry, Env, task};
 use sewers_core::{
-    DagSpec, Lease, MemoryStore, MetadataStore, RunRecord, RunState, StoreError, TaskInstance,
-    TaskState,
+    DagSpec, Fence, Lease, MemoryStore, MetadataStore, RunRecord, RunState, StoreError,
+    TaskInstance, TaskState,
 };
 use sewers_scheduler::{Scheduler, SchedulerError};
 
@@ -192,6 +192,47 @@ async fn losing_the_lease_stops_the_driver_and_cancels_attempts() {
     assert_eq!(env.state_of(&run_id, "t").await, (TaskState::Running, 1));
 }
 
+/// The A-B-A race fencing exists for: A's lease lapses while A keeps
+/// running, B takes over and restarts the task (running again, attempt 2),
+/// then A's attempt 1 finishes. A state-only check would let A write
+/// "running -> success" over B's live attempt.
+#[tokio::test]
+async fn a_zombie_scheduler_cannot_overwrite_the_new_owners_attempt() {
+    let env = Env::new();
+    let store = Stealable::new(env.store().clone());
+    let a = Scheduler::new(store.clone(), env.registry.clone(), "/logs")
+        .with_owner("a")
+        .with_lease_ttl(Duration::from_millis(200));
+    let dag = env.dag(&format!(
+        "name: aba\ndefaults: {{ retries: 1 }}\ntasks:\n{}",
+        task("t", &[], "sleep_ms: 600")
+    ));
+    let run_id = a.create_run(&dag).await.unwrap();
+    let zombie = tokio::spawn({
+        let run_id = run_id.clone();
+        async move { a.drive(&run_id).await }
+    });
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    store.fail_renewals(); // `a` carries on; its lease lapses at ~300ms.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let b = env.scheduler("b", TTL);
+    let heir = tokio::spawn({
+        let run_id = run_id.clone();
+        async move { b.drive(&run_id).await }
+    });
+
+    let zombie = zombie.await.unwrap();
+    assert!(
+        matches!(zombie, Err(SchedulerError::LeaseLost { .. })),
+        "the zombie's late write must be refused: {zombie:?}"
+    );
+    assert_eq!(heir.await.unwrap().unwrap(), RunState::Success);
+    // B's attempt 2 is the one on record.
+    assert_eq!(env.state_of(&run_id, "t").await, (TaskState::Success, 2));
+}
+
 #[tokio::test]
 async fn scheduled_run_ids_are_deterministic() {
     let env = Env::new();
@@ -220,10 +261,13 @@ fn schedulers_get_distinct_default_owners() {
 
 /// Delegates to a real store, but once `steal()` is called every lease
 /// request fails as if another scheduler (`thief`) had taken the run.
+/// With `fail_renewals()`, lease requests fail with a transient backend
+/// error instead: the scheduler keeps going, unaware its lease is lapsing.
 #[derive(Clone)]
 struct Stealable {
     inner: MemoryStore,
     stolen: Arc<AtomicBool>,
+    renewals_fail: Arc<AtomicBool>,
 }
 
 impl Stealable {
@@ -231,11 +275,16 @@ impl Stealable {
         Self {
             inner,
             stolen: Arc::new(AtomicBool::new(false)),
+            renewals_fail: Arc::new(AtomicBool::new(false)),
         }
     }
 
     fn steal(&self) {
         self.stolen.store(true, Ordering::SeqCst);
+    }
+
+    fn fail_renewals(&self) {
+        self.renewals_fail.store(true, Ordering::SeqCst);
     }
 }
 
@@ -261,15 +310,21 @@ impl MetadataStore for Stealable {
     ) -> Result<std::collections::BTreeMap<String, TaskInstance>, StoreError> {
         self.inner.task_instances(run_id).await
     }
-    async fn commit_batch(
+    async fn commit_batch_fenced(
         &self,
         run_id: &str,
+        fence: Option<&Fence>,
         writes: Vec<(TaskState, TaskInstance)>,
     ) -> Result<(), StoreError> {
-        self.inner.commit_batch(run_id, writes).await
+        self.inner.commit_batch_fenced(run_id, fence, writes).await
     }
-    async fn set_run_state(&self, run_id: &str, state: RunState) -> Result<RunRecord, StoreError> {
-        self.inner.set_run_state(run_id, state).await
+    async fn set_run_state_fenced(
+        &self,
+        run_id: &str,
+        fence: Option<&Fence>,
+        state: RunState,
+    ) -> Result<RunRecord, StoreError> {
+        self.inner.set_run_state_fenced(run_id, fence, state).await
     }
     async fn acquire_lease(
         &self,
@@ -277,6 +332,11 @@ impl MetadataStore for Stealable {
         owner: &str,
         ttl: Duration,
     ) -> Result<Lease, StoreError> {
+        if self.renewals_fail.load(Ordering::SeqCst) {
+            return Err(StoreError::backend(std::io::Error::other(
+                "connection reset",
+            )));
+        }
         if self.stolen.load(Ordering::SeqCst) {
             return Err(StoreError::LeaseHeld {
                 run: run_id.to_owned(),

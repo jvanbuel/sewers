@@ -74,8 +74,31 @@ impl TaskInstance {
 pub struct Lease {
     pub run_id: String,
     pub owner: String,
+    /// Fencing token: increases every time a different owner acquires the
+    /// run, unchanged by renewals. Writes carry it (see [`Fence`]) so a
+    /// scheduler that lost the run can no longer change it.
+    pub token: u64,
     /// By the store's clock; the lease must be renewed before this.
     pub expires_at: DateTime<Utc>,
+}
+
+impl Lease {
+    pub fn fence(&self) -> Fence {
+        Fence {
+            owner: self.owner.clone(),
+            token: self.token,
+        }
+    }
+}
+
+/// Proof of holding a run's lease, checked atomically with a write: the run's
+/// current lease must have this owner and token (it may have expired, as long
+/// as nobody took it over). Otherwise the write fails with
+/// [`StoreError::StaleLease`] and changes nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fence {
+    pub owner: String,
+    pub token: u64,
 }
 
 /// `now + ttl`, saturating instead of overflowing for absurd TTLs.
@@ -120,6 +143,14 @@ pub enum StoreError {
         run: String,
         owner: String,
         expires_at: DateTime<Utc>,
+    },
+    #[error(
+        "write to run `{run}` by `{owner}` with lease token {token} rejected: the lease has changed hands"
+    )]
+    StaleLease {
+        run: String,
+        owner: String,
+        token: u64,
     },
     #[error("corrupt record: {0}")]
     Corrupt(String),
@@ -172,20 +203,45 @@ pub trait MetadataStore: Clone + Send + Sync + 'static {
 
     /// Writes several task instances in one transaction. Each write names
     /// the state it expects to replace; on any mismatch
-    /// ([`StoreError::Conflict`]) or unknown task nothing is written.
-    fn commit_batch(
+    /// ([`StoreError::Conflict`]) or unknown task nothing is written. With a
+    /// `fence`, the run's lease must still be the fenced one
+    /// ([`StoreError::StaleLease`] otherwise), checked in the same
+    /// transaction.
+    fn commit_batch_fenced(
         &self,
         run_id: &str,
+        fence: Option<&Fence>,
         writes: Vec<(TaskState, TaskInstance)>,
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
     /// Sets a run's state (stamping `ended_at` for terminal states) and
-    /// keeps the active-run index in sync.
+    /// keeps the active-run index in sync; `fence` as for
+    /// [`MetadataStore::commit_batch_fenced`].
+    fn set_run_state_fenced(
+        &self,
+        run_id: &str,
+        fence: Option<&Fence>,
+        state: RunState,
+    ) -> impl Future<Output = Result<RunRecord, StoreError>> + Send;
+
+    /// [`MetadataStore::commit_batch_fenced`] without a lease check, for
+    /// tools and tests. Schedulers must use the fenced form.
+    fn commit_batch(
+        &self,
+        run_id: &str,
+        writes: Vec<(TaskState, TaskInstance)>,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        self.commit_batch_fenced(run_id, None, writes)
+    }
+
+    /// [`MetadataStore::set_run_state_fenced`] without a lease check.
     fn set_run_state(
         &self,
         run_id: &str,
         state: RunState,
-    ) -> impl Future<Output = Result<RunRecord, StoreError>> + Send;
+    ) -> impl Future<Output = Result<RunRecord, StoreError>> + Send {
+        self.set_run_state_fenced(run_id, None, state)
+    }
 
     /// Claims `run_id` for `owner` until `ttl` from now, by the store's own
     /// clock (so scheduler hosts' clocks don't have to agree). Succeeds when

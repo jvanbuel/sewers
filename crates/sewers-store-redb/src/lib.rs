@@ -14,7 +14,7 @@ use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, Tab
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sewers_core::{
-    DagSpec, Lease, MetadataStore, RunRecord, RunState, StoreError, TaskInstance, TaskState,
+    DagSpec, Fence, Lease, MetadataStore, RunRecord, RunState, StoreError, TaskInstance, TaskState,
     lease_expiry,
 };
 
@@ -32,7 +32,13 @@ const LEASES: TableDefinition<&str, &str> = TableDefinition::new("leases");
 #[derive(Serialize, Deserialize)]
 struct LeaseRow {
     owner: String,
+    /// Kept when the lease is released, so the next holder's token is higher.
+    #[serde(default)]
+    token: u64,
     expires_at: DateTime<Utc>,
+    /// Released rows are kept (for their token) but grant nothing.
+    #[serde(default)]
+    released: bool,
 }
 
 macro_rules! db {
@@ -47,6 +53,28 @@ fn de<T: DeserializeOwned>(raw: &str) -> Result<T, StoreError> {
 
 fn ser<T: Serialize + ?Sized>(value: &T) -> Result<String, StoreError> {
     serde_json::to_string(value).map_err(|e| StoreError::Corrupt(e.to_string()))
+}
+
+/// Fails unless `fence` matches the run's current, unreleased lease.
+fn check_fence(
+    txn: &redb::WriteTransaction,
+    run_id: &str,
+    fence: Option<&Fence>,
+) -> Result<(), StoreError> {
+    let Some(fence) = fence else { return Ok(()) };
+    let leases = db!(txn.open_table(LEASES))?;
+    let current = match db!(leases.get(run_id))? {
+        Some(raw) => Some(de::<LeaseRow>(raw.value())?),
+        None => None,
+    };
+    match current {
+        Some(l) if !l.released && l.owner == fence.owner && l.token == fence.token => Ok(()),
+        _ => Err(StoreError::StaleLease {
+            run: run_id.to_owned(),
+            owner: fence.owner.clone(),
+            token: fence.token,
+        }),
+    }
 }
 
 /// Cheaply cloneable handle to a redb metadata database.
@@ -125,19 +153,25 @@ impl MetadataStore for RedbStore {
         self.blocking(move |db| db.task_instances(&run_id)).await
     }
 
-    async fn commit_batch(
+    async fn commit_batch_fenced(
         &self,
         run_id: &str,
+        fence: Option<&Fence>,
         writes: Vec<(TaskState, TaskInstance)>,
     ) -> Result<(), StoreError> {
-        let run_id = run_id.to_owned();
-        self.blocking(move |db| db.commit_batch(&run_id, &writes))
+        let (run_id, fence) = (run_id.to_owned(), fence.cloned());
+        self.blocking(move |db| db.commit_batch(&run_id, fence.as_ref(), &writes))
             .await
     }
 
-    async fn set_run_state(&self, run_id: &str, state: RunState) -> Result<RunRecord, StoreError> {
-        let run_id = run_id.to_owned();
-        self.blocking(move |db| db.set_run_state(&run_id, state))
+    async fn set_run_state_fenced(
+        &self,
+        run_id: &str,
+        fence: Option<&Fence>,
+        state: RunState,
+    ) -> Result<RunRecord, StoreError> {
+        let (run_id, fence) = (run_id.to_owned(), fence.cloned());
+        self.blocking(move |db| db.set_run_state(&run_id, fence.as_ref(), state))
             .await
     }
     async fn acquire_lease(
@@ -244,7 +278,12 @@ impl Inner {
         Ok(out)
     }
 
-    fn set_run_state(&self, run_id: &str, state: RunState) -> Result<RunRecord, StoreError> {
+    fn set_run_state(
+        &self,
+        run_id: &str,
+        fence: Option<&Fence>,
+        state: RunState,
+    ) -> Result<RunRecord, StoreError> {
         let txn = db!(self.db.begin_write())?;
         let record = {
             let mut runs = db!(txn.open_table(RUNS))?;
@@ -252,6 +291,7 @@ impl Inner {
                 Some(raw) => de(raw.value())?,
                 None => return Err(StoreError::UnknownRun(run_id.to_owned())),
             };
+            check_fence(&txn, run_id, fence)?;
             record.state = state;
             record.ended_at = state.is_terminal().then(Utc::now);
             db!(runs.insert(run_id, ser(&record)?.as_str()))?;
@@ -291,6 +331,7 @@ impl Inner {
     fn commit_batch(
         &self,
         run_id: &str,
+        fence: Option<&Fence>,
         writes: &[(TaskState, TaskInstance)],
     ) -> Result<(), StoreError> {
         let txn = db!(self.db.begin_write())?;
@@ -298,6 +339,7 @@ impl Inner {
             if db!(db!(txn.open_table(RUNS))?.get(run_id))?.is_none() {
                 return Err(StoreError::UnknownRun(run_id.to_owned()));
             }
+            check_fence(&txn, run_id, fence)?;
             let mut tasks = db!(txn.open_table(TASKS))?;
             for (expected, ti) in writes {
                 let key = (run_id, ti.task_id.as_str());
@@ -338,24 +380,34 @@ impl Inner {
             }
             let mut leases = db!(txn.open_table(LEASES))?;
             let now = Utc::now();
-            if let Some(raw) = db!(leases.get(run_id))? {
-                let held: LeaseRow = de(raw.value())?;
-                if held.owner != owner && held.expires_at > now {
+            let previous = match db!(leases.get(run_id))? {
+                Some(raw) => Some(de::<LeaseRow>(raw.value())?),
+                None => None,
+            };
+            let token = match previous {
+                Some(held) if !held.released && held.owner != owner && held.expires_at > now => {
                     return Err(StoreError::LeaseHeld {
                         run: run_id.to_owned(),
                         owner: held.owner,
                         expires_at: held.expires_at,
                     });
                 }
-            }
+                // Renewal keeps the token; any other acquisition gets a new one.
+                Some(held) if !held.released && held.owner == owner => held.token,
+                Some(held) => held.token + 1,
+                None => 1,
+            };
             let row = LeaseRow {
                 owner: owner.to_owned(),
+                token,
                 expires_at: lease_expiry(now, ttl),
+                released: false,
             };
             db!(leases.insert(run_id, ser(&row)?.as_str()))?;
             Lease {
                 run_id: run_id.to_owned(),
                 owner: row.owner,
+                token: row.token,
                 expires_at: row.expires_at,
             }
         };
@@ -367,12 +419,17 @@ impl Inner {
         let txn = db!(self.db.begin_write())?;
         {
             let mut leases = db!(txn.open_table(LEASES))?;
-            let held_by_owner = match db!(leases.get(run_id))? {
-                Some(raw) => de::<LeaseRow>(raw.value())?.owner == owner,
-                None => false,
+            let held = match db!(leases.get(run_id))? {
+                Some(raw) => Some(de::<LeaseRow>(raw.value())?),
+                None => None,
             };
-            if held_by_owner {
-                db!(leases.remove(run_id))?;
+            if let Some(mut row) = held
+                && !row.released
+                && row.owner == owner
+            {
+                // Keep the row for its token, so the next holder's is higher.
+                row.released = true;
+                db!(leases.insert(run_id, ser(&row)?.as_str()))?;
             }
         }
         db!(txn.commit())

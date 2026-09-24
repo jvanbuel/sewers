@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use chrono::Utc;
 use sewers_core::{
-    Dag, MetadataStore, Readiness, RunState, RunnerRegistry, StoreError, TaskContext, TaskInstance,
-    TaskOutcome, TaskState, UpstreamCounts,
+    Dag, Fence, MetadataStore, Readiness, RunState, RunnerRegistry, StoreError, TaskContext,
+    TaskInstance, TaskOutcome, TaskState, UpstreamCounts,
 };
 use tokio::sync::mpsc;
 
@@ -191,7 +191,8 @@ impl<S: MetadataStore> Scheduler<S> {
         self.runners.check(&spec)?;
         let dag = Dag::from_spec(spec)?;
 
-        self.store
+        let lease = self
+            .store
             .acquire_lease(run_id, &self.owner, self.lease_ttl)
             .await
             .map_err(|e| match e {
@@ -206,7 +207,7 @@ impl<S: MetadataStore> Scheduler<S> {
                 },
                 e => e.into(),
             })?;
-        let result = self.drive_leased(run_id, dag).await;
+        let result = self.drive_leased(run_id, dag, lease.fence()).await;
         // A lost lease belongs to someone else now; anything else is ours to
         // give back so nobody has to wait out the TTL.
         if !matches!(result, Err(SchedulerError::LeaseLost { .. }))
@@ -217,7 +218,12 @@ impl<S: MetadataStore> Scheduler<S> {
         result
     }
 
-    async fn drive_leased(&self, run_id: &str, dag: Dag) -> Result<RunReport, SchedulerError> {
+    async fn drive_leased(
+        &self,
+        run_id: &str,
+        dag: Dag,
+        fence: Fence,
+    ) -> Result<RunReport, SchedulerError> {
         // The run may have finished between the first read and taking the
         // lease (another scheduler completed it).
         let record = self
@@ -232,7 +238,7 @@ impl<S: MetadataStore> Scheduler<S> {
             });
         }
         let instances = self.store.task_instances(run_id).await?;
-        let mut run = RunDriver::new(self.clone(), run_id.to_owned(), dag, instances)?;
+        let mut run = RunDriver::new(self.clone(), run_id.to_owned(), dag, fence, instances)?;
         run.recover()?;
         let state = run.event_loop().await?;
         Ok(RunReport {
@@ -278,6 +284,8 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
 struct RunDriver<S> {
     sched: Scheduler<S>,
     run_id: String,
+    /// Every write carries it, so none lands once the run changed hands.
+    fence: Fence,
     dag: Dag,
     /// Indexed by task position (`Dag::position`).
     instances: Vec<TaskInstance>,
@@ -305,6 +313,7 @@ impl<S: MetadataStore> RunDriver<S> {
         sched: Scheduler<S>,
         run_id: String,
         dag: Dag,
+        fence: Fence,
         mut persisted: BTreeMap<String, TaskInstance>,
     ) -> Result<Self, SchedulerError> {
         let instances = dag
@@ -337,6 +346,7 @@ impl<S: MetadataStore> RunDriver<S> {
         Ok(Self {
             sched,
             run_id,
+            fence,
             dag,
             instances,
             upstream,
@@ -420,6 +430,22 @@ impl<S: MetadataStore> RunDriver<S> {
         }
     }
 
+    fn lease_lost(&self, owner: &str) -> SchedulerError {
+        tracing::error!(run = %self.run_id, %owner, "lost the run lease; stopping");
+        SchedulerError::LeaseLost {
+            run: self.run_id.clone(),
+            owner: owner.to_owned(),
+        }
+    }
+
+    /// A write refused because the lease changed hands means we lost the run.
+    fn fenced_error(&self, e: StoreError) -> SchedulerError {
+        match e {
+            StoreError::StaleLease { .. } => self.lease_lost("another scheduler (write fenced)"),
+            e => e.into(),
+        }
+    }
+
     /// Extends our lease. Losing it to another scheduler ends the drive (and
     /// dropping the driver cancels in-flight attempts); a transient store
     /// error is retried on the next tick, well before the lease expires.
@@ -430,14 +456,10 @@ impl<S: MetadataStore> RunDriver<S> {
             .acquire_lease(&self.run_id, &sched.owner, sched.lease_ttl)
             .await
         {
-            Ok(_) => Ok(()),
-            Err(StoreError::LeaseHeld { owner, .. }) => {
-                tracing::error!(run = %self.run_id, %owner, "lost the run lease; stopping");
-                Err(SchedulerError::LeaseLost {
-                    run: self.run_id.clone(),
-                    owner,
-                })
-            }
+            Ok(lease) if lease.token == self.fence.token => Ok(()),
+            // Someone held the run in between, so our state may be stale.
+            Ok(_) => Err(self.lease_lost("another scheduler (in between)")),
+            Err(StoreError::LeaseHeld { owner, .. }) => Err(self.lease_lost(&owner)),
             Err(e) => {
                 tracing::warn!(run = %self.run_id, "lease renewal failed, will retry: {e}");
                 Ok(())
@@ -540,7 +562,11 @@ impl<S: MetadataStore> RunDriver<S> {
             .drain()
             .map(|(pos, persisted)| (persisted, self.instances[pos].clone()))
             .collect();
-        self.sched.store.commit_batch(&self.run_id, writes).await?;
+        self.sched
+            .store
+            .commit_batch_fenced(&self.run_id, Some(&self.fence), writes)
+            .await
+            .map_err(|e| self.fenced_error(e))?;
         self.stats.commits += 1;
         Ok(())
     }
@@ -634,7 +660,11 @@ impl<S: MetadataStore> RunDriver<S> {
         } else {
             RunState::Success
         };
-        self.sched.store.set_run_state(&self.run_id, state).await?;
+        self.sched
+            .store
+            .set_run_state_fenced(&self.run_id, Some(&self.fence), state)
+            .await
+            .map_err(|e| self.fenced_error(e))?;
         self.stats.commits += 1;
         tracing::info!(run = %self.run_id, %state, "run finished");
         Ok(state)

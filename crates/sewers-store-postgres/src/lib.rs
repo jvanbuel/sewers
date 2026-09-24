@@ -13,7 +13,7 @@ use chrono::{DateTime, SubsecRound, Utc};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sewers_core::{
-    DagSpec, Lease, MetadataStore, RunRecord, RunState, StoreError, TaskInstance, TaskState,
+    DagSpec, Fence, Lease, MetadataStore, RunRecord, RunState, StoreError, TaskInstance, TaskState,
 };
 use sqlx::postgres::{PgPoolOptions, PgRow};
 use sqlx::types::Json;
@@ -71,6 +71,29 @@ fn task_from_row(row: PgRow) -> Result<TaskInstance, StoreError> {
             .map_err(backend)?
             .map(Into::into),
     })
+}
+
+fn token_from_db(token: i64) -> Result<u64, StoreError> {
+    u64::try_from(token).map_err(|e| StoreError::Corrupt(e.to_string()))
+}
+
+/// Fails unless `fence` names the run's current lease holder and token.
+fn check_fence(
+    run_id: &str,
+    fence: Option<&Fence>,
+    lease_owner: Option<&str>,
+    lease_token: i64,
+) -> Result<(), StoreError> {
+    let Some(fence) = fence else { return Ok(()) };
+    if lease_owner == Some(fence.owner.as_str()) && token_from_db(lease_token)? == fence.token {
+        Ok(())
+    } else {
+        Err(StoreError::StaleLease {
+            run: run_id.to_owned(),
+            owner: fence.owner.clone(),
+            token: fence.token,
+        })
+    }
 }
 
 /// Cheaply cloneable handle to a Postgres-backed metadata store.
@@ -206,21 +229,26 @@ impl MetadataStore for PgStore {
         .collect()
     }
 
-    async fn commit_batch(
+    async fn commit_batch_fenced(
         &self,
         run_id: &str,
+        fence: Option<&Fence>,
         writes: Vec<(TaskState, TaskInstance)>,
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin().await.map_err(backend)?;
-        let run_exists: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM runs WHERE run_id = $1)")
-                .bind(run_id)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(backend)?;
-        if !run_exists {
+        // Locking the run row serialises this write against a concurrent
+        // lease takeover, so the fence check holds until commit.
+        let lease: Option<(Option<String>, i64)> = sqlx::query_as(
+            "SELECT lease_owner, lease_token FROM runs WHERE run_id = $1 FOR UPDATE",
+        )
+        .bind(run_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(backend)?;
+        let Some((lease_owner, lease_token)) = lease else {
             return Err(StoreError::UnknownRun(run_id.to_owned()));
-        }
+        };
+        check_fence(run_id, fence, lease_owner.as_deref(), lease_token)?;
         if writes.is_empty() {
             return Ok(());
         }
@@ -312,20 +340,37 @@ impl MetadataStore for PgStore {
         tx.commit().await.map_err(backend)
     }
 
-    async fn set_run_state(&self, run_id: &str, state: RunState) -> Result<RunRecord, StoreError> {
+    async fn set_run_state_fenced(
+        &self,
+        run_id: &str,
+        fence: Option<&Fence>,
+        state: RunState,
+    ) -> Result<RunRecord, StoreError> {
         let ended_at = state.is_terminal().then(|| micros(Utc::now()));
-        sqlx::query(sqlx::AssertSqlSafe(format!(
+        let mut tx = self.pool.begin().await.map_err(backend)?;
+        let lease: Option<(Option<String>, i64)> = sqlx::query_as(
+            "SELECT lease_owner, lease_token FROM runs WHERE run_id = $1 FOR UPDATE",
+        )
+        .bind(run_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(backend)?;
+        let Some((lease_owner, lease_token)) = lease else {
+            return Err(StoreError::UnknownRun(run_id.to_owned()));
+        };
+        check_fence(run_id, fence, lease_owner.as_deref(), lease_token)?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE runs SET state = $2, ended_at = $3 WHERE run_id = $1 RETURNING {RUN_COLUMNS}"
         )))
         .bind(run_id)
         .bind(enum_name(state))
         .bind(ended_at)
-        .fetch_optional(&self.pool)
+        .fetch_one(&mut *tx)
         .await
-        .map_err(backend)?
-        .map(run_from_row)
-        .transpose()?
-        .ok_or_else(|| StoreError::UnknownRun(run_id.to_owned()))
+        .map_err(backend)?;
+        let record = run_from_row(row)?;
+        tx.commit().await.map_err(backend)?;
+        Ok(record)
     }
     async fn acquire_lease(
         &self,
@@ -339,13 +384,17 @@ impl MetadataStore for PgStore {
         for _ in 0..3 {
             // Expiry is computed and compared with the server's clock, so
             // the schedulers' own clocks never have to agree.
-            let expires_at: Option<DateTime<Utc>> = sqlx::query_scalar(
+            // Renewal (same owner) keeps the token; any other acquisition,
+            // including after a release, bumps it. SET sees the old row.
+            let acquired: Option<(i64, DateTime<Utc>)> = sqlx::query_as(
                 "UPDATE runs
-                 SET lease_owner = $2,
+                 SET lease_token = CASE WHEN lease_owner = $2 THEN lease_token
+                                        ELSE lease_token + 1 END,
+                     lease_owner = $2,
                      lease_expires_at = now() + $3::bigint * interval '1 microsecond'
                  WHERE run_id = $1
                    AND (lease_owner IS NULL OR lease_owner = $2 OR lease_expires_at <= now())
-                 RETURNING lease_expires_at",
+                 RETURNING lease_token, lease_expires_at",
             )
             .bind(run_id)
             .bind(owner)
@@ -353,10 +402,11 @@ impl MetadataStore for PgStore {
             .fetch_optional(&self.pool)
             .await
             .map_err(backend)?;
-            if let Some(expires_at) = expires_at {
+            if let Some((token, expires_at)) = acquired {
                 return Ok(Lease {
                     run_id: run_id.to_owned(),
                     owner: owner.to_owned(),
+                    token: token_from_db(token)?,
                     expires_at,
                 });
             }

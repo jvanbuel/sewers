@@ -182,8 +182,13 @@ With PostgreSQL (`--db postgres://…`) any number of `sewers serve` / `run` /
   (`<dag>__<YYYYMMDDTHHMMSSZ>`), so a tick creates one run whichever daemon
   fires first, and the one-active-run-per-DAG rule is checked against the
   database.
-- **Losing a lease** (e.g. a long pause) makes a scheduler stop driving the
-  run and cancel its in-flight attempts.
+- **Fencing.** Each lease has a token that increases whenever the run
+  changes hands; every write a scheduler makes carries it and is refused
+  once the lease has moved on. A scheduler that was cut off or paused
+  therefore cannot overwrite the new owner's work, even if a task happens
+  to be back in the state it expects.
+- **Losing a lease** (detected on renewal or on a refused write) makes a
+  scheduler stop driving the run and cancel its in-flight attempts.
 
 ### `serve`
 
@@ -242,7 +247,7 @@ to `run()` for each attempt. A store implementation should pass
   run per DAG under `serve`.
 - After a `kill -9` of the scheduler itself, task processes that were
   running are not killed (timeouts and Ctrl-C do kill the whole process group).
-- Fencing tokens for leases. A scheduler that loses its lease stops and
-  cancels its attempts, and stale writes are rejected by `commit_batch`'s
-  expected-state check, but an attempt that was already running when its
-  scheduler died can run again: tasks run at least once.
+- Exactly-once task execution. Writes are fenced (see above), so a
+  scheduler that lost a run can't change it any more, but an attempt that
+  was already running when its scheduler died or stalled may overlap with
+  the retry started by the new owner: tasks run at least once.

@@ -17,7 +17,7 @@ use std::time::Duration;
 use crate::dag::{Dag, DagSpec};
 use crate::runner::RunnerRegistry;
 use crate::state::{RunState, TaskState};
-use crate::store::{MetadataStore, RunRecord, StoreError, TaskInstance, dag_hash};
+use crate::store::{Fence, MetadataStore, RunRecord, StoreError, TaskInstance, dag_hash};
 
 /// Runs every conformance case, each against a fresh store from `fresh`.
 pub async fn run_all<S, F, Fut>(mut fresh: F)
@@ -39,6 +39,8 @@ where
     expired_leases_can_be_taken_over(fresh().await).await;
     released_leases_are_free(fresh().await).await;
     leases_need_a_known_run(fresh().await).await;
+    fencing_tokens_increase_on_takeover_only(fresh().await).await;
+    fenced_writes_need_the_current_lease(fresh().await).await;
 }
 
 /// A two-task DAG (`a` -> `b`) of `empty` tasks named `name`.
@@ -316,4 +318,126 @@ async fn leases_need_a_known_run(store: impl MetadataStore) {
         matches!(err, StoreError::UnknownRun(ref id) if id == "nope"),
         "{err}"
     );
+}
+
+async fn fencing_tokens_increase_on_takeover_only(store: impl MetadataStore) {
+    store.create_run("r1", &two_task_dag("one")).await.unwrap();
+    let a = store.acquire_lease("r1", "a", LONG).await.unwrap();
+    let renewed = store.acquire_lease("r1", "a", LONG).await.unwrap();
+    assert_eq!(renewed.token, a.token, "renewal keeps the token");
+    store.release_lease("r1", "a").await.unwrap();
+    let b = store.acquire_lease("r1", "b", LONG).await.unwrap();
+    assert!(
+        b.token > a.token,
+        "takeover after release: {} vs {}",
+        b.token,
+        a.token
+    );
+
+    store.create_run("r2", &two_task_dag("one")).await.unwrap();
+    let x = store
+        .acquire_lease("r2", "x", Duration::from_millis(200))
+        .await
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    let y = store.acquire_lease("r2", "y", LONG).await.unwrap();
+    assert!(
+        y.token > x.token,
+        "takeover after expiry: {} vs {}",
+        y.token,
+        x.token
+    );
+}
+
+async fn fenced_writes_need_the_current_lease(store: impl MetadataStore) {
+    store.create_run("r1", &two_task_dag("one")).await.unwrap();
+    let a = store
+        .acquire_lease("r1", "a", Duration::from_millis(200))
+        .await
+        .unwrap();
+    store
+        .commit_batch_fenced(
+            "r1",
+            Some(&a.fence()),
+            vec![(TaskState::Pending, with_state("a", TaskState::Queued, 0))],
+        )
+        .await
+        .unwrap();
+    // Expired but not taken over: the holder may still write.
+    std::thread::sleep(Duration::from_millis(400));
+    store
+        .commit_batch_fenced(
+            "r1",
+            Some(&a.fence()),
+            vec![(TaskState::Queued, with_state("a", TaskState::Running, 1))],
+        )
+        .await
+        .unwrap();
+
+    // Taken over: the old holder's writes are rejected and change nothing,
+    // even though the task is still in the state it expects.
+    let b = store.acquire_lease("r1", "b", LONG).await.unwrap();
+    let err = store
+        .commit_batch_fenced(
+            "r1",
+            Some(&a.fence()),
+            vec![(TaskState::Running, with_state("a", TaskState::Success, 1))],
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, StoreError::StaleLease { ref owner, token, .. } if owner == "a" && token == a.token),
+        "{err}"
+    );
+    let err = store
+        .set_run_state_fenced("r1", Some(&a.fence()), RunState::Success)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::StaleLease { .. }), "{err}");
+    assert_eq!(
+        store.task_instances("r1").await.unwrap()["a"].state,
+        TaskState::Running
+    );
+    assert_eq!(
+        store.get_run("r1").await.unwrap().unwrap().state,
+        RunState::Running
+    );
+
+    // The new holder writes normally.
+    store
+        .commit_batch_fenced(
+            "r1",
+            Some(&b.fence()),
+            vec![(TaskState::Running, with_state("a", TaskState::Success, 1))],
+        )
+        .await
+        .unwrap();
+    store
+        .set_run_state_fenced("r1", Some(&b.fence()), RunState::Success)
+        .await
+        .unwrap();
+
+    // A released lease fences out its last holder too, and a run that was
+    // never leased accepts no fenced writes.
+    store.create_run("r2", &two_task_dag("one")).await.unwrap();
+    let c = store.acquire_lease("r2", "c", LONG).await.unwrap();
+    store.release_lease("r2", "c").await.unwrap();
+    let pending_to_queued = || vec![(TaskState::Pending, with_state("a", TaskState::Queued, 0))];
+    assert!(matches!(
+        store
+            .commit_batch_fenced("r2", Some(&c.fence()), pending_to_queued())
+            .await,
+        Err(StoreError::StaleLease { .. })
+    ));
+    store.create_run("r3", &two_task_dag("one")).await.unwrap();
+    let never = Fence {
+        owner: "z".into(),
+        token: 0,
+    };
+    assert!(matches!(
+        store
+            .commit_batch_fenced("r3", Some(&never), pending_to_queued())
+            .await,
+        Err(StoreError::StaleLease { .. })
+    ));
 }

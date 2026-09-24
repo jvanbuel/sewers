@@ -7,7 +7,9 @@ use chrono::Utc;
 
 use crate::dag::DagSpec;
 use crate::state::{RunState, TaskState};
-use crate::store::{Lease, MetadataStore, RunRecord, StoreError, TaskInstance, lease_expiry};
+use crate::store::{
+    Fence, Lease, MetadataStore, RunRecord, StoreError, TaskInstance, lease_expiry,
+};
 
 /// Non-durable [`MetadataStore`]; clones share the same data.
 #[derive(Clone, Default)]
@@ -22,6 +24,22 @@ struct Inner {
     dags: HashMap<String, DagSpec>,
     active: BTreeSet<String>,
     leases: HashMap<String, Lease>,
+    /// Last fencing token handed out per run; survives release.
+    last_token: HashMap<String, u64>,
+}
+
+impl Inner {
+    fn check_fence(&self, run_id: &str, fence: Option<&Fence>) -> Result<(), StoreError> {
+        let Some(fence) = fence else { return Ok(()) };
+        match self.leases.get(run_id) {
+            Some(l) if l.owner == fence.owner && l.token == fence.token => Ok(()),
+            _ => Err(StoreError::StaleLease {
+                run: run_id.to_owned(),
+                owner: fence.owner.clone(),
+                token: fence.token,
+            }),
+        }
+    }
 }
 
 impl MemoryStore {
@@ -93,12 +111,17 @@ impl MetadataStore for MemoryStore {
         Ok(self.lock().tasks.get(run_id).cloned().unwrap_or_default())
     }
 
-    async fn commit_batch(
+    async fn commit_batch_fenced(
         &self,
         run_id: &str,
+        fence: Option<&Fence>,
         writes: Vec<(TaskState, TaskInstance)>,
     ) -> Result<(), StoreError> {
         let mut db = self.lock();
+        if !db.runs.contains_key(run_id) {
+            return Err(StoreError::UnknownRun(run_id.to_owned()));
+        }
+        db.check_fence(run_id, fence)?;
         let unknown = |task: &str| StoreError::UnknownTask {
             run: run_id.to_owned(),
             task: task.to_owned(),
@@ -128,8 +151,17 @@ impl MetadataStore for MemoryStore {
         Ok(())
     }
 
-    async fn set_run_state(&self, run_id: &str, state: RunState) -> Result<RunRecord, StoreError> {
+    async fn set_run_state_fenced(
+        &self,
+        run_id: &str,
+        fence: Option<&Fence>,
+        state: RunState,
+    ) -> Result<RunRecord, StoreError> {
         let mut db = self.lock();
+        if !db.runs.contains_key(run_id) {
+            return Err(StoreError::UnknownRun(run_id.to_owned()));
+        }
+        db.check_fence(run_id, fence)?;
         let run = db
             .runs
             .get_mut(run_id)
@@ -165,9 +197,16 @@ impl MetadataStore for MemoryStore {
                 expires_at: held.expires_at,
             });
         }
+        // Renewal keeps the token; any other acquisition gets a new one.
+        let token = match db.leases.get(run_id) {
+            Some(held) if held.owner == owner => held.token,
+            _ => db.last_token.get(run_id).copied().unwrap_or(0) + 1,
+        };
+        db.last_token.insert(run_id.to_owned(), token);
         let lease = Lease {
             run_id: run_id.to_owned(),
             owner: owner.to_owned(),
+            token,
             expires_at: lease_expiry(now, ttl),
         };
         db.leases.insert(run_id.to_owned(), lease.clone());

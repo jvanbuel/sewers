@@ -95,15 +95,24 @@ Time is subtler than it looks, and it's where newcomers get tripped up most.
   processes the same data.
 - **Data interval**: the slice of time a run covers, e.g. a daily run
   covering `[2026-09-24, 2026-09-25)`. Airflow runs a daily job *at the end*
-  of its interval, when the data is complete. sewers' partitioned-asset
-  plan (phase 5) uses exactly this model.
+  of its interval, when the data is complete. sewers' time partitions use
+  exactly this model: `schedule: partitions` queues the run for a window
+  when the window closes, and the task sees it as `SEWERS_PARTITION_START`
+  and `SEWERS_PARTITION_END` (`crates/sewers-core/src/partition.rs`).
 - **Catchup**: after downtime, should the missed schedule ticks run? For a
-  data pipeline, usually yes; for "send the morning email", no. sewers
-  doesn't catch up yet (see `crates/sewers-scheduler/src/daemon.rs`).
+  data pipeline, usually yes; for "send the morning email", no. In sewers,
+  cron ticks are never caught up, but a partitioned DAG with `catchup:
+  true` gets a run for every window that closed while no scheduler was
+  running (`queue_closed_partitions` in
+  `crates/sewers-scheduler/src/daemon.rs`). Partitions make this
+  well-defined: a missed *window* is a concrete slice of data that nobody
+  built, while a missed *tick* is just a moment that passed.
 - **Backfill**: deliberately running a DAG for past logical dates, e.g.
   after adding a new pipeline, or to fix bad data. Needs idempotent tasks
   (section 6) and concurrency limits so a year's backfill doesn't flatten
-  your warehouse (`max_active_runs`).
+  your warehouse (`max_active_runs`). `sewers backfill --from --to
+  [--missing-only]` queues one run per partition; with `--missing-only` it
+  skips partitions whose outputs were already *materialized* (built).
 - **Clock skew**: machines disagree about the time. sewers judges lease
   expiry by the *database's* clock (Postgres `now()`) for this reason.
 
@@ -240,6 +249,8 @@ workflow is*.
 1. **Task-centric DAGs** (Airflow, Luigi, Argo, sewers today): you declare
    tasks and their order; the orchestrator runs them on a schedule. Easy
    to understand. But the thing you care about, the *data*, is implicit.
+   (sewers is now in between: tasks declare `outputs`, and runs can be
+   partitioned.)
 2. **Asset-centric / data-aware** (Dagster's software-defined assets,
    Airflow's assets (called datasets before Airflow 3), dbt models): you
    declare the data products (tables, files, models) and how each is
@@ -247,7 +258,8 @@ workflow is*.
    assets are **stale**, and can trigger downstream work when upstream data
    changes instead of on a clock. **Partitions** (one piece per day,
    region, …) make backfills and incremental updates first-class.
-   sewers' phases 5–6 go here.
+   sewers' phase 5 (partitions and materializations) and phase 6 (asset
+   triggers) go here.
 3. **Durable execution** (Temporal, Restate, AWS Step Functions, Azure
    Durable Functions): you write ordinary code (loops, ifs, sleeps of a
    month) and the engine makes it survive crashes, by recording every
@@ -262,6 +274,24 @@ workflow is*.
    the desired state; controllers keep nudging reality towards it. Dagster's
    *declarative automation* brings this idea to data assets: "keep this
    asset fresh", and the orchestrator works out when to run.
+
+**Four levels within data orchestration.** Paradigms 1, 2 and 5 are easy
+to confuse, because each builds on the one before:
+
+| | What starts a run | What the scheduler knows |
+| --- | --- | --- |
+| Time-based (classic Airflow) | the clock | "the job ran for this date" |
+| Partitioned assets (sewers phase 5) | the clock, per partition window | "this slice of this data exists, built by this run" |
+| Asset-triggered (sewers phase 6, Airflow assets) | an upstream materialization | the above, plus lineage |
+| Declarative (Dagster's automation) | the gap between desired and actual state | the above, plus a freshness goal |
+
+Partitions alone don't change *what starts a run*: a partitioned daily DAG
+still runs because a day ended. What they change is what the scheduler
+*records*: materializations, so it knows which slices of which data exist
+(`Materialization` in `crates/sewers-core/src/store.rs`). That record is
+what makes the next two levels precise: without it, "orders changed"
+can only mean "rerun everything downstream"; with it, it means "rebuild
+2026-09-23".
 
 **Code vs configuration.** Airflow DAGs are Python programs, which is
 flexible, but then the scheduler must *execute user code* to find out what

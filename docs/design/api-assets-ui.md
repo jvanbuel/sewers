@@ -1,7 +1,7 @@
 # Proposal: REST API, partitioned assets and a web UI
 
-Status: **phases 1–4 implemented** (see the "as implemented" sections at
-the end); phases 5–8 proposed. Written against `main` at `3c94a0a`.
+Status: **phases 1–5 implemented** (see the "as implemented" sections at
+the end); phases 6–8 proposed. Written against `main` at `3c94a0a`.
 
 Decisions already taken:
 
@@ -611,3 +611,44 @@ embedding and end-to-end commit after it. Differences from the proposal:
   out in DFS order).
 - The Docker image builds the UI in a Node stage; `cargo build` without it
   embeds a placeholder page rather than failing.
+
+## Phase 5 as implemented
+
+Commits `7487d1e` (model), `dabcb60` (stores) and `2783f94` (scheduling,
+CLI). Differences from the proposal:
+
+- **Partition YAML**: `cron` is `{ cron: { schedule, start } }` (a map per
+  kind, like the others), and keys have one fixed spelling per kind
+  (`2026-09-23`, `2026-09-23T14`, `2026-09-23T06:00:00`) instead of a
+  `format:` option, so a key always names one window. Daily partitions
+  start at midnight and hourly ones on the hour.
+- **Schedules**: time-partitioned DAGs can't have a cron `schedule` (a tick
+  wouldn't say which window it is for). A statically partitioned DAG can,
+  and each tick queues a run per key (`<dag>__<tick>__<key>`).
+  `schedule: partitions` runs are `<dag>__<key>` and are never skipped for
+  being busy; they queue.
+- **Catch-up** walks back from the newest closed window until it finds a
+  window whose scheduled run exists (or the first window), at start and on
+  every tick, so windows missed while paused are filled in too. A first
+  start with an old `start:` creates every window since, like Airflow.
+- **Materializations** go through `commit_tasks(run, fence, writes,
+  materialized)`, with `commit_batch_fenced` as a default method over it.
+  The scheduler, not the store, knows a task's outputs; the store checks
+  that each materialization's task succeeds in the same batch. Records
+  carry the DAG name. There is no `AssetRecord` or `partition_status` yet:
+  `materializations(query)` and `latest_materializations(asset, keys)`
+  cover backfills; asset pages (phase 7) and staleness (phase 6) will add
+  what they need.
+- **Registration checks**: only "one producing DAG per asset", in
+  `register_dag` (`AssetProducedElsewhere`). The partition-compatibility
+  checks belong to asset triggers (phase 6). A DAG that is deleted keeps
+  its registration, and so its assets, until the registry can forget DAGs.
+- **Backfills** have no record of their own: `RunTrigger::Backfill { id }`
+  tags their runs, and progress is those runs. The CLI queues them
+  (registering the DAG first); a `serve` starts them. `--missing-only`
+  compares against materializations of every output.
+- `sewers validate` is still per file; external assets (`assets:` files)
+  and `POST /assets/{key}/materializations` come with asset triggers.
+- The API streams `materialized` change events; runs show `trigger:
+  backfill`. No new endpoints yet.
+

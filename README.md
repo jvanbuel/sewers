@@ -185,12 +185,65 @@ and `SEWERS_LOGICAL_TIME` (see [Deployment and task
 semantics](#deployment-and-task-semantics)). Combined stdout/stderr of each attempt goes to
 `<logs>/<run_id>/<task_id>/attempt-<n>.log`.
 
+## Partitions and assets
+
+A task can declare the **assets** it writes (`outputs: [lake/orders]`), and
+a DAG can be **partitioned**: split into slices that are built and tracked
+one at a time, one run per slice. When a task succeeds, sewers records a
+*materialization*: "partition `2026-09-23` of `lake/orders` was written by
+this run, task and attempt", in the same transaction as the task's success.
+See [`examples/partitions/orders.yaml`](examples/partitions/orders.yaml).
+
+```yaml
+name: orders_daily
+partitions: { daily: { start: 2026-09-01 } }   # keys like 2026-09-23
+schedule: partitions         # a run per day, queued when the day is over
+catchup: true                # also queue days missed while no scheduler ran
+max_active_runs: 3
+tasks:
+  - id: load
+    outputs: [lake/orders]   # materialized for the run's partition on success
+    run: { type: process, command: [./load.sh] }
+```
+
+| `partitions:` | Keys | Window |
+| --- | --- | --- |
+| `{ daily: { start: 2026-01-01 } }` | `2026-09-23` | that UTC day |
+| `{ hourly: { start: 2026-01-01T00 } }` | `2026-09-23T14` | that hour |
+| `{ cron: { schedule: "0 */6 * * *", start: 2026-01-01 } }` | `2026-09-23T06:00:00` | until the next cron time |
+| `{ static: [eu, us, apac] }` | `eu` | none |
+
+- **Tasks see their partition**: `SEWERS_PARTITION`, and for time
+  partitions `SEWERS_PARTITION_START` and `SEWERS_PARTITION_END` (the window
+  `[start, end)`; `SEWERS_LOGICAL_TIME` is its start). Overwrite that slice
+  rather than appending to it, so reruns are harmless.
+- **Scheduling**: `schedule: partitions` queues a run (`<dag>__<key>`) for
+  each window as it closes. Unlike cron ticks, a window is never dropped
+  because the DAG is busy: its run waits for a slot. With `catchup: true`,
+  windows that closed while no scheduler ran, or while the DAG was paused,
+  are queued too (back to the newest one that has its run, or the first).
+  A DAG with static partitions can have a cron `schedule`: each tick queues
+  a run per key.
+- **Backfills**: `sewers backfill dag.yaml --from 2026-09-01 --to
+  2026-09-30` queues a run per partition (all keys for static partitions),
+  skipping partitions that already have a queued or running run, and with
+  `--missing-only` those every output has been materialized for. `serve`
+  starts them, `max_active_runs` at a time.
+- **One producer per asset**: two DAGs can't write the same asset. A DAG
+  whose output another registered DAG writes is refused when it's
+  registered; `serve` logs it and serves the rest.
+
+Asset-triggered runs (run `revenue` when `orders` has a new partition) and
+staleness are next; see `docs/design/api-assets-ui.md`.
+
 ## Usage
 
 ```sh
 cargo run -p sewers -- validate examples/etl/etl.yaml   # check + print execution order
 cargo run -p sewers -- graph examples/etl/etl.yaml | dot -Tsvg > etl.svg
 cargo run -p sewers -- run examples/etl/etl.yaml        # create a run and execute it
+cargo run -p sewers -- run examples/partitions/orders.yaml --partition 2026-09-23
+cargo run -p sewers -- backfill examples/partitions/orders.yaml --from 2026-09-01 --to 2026-09-07
 cargo run -p sewers -- status                           # list runs
 cargo run -p sewers -- status <run_id>                  # task instances of one run
 cargo run -p sewers -- resume <run_id>                  # continue after a crash / Ctrl-C
@@ -227,10 +280,11 @@ With PostgreSQL (`--db postgres://…`) any number of `sewers serve` / `run` /
 fire time, a run finishing, or Ctrl-C. It registers the DAGs it serves in
 the database (other processes can then list, pause and queue runs of
 them), and starts queued runs while a DAG has fewer than `max_active_runs`
-running; a paused DAG neither fires nor starts queued runs. A tick that
-lands while the DAG already has `max_active_runs` unfinished runs is
-skipped and logged, and ticks missed while no daemon was up are not caught
-up. On start it resumes every unfinished run in the database. On Ctrl-C, in-flight runs stop
+running; a paused DAG neither fires nor starts queued runs. A cron tick
+that lands while the DAG already has `max_active_runs` unfinished runs is
+skipped and logged, and cron ticks missed while no daemon was up are not
+caught up (partition windows are different; see [Partitions and
+assets](#partitions-and-assets)). On start it resumes every unfinished run in the database. On Ctrl-C, in-flight runs stop
 where they are (process tasks' process groups are killed) and are resumed by
 the next `serve` or `resume`.
 
@@ -290,6 +344,7 @@ business. Two variables make that easy:
 | `SEWERS_LOGICAL_TIME` | The point in time the run is for (RFC 3339, UTC): its schedule tick, or its creation time for manual runs. Identical for every attempt, so a rerun processes the same data slice. |
 | `SEWERS_TRY_NUMBER` | Increases with every attempt of a task, whichever scheduler starts it. A scheduler that lost the run can no longer start attempts. |
 | `SEWERS_RUN_ID`, `SEWERS_TASK_ID` | Which run and task this attempt belongs to. |
+| `SEWERS_PARTITION`, `SEWERS_PARTITION_START`, `SEWERS_PARTITION_END` | For partitioned runs: the partition key, and for time partitions its window. |
 
 So:
 
@@ -354,10 +409,11 @@ to `run()` for each attempt. A store implementation should pass
 
 ## Not yet implemented
 
-- Backfill/catch-up of missed schedule ticks.
-- Write endpoints in the API and actions in the UI (triggering, pausing,
-  clearing, cancelling: the store supports them), and asset-aware
-  scheduling; see `docs/design/api-assets-ui.md`.
+- Catch-up of missed *cron* ticks (partitioned DAGs have `catchup`).
+- Asset-triggered runs, staleness and assets written outside sewers;
+  write endpoints in the API and actions in the UI (triggering, pausing,
+  clearing, cancelling, backfilling: the store supports them); asset
+  pages. See `docs/design/api-assets-ui.md`.
 - Killing task processes that escape their process group (`setsid`) on a
   *timeout*; on scheduler death the service's control group or container
   covers them (see "No orphaned task processes").

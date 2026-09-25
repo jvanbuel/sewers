@@ -580,3 +580,31 @@ fn validate_reports_partitions_and_outputs() {
     assert!(text.contains("partitions: daily from 2026-01-01"), "{text}");
     assert!(text.contains("t  -> lake/x"), "{text}");
 }
+
+// The examples use both runners.
+#[cfg(all(feature = "process", feature = "wasm"))]
+#[test]
+fn example_dags_are_valid() {
+    let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let mut checked = 0;
+    for dir in std::fs::read_dir(&examples).unwrap() {
+        for file in std::fs::read_dir(dir.unwrap().path()).unwrap() {
+            let path = file.unwrap().path();
+            if path.extension().is_some_and(|e| e == "yaml") {
+                let out = sewers(examples.as_path())
+                    .arg("validate")
+                    .arg(&path)
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "{}: {}",
+                    path.display(),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked >= 3, "only {checked} examples found");
+}

@@ -1,0 +1,28 @@
+# A daily-partitioned DAG: one run per UTC day, created when the day ends.
+# Each run knows its day (SEWERS_PARTITION, SEWERS_PARTITION_START/_END) and,
+# when `load` succeeds, records that it wrote that day of `lake/orders`.
+#
+#   sewers run examples/partitions/orders.yaml --partition 2026-09-23
+#   sewers backfill examples/partitions/orders.yaml --from 2026-09-01 --to 2026-09-07 --missing-only
+name: orders_daily
+description: Loads each day's orders into lake/orders, one partition per day.
+partitions: { daily: { start: 2026-09-01 } }
+schedule: partitions     # a run per day, queued when the day is over
+catchup: false           # true: also queue days that ended while no scheduler ran
+max_active_runs: 3       # backfilled days run three at a time
+defaults:
+  retries: 1
+
+tasks:
+  - id: extract
+    run:
+      type: process
+      command: [sh, -c, 'echo "extracting orders from $SEWERS_PARTITION_START to $SEWERS_PARTITION_END"']
+
+  - id: load
+    depends_on: [extract]
+    outputs: [lake/orders]
+    run:
+      type: process
+      # Idempotent: overwrite the day, don't append to it.
+      command: [sh, -c, 'echo "overwriting partition $SEWERS_PARTITION of lake/orders"']

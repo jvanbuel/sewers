@@ -59,6 +59,10 @@ Tests:
 - Unit tests live next to the code (`#[cfg(test)] mod tests`).
 - Every `MetadataStore` impl runs `sewers_core::conformance::run_all`.
 - Run-loop and daemon behaviour: `crates/sewers-scheduler/tests/`, on
-  `MemoryStore` with the scripted `FakeRunner` in `tests/common`.
+  `MemoryStore` with the scripted `FakeRunner` in `tests/common`
+  (partitioned runs and backfills in `partitions.rs`, partition schedules
+  and catch-up in `partition_schedule.rs`).
+- Asset conformance cases (materializations, one producer per asset):
+  `crates/sewers-core/src/conformance/assets.rs`, run by `run_all`.
 - Real processes, Wasm and redb together: `crates/sewers/tests/end_to_end.rs`;
   the CLI binary: `crates/sewers/tests/cli.rs`.

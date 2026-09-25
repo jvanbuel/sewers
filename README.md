@@ -232,6 +232,20 @@ HttpOnly session cookie (signed, 12 hours, invalidated when the token
 changes). `--no-auth` is only accepted on loopback addresses. Behind a
 proxy that serves plain HTTP to users, pass `--insecure-cookies`.
 
+### Task logs
+
+Runners write each attempt's output to
+`<logs>/<run>/<task>/attempt-<n>.log` on the scheduler's host.
+`serve --listen` serves those directly. For an API elsewhere, give every
+scheduler and the API a shared `--log-store` (env `SEWERS_LOG_STORE`):
+`s3://bucket/prefix`, `gs://…`, `az://…` (credentials from the usual
+environment variables) or `file:///mounted/dir`. Schedulers then copy each
+attempt's log there every 5 seconds while it runs, and completely before its
+outcome is recorded, so a finished task's log is always complete.
+`GET /api/v1/runs/{run}/tasks/{task}/attempts/{try}/log?offset=` returns
+it as text (`X-Log-Next-Offset`, `X-Log-Complete`); `&follow=true` streams
+it as Server-Sent Events until the attempt ends.
+
 ## Deployment and task semantics
 
 ### Tasks run at least once
@@ -287,6 +301,7 @@ storage backend or runner (enforced by `scripts/check-layering.sh`).
 | `sewers-runner-process` | `type: process` |
 | `sewers-runner-wasm` | `type: wasm` (wasmtime) |
 | `sewers-api` | REST API (axum, OpenAPI via utoipa) over any `MetadataStore` |
+| `sewers-logs` | Log stores: local attempt files, object stores (S3, GCS, Azure, `file://`) |
 | `sewers` | Re-exports, `default_runners()`, and the `sewers` CLI |
 
 ### Embedding and extending
@@ -311,8 +326,8 @@ to `run()` for each attempt. A store implementation should pass
 
 - Backfill/catch-up of missed schedule ticks.
 - Write endpoints in the API (triggering, pausing, clearing, cancelling:
-  the store supports them), task logs over the API, the web UI, and
-  asset-aware scheduling; see `docs/design/api-assets-ui.md`.
+  the store supports them), the web UI, and asset-aware scheduling; see
+  `docs/design/api-assets-ui.md`.
 - Killing task processes that escape their process group (`setsid`) on a
   *timeout*; on scheduler death the service's control group or container
   covers them (see "No orphaned task processes").

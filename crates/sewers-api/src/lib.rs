@@ -13,6 +13,7 @@ mod auth;
 pub mod dto;
 mod error;
 mod events;
+mod logs;
 mod routes;
 mod store;
 
@@ -42,6 +43,9 @@ pub struct ApiConfig {
     /// Mark session cookies `Secure` (HTTPS only). On by default; turn off
     /// only for plain-HTTP setups other than localhost.
     pub secure_cookies: bool,
+    /// Where attempt logs are read from; without one the log endpoints
+    /// answer 501.
+    pub logs: Option<Arc<dyn sewers_core::LogStore>>,
 }
 
 impl ApiConfig {
@@ -50,7 +54,13 @@ impl ApiConfig {
             auth,
             authorizer: Arc::new(AllowAll),
             secure_cookies: true,
+            logs: None,
         }
+    }
+
+    pub fn with_logs(mut self, logs: Arc<dyn sewers_core::LogStore>) -> Self {
+        self.logs = Some(logs);
+        self
     }
 }
 
@@ -100,7 +110,8 @@ fn api_routes() -> (OpenApiRouter<AppState>, OpenApiRouter<AppState>) {
         .routes(routes!(routes::list_runs))
         .routes(routes!(routes::get_run))
         .routes(routes!(routes::get_run_tasks))
-        .routes(routes!(events::events));
+        .routes(routes!(events::events))
+        .routes(routes!(logs::attempt_log));
     (public, protected)
 }
 
@@ -126,6 +137,7 @@ pub fn router(store: impl MetadataStore, config: ApiConfig) -> Router {
     let state = AppState {
         store: Arc::new(store),
         auth: auth.clone(),
+        logs: config.logs,
     };
     let (public, protected) = api_routes();
     let protected = protected.layer(axum::middleware::from_fn_with_state(

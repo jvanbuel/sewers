@@ -1,7 +1,7 @@
 # Proposal: REST API, partitioned assets and a web UI
 
-Status: **phases 1–2 implemented** (see the "as implemented" sections at
-the end); phases 3–8 proposed. Written against `main` at `3c94a0a`.
+Status: **phases 1–3 implemented** (see the "as implemented" sections at
+the end); phases 4–8 proposed. Written against `main` at `3c94a0a`.
 
 Decisions already taken:
 
@@ -567,3 +567,25 @@ Differences from the proposal:
   `sewers api` defaults to `127.0.0.1:8080`. Tokens come from
   `SEWERS_API_TOKEN`; `--no-auth` is refused unless listening on loopback.
 - Log locations are returned as paths on the scheduler's host until phase 3.
+
+## Phase 3 as implemented
+
+Commits `565d35b` (LogStore, backends), `90a7c46` (shipping) and the API
+and CLI commit after them. Differences from the proposal:
+
+- The trait is `LogStore { write(attempt, offset, bytes), read(attempt,
+  offset, max) }`, object-safe, in core; chunks are named by their
+  starting byte offset (not a sequence number), which makes a repeated
+  write after a crash overwrite the same object with the same bytes.
+- **No `complete` marker.** The scheduler ships an attempt's log in full
+  before committing its outcome, so "the task instance says the attempt
+  ended" implies "its log is complete". The API reads the task state
+  before the log bytes to keep that implication.
+- `LocalLogs` reads the scheduler's attempt files in place (nothing is
+  copied); `serve --listen` uses it unless `--log-store` is set. A
+  standalone `sewers api` without `--log-store` answers 501 for logs.
+- The log endpoint takes `offset`, `max` (default 1 MiB, at most 4 MiB) and
+  `follow`; following polls every 500 ms and never splits a UTF-8
+  character across events.
+- `TaskInstance::log_path` still records the local path (the API doesn't
+  need it).

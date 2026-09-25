@@ -29,6 +29,7 @@ use crate::store::DynStore;
 pub(crate) struct AppState {
     pub store: Arc<dyn DynStore>,
     pub auth: SharedAuth,
+    pub logs: Option<Arc<dyn sewers_core::LogStore>>,
 }
 
 impl AppState {

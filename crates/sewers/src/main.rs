@@ -7,8 +7,8 @@ use std::time::Duration;
 use anyhow::Context as _;
 use clap::{Parser, Subcommand};
 use sewers::{
-    Daemon, Dag, DefaultRunnerOptions, MetadataStore, RedbStore, RunState, RunnerRegistry,
-    Scheduler, default_runners,
+    Daemon, Dag, DefaultRunnerOptions, LogStore, MetadataStore, RedbStore, RunState,
+    RunnerRegistry, Scheduler, default_runners,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -31,6 +31,12 @@ struct Cli {
         value_name = "SECS"
     )]
     lease_ttl: u64,
+    /// Where task logs are kept for reading from anywhere: an object store
+    /// URL (`s3://bucket/prefix`, `gs://…`, `az://…`) or `file:///shared/dir`.
+    /// Schedulers copy attempts' logs there as they are written. Without
+    /// it, logs stay in `--logs` on the scheduler's host.
+    #[arg(long, global = true, env = "SEWERS_LOG_STORE", value_name = "URL")]
+    log_store: Option<String>,
     /// Directory for caching compiled Wasm modules across runs (off if unset).
     #[arg(long, global = true, env = "SEWERS_WASM_CACHE")]
     wasm_cache: Option<PathBuf>,
@@ -212,8 +218,16 @@ async fn with_store<S: MetadataStore>(
     store: S,
     runners: RunnerRegistry,
 ) -> anyhow::Result<ExitCode> {
-    let sched = Scheduler::new(store, Arc::new(runners), &cli.logs)
+    let log_store = cli
+        .log_store
+        .as_deref()
+        .map(sewers_logs::from_url)
+        .transpose()?;
+    let mut sched = Scheduler::new(store, Arc::new(runners), &cli.logs)
         .with_lease_ttl(Duration::from_secs(cli.lease_ttl));
+    if let Some(logs) = &log_store {
+        sched = sched.with_log_store(logs.clone());
+    }
     match &cli.command {
         Command::Validate { .. } | Command::Graph { .. } => unreachable!("handled without a store"),
         Command::Run { dag } => {
@@ -225,7 +239,8 @@ async fn with_store<S: MetadataStore>(
         Command::Api { api } => {
             let plan = api.plan(Some("127.0.0.1:8080"))?.expect("has a default");
             let stop = Stop::on_signal();
-            serve_api(sched.store().clone(), plan, stop.wait()).await?;
+            // Only a shared log store is readable from here.
+            serve_api(sched.store().clone(), log_store, plan, stop.wait()).await?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Serve { dags, api } => {
@@ -243,7 +258,11 @@ async fn with_store<S: MetadataStore>(
             let stop = Stop::on_signal();
             let api = match plan {
                 Some(plan) => {
-                    let server = serve_api(sched.store().clone(), plan, stop.wait());
+                    // Without a shared log store, this host's attempt files.
+                    let logs = log_store.clone().unwrap_or_else(|| {
+                        Arc::new(sewers_logs::LocalLogs::new(&cli.logs)) as Arc<dyn LogStore>
+                    });
+                    let server = serve_api(sched.store().clone(), Some(logs), plan, stop.wait());
                     Some(tokio::spawn(server))
                 }
                 None => None,
@@ -353,6 +372,7 @@ impl Stop {
 #[cfg(feature = "api")]
 async fn serve_api<S: MetadataStore>(
     store: S,
+    logs: Option<Arc<dyn LogStore>>,
     plan: ApiPlan,
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
@@ -362,6 +382,7 @@ async fn serve_api<S: MetadataStore>(
     };
     let mut config = sewers_api::ApiConfig::new(auth);
     config.secure_cookies = plan.secure_cookies;
+    config.logs = logs;
     let listener = tokio::net::TcpListener::bind(plan.listen)
         .await
         .with_context(|| format!("cannot listen on {}", plan.listen))?;
@@ -376,6 +397,7 @@ async fn serve_api<S: MetadataStore>(
 #[cfg(not(feature = "api"))]
 async fn serve_api<S: MetadataStore>(
     _: S,
+    _: Option<Arc<dyn LogStore>>,
     _: ApiPlan,
     _: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {

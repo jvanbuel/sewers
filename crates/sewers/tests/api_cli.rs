@@ -239,3 +239,127 @@ async fn the_standalone_api_reads_what_schedulers_wrote() {
         .await
         .unwrap();
 }
+
+/// The first run id in a `/runs` listing.
+fn first_run_id(listing: &str) -> String {
+    let v: serde_json::Value = serde_json::from_str(listing).unwrap();
+    v["runs"][0]["run_id"].as_str().unwrap().to_owned()
+}
+
+fn write_echo_dag(dir: &std::path::Path, text: &str) {
+    std::fs::write(
+        dir.join("echo.yaml"),
+        format!(
+            "name: echo\ntasks:\n  - {{ id: t, run: {{ type: process, command: [sh, -c, \"echo {text}\"] }} }}\n"
+        ),
+    )
+    .unwrap();
+}
+
+#[cfg(feature = "process")]
+#[test]
+fn serve_serves_task_logs_from_its_own_host() {
+    let dir = tempfile::tempdir().unwrap();
+    write_echo_dag(dir.path(), "hello-from-the-task");
+    // A finished run for `serve` to show.
+    let out = sewers(dir.path())
+        .args(["run", "echo.yaml"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let mut cmd = sewers(dir.path());
+    cmd.env("SEWERS_API_TOKEN", TOKEN)
+        .args(["serve", "echo.yaml", "--listen", "127.0.0.1:0"]);
+    let mut server = Server::start(cmd);
+    let addr = server.addr();
+    let run = first_run_id(&get(&addr, "/api/v1/runs", Some(TOKEN)).1);
+    let (status, body) = get(
+        &addr,
+        &format!("/api/v1/runs/{run}/tasks/t/attempts/1/log"),
+        Some(TOKEN),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("hello-from-the-task"), "{body}");
+    server.stop();
+}
+
+#[cfg(all(feature = "process", feature = "postgres"))]
+#[tokio::test]
+async fn a_standalone_api_serves_logs_shipped_to_a_shared_store() {
+    let Ok(base) = std::env::var("SEWERS_TEST_POSTGRES_URL") else {
+        eprintln!("skipping: SEWERS_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let schema = format!("sewers_cli_logs_{}", std::process::id());
+    let admin = sqlx::PgPool::connect(&base).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let sep = if base.contains('?') { '&' } else { '?' };
+    let url = format!("{base}{sep}options=-c%20search_path%3D{schema}");
+
+    let dir = tempfile::tempdir().unwrap();
+    write_echo_dag(dir.path(), "shipped-line");
+    let shared = tempfile::tempdir().unwrap();
+    let log_store = format!("file://{}", shared.path().display());
+
+    // The scheduler ships to the shared store...
+    let out = sewers(dir.path())
+        .args(["--db", &url, "--log-store", &log_store, "run", "echo.yaml"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // ...and its local files are gone, as on another host.
+    std::fs::remove_dir_all(dir.path().join("logs")).unwrap();
+
+    let mut cmd = sewers(dir.path());
+    cmd.env("SEWERS_API_TOKEN", TOKEN).args([
+        "--db",
+        &url,
+        "--log-store",
+        &log_store,
+        "api",
+        "--listen",
+        "127.0.0.1:0",
+    ]);
+    let mut server = Server::start(cmd);
+    let addr = server.addr();
+    let run = first_run_id(&get(&addr, "/api/v1/runs", Some(TOKEN)).1);
+    let (status, body) = get(
+        &addr,
+        &format!("/api/v1/runs/{run}/tasks/t/attempts/1/log"),
+        Some(TOKEN),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body, "shipped-line\n");
+    server.stop();
+
+    // Without a log store, a standalone API can't serve logs.
+    let mut cmd = sewers(dir.path());
+    cmd.env("SEWERS_API_TOKEN", TOKEN)
+        .args(["--db", &url, "api", "--listen", "127.0.0.1:0"]);
+    let mut server = Server::start(cmd);
+    let addr = server.addr();
+    let (status, _) = get(
+        &addr,
+        &format!("/api/v1/runs/{run}/tasks/t/attempts/1/log"),
+        Some(TOKEN),
+    );
+    assert_eq!(status, 501);
+    server.stop();
+
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await
+        .unwrap();
+}

@@ -546,6 +546,107 @@
           }
         }
       }
+    },
+    "/api/v1/runs/{run}/tasks/{task}/attempts/{try}/log": {
+      "get": {
+        "tags": [
+          "runs"
+        ],
+        "summary": "An attempt's log from `offset`, as plain text. `X-Log-Next-Offset` is\nwhere to continue; `X-Log-Complete: true` means the attempt has ended\nand everything up to the next offset is all there is.",
+        "operationId": "attempt_log",
+        "parameters": [
+          {
+            "name": "run",
+            "in": "path",
+            "description": "Run id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "task",
+            "in": "path",
+            "description": "Task id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "try",
+            "in": "path",
+            "description": "Attempt number (1-based)",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "description": "Byte offset to start at (from a previous `X-Log-Next-Offset`).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "max",
+            "in": "query",
+            "description": "Most bytes to return (default 1 MiB, at most 4 MiB).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "follow",
+            "in": "query",
+            "description": "Stream the log as Server-Sent Events until the attempt ends.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "With `follow=true`",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/LogChunk"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "No log store configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -1010,6 +1111,25 @@
           "status": {
             "type": "string",
             "description": "`ok` when the store answers."
+          }
+        }
+      },
+      "LogChunk": {
+        "type": "object",
+        "description": "A piece of a followed log (`event: log`); the stream closes with\n`event: end` once the attempt has ended and everything was sent.",
+        "required": [
+          "offset",
+          "text"
+        ],
+        "properties": {
+          "offset": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Byte offset of `text` in the log.",
+            "minimum": 0
+          },
+          "text": {
+            "type": "string"
           }
         }
       },

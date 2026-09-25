@@ -34,6 +34,7 @@ Workspace crates (see `docs/design/crate-split.md`):
 | `crates/sewers-scheduler` | Run loop and cron daemon, generic over the store. Must not depend on backends or runners. |
 | `crates/sewers-store-redb` | `RedbStore`. |
 | `crates/sewers-store-postgres` | `PgStore` (sqlx; migrations in `migrations/`). |
+| `crates/sewers-logs` | `LogStore` backends: `LocalLogs` (attempt files) and `ObjectStoreLogs` (object_store; S3/GCS/Azure behind features). Runs `sewers_core::conformance::logs::run_all`. |
 | `crates/sewers-api` | REST API (axum + utoipa) over any `MetadataStore`; depends on core only. `openapi.json` is committed and checked by a test (regenerate with `cargo run -p sewers-api --example openapi > crates/sewers-api/openapi.json`). |
 | `crates/sewers-runner-process`, `crates/sewers-runner-wasm` | Runners; each owns its config schema and `prepare()`. |
 | `crates/sewers` | Facade re-exports, `default_runners()` (the only place runner features are read), and the CLI, which picks `PgStore` for `postgres://` `--db` values (feature `postgres`) and `RedbStore` otherwise. |

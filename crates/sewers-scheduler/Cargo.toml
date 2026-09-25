@@ -11,9 +11,10 @@ publish.workspace = true
 chrono.workspace = true
 sewers-core = { path = "../sewers-core" }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros", "fs", "io-util"] }
 tracing.workspace = true
 
 [dev-dependencies]
 serde.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }

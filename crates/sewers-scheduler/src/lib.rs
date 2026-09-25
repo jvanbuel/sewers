@@ -7,6 +7,7 @@
 mod daemon;
 mod error;
 mod scheduler;
+mod ship;
 
 pub use daemon::Daemon;
 pub use error::SchedulerError;

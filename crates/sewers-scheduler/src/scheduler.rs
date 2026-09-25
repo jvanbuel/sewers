@@ -12,12 +12,14 @@ use std::time::Duration;
 
 use chrono::Utc;
 use sewers_core::{
-    Dag, Fence, MetadataStore, NewRun, Readiness, RunCommand, RunRecord, RunState, RunTrigger,
-    RunnerRegistry, StoreError, TaskContext, TaskInstance, TaskOutcome, TaskState, UpstreamCounts,
+    AttemptRef, Dag, Fence, LogStore, MetadataStore, NewRun, Readiness, RunCommand, RunRecord,
+    RunState, RunTrigger, RunnerRegistry, StoreError, TaskContext, TaskInstance, TaskOutcome,
+    TaskState, UpstreamCounts,
 };
 use tokio::sync::mpsc;
 
 use crate::SchedulerError;
+use crate::ship::Shipper;
 
 #[derive(Debug)]
 enum Event {
@@ -58,6 +60,8 @@ pub struct Scheduler<S> {
     logs_dir: PathBuf,
     owner: String,
     lease_ttl: Duration,
+    log_store: Option<Arc<dyn LogStore>>,
+    log_flush: Duration,
 }
 
 /// `host:pid:start-nanos:n`: unique per scheduler value in this process, and
@@ -89,6 +93,8 @@ impl<S: MetadataStore> Scheduler<S> {
             logs_dir: logs_dir.into(),
             owner: default_owner(),
             lease_ttl: DEFAULT_LEASE_TTL,
+            log_store: None,
+            log_flush: Duration::from_secs(5),
         }
     }
 
@@ -104,6 +110,20 @@ impl<S: MetadataStore> Scheduler<S> {
     /// takeover after a crash, at the cost of more store writes.
     pub fn with_lease_ttl(mut self, ttl: Duration) -> Self {
         self.lease_ttl = ttl.max(Duration::from_millis(30));
+        self
+    }
+
+    /// Copies attempts' logs to `logs` as they are written (every
+    /// [`Scheduler::with_log_flush_interval`], and completely before the
+    /// attempt's outcome is committed), so they can be read elsewhere.
+    pub fn with_log_store(mut self, logs: Arc<dyn LogStore>) -> Self {
+        self.log_store = Some(logs);
+        self
+    }
+
+    /// How often a running attempt's new output is shipped (default 5s).
+    pub fn with_log_flush_interval(mut self, every: Duration) -> Self {
+        self.log_flush = every.max(Duration::from_millis(10));
         self
     }
 
@@ -724,6 +744,10 @@ impl<S: MetadataStore> RunDriver<S> {
                 .expect("runner types are checked before driving")
                 .clone();
             let tx = self.tx.clone();
+            let shipper = self.sched.log_store.clone().map(|logs| {
+                let attempt = AttemptRef::new(&ctx.run_id, &ctx.task_id, ctx.try_number);
+                Shipper::spawn(logs, attempt, ctx.log_path.clone(), self.sched.log_flush)
+            });
             let supervisor = tokio::spawn(async move {
                 // Run the attempt in its own task so a panicking runner
                 // becomes a failed attempt instead of a lost event (which
@@ -742,6 +766,10 @@ impl<S: MetadataStore> RunDriver<S> {
                     // Cancelled: the scheduler is shutting down.
                     Err(_) => return,
                 };
+                // The whole log is stored before the outcome is committed.
+                if let Some(shipper) = shipper {
+                    shipper.finish().await;
+                }
                 let _ = tx.send(Event::TaskFinished { pos, outcome });
             });
             self.in_flight.insert(pos, supervisor.abort_handle());

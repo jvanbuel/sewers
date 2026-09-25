@@ -26,6 +26,10 @@ struct FakeConfig {
     sleep_ms: u64,
     /// Panic instead of returning an outcome (a buggy runner).
     panic: bool,
+    /// Lines written to the attempt's log file, before `sleep_ms`.
+    output: Vec<String>,
+    /// Pause after each output line.
+    output_every_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +91,16 @@ impl TaskRunner for FakeRunner {
                 .push(Entry::Start(ctx.task_id.clone()));
             let now = p.running.fetch_add(1, Ordering::SeqCst) + 1;
             p.peak.fetch_max(now, Ordering::SeqCst);
+
+            if !cfg.output.is_empty() {
+                use std::io::Write;
+                let mut log = ctx.create_log_file().expect("log file");
+                for line in &cfg.output {
+                    writeln!(log, "{line}").unwrap();
+                    log.flush().unwrap();
+                    tokio::time::sleep(Duration::from_millis(cfg.output_every_ms)).await;
+                }
+            }
 
             tokio::time::sleep(Duration::from_millis(cfg.sleep_ms)).await;
             if cfg.panic {

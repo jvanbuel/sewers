@@ -12,6 +12,7 @@
 //! This crate performs no async I/O and does not depend on tokio.
 
 pub mod dag;
+pub mod logs;
 mod memory;
 pub mod runner;
 mod signal;
@@ -23,6 +24,7 @@ pub mod trigger;
 pub mod conformance;
 
 pub use dag::{Dag, DagError, DagSpec, RunSpec, TaskDefaults, TaskSpec};
+pub use logs::{AttemptRef, LogError, LogFuture, LogStore, MemoryLogs};
 pub use memory::MemoryStore;
 pub use runner::{
     ConfigError, EmptyRunner, RunConfig, RunFuture, RunnerRegistry, TaskContext, TaskOutcome,

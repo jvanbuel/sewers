@@ -11,6 +11,8 @@
 //! Each case gets a fresh, empty store from the (async) factory and panics on
 //! violation.
 
+pub mod logs;
+
 use std::path::Path;
 use std::time::Duration;
 

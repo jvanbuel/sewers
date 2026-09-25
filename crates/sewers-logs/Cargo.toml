@@ -1,0 +1,26 @@
+[package]
+name = "sewers-logs"
+description = "Log storage for sewers: local files and object stores (S3, GCS, Azure)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+futures-util.workspace = true
+object_store = { workspace = true }
+sewers-core = { path = "../sewers-core" }
+tokio = { workspace = true, features = ["fs", "io-util", "rt"] }
+url.workspace = true
+
+[features]
+default = []
+aws = ["object_store/aws"]
+gcp = ["object_store/gcp"]
+azure = ["object_store/azure"]
+
+[dev-dependencies]
+sewers-core = { path = "../sewers-core", features = ["testing"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt", "macros"] }

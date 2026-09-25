@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -46,12 +47,79 @@ enum Command {
     /// Create a new run of a DAG and execute it to completion.
     Run { dag: PathBuf },
     /// Fire runs of the given DAGs on their `schedule` until Ctrl-C, and
-    /// resume any unfinished runs in the database.
-    Serve { dags: Vec<PathBuf> },
+    /// resume any unfinished runs in the database. With `--listen`, also
+    /// serve the REST API.
+    Serve {
+        dags: Vec<PathBuf>,
+        #[command(flatten)]
+        api: ApiArgs,
+    },
+    /// Serve only the REST API, for schedulers running elsewhere. Needs a
+    /// PostgreSQL `--db` (a redb file can't be shared between processes;
+    /// use `serve --listen` instead).
+    Api {
+        #[command(flatten)]
+        api: ApiArgs,
+    },
     /// Continue a run that was interrupted (e.g. by a crash or Ctrl-C).
     Resume { run_id: String },
     /// List runs, or show the task instances of one run.
     Status { run_id: Option<String> },
+}
+
+#[derive(clap::Args, Clone, Default)]
+struct ApiArgs {
+    /// Serve the REST API on this address, e.g. `127.0.0.1:8080`.
+    #[arg(long, env = "SEWERS_LISTEN")]
+    listen: Option<std::net::SocketAddr>,
+    /// Token API callers must present (as `Authorization: Bearer`, or to
+    /// log in from a browser).
+    #[arg(long, env = "SEWERS_API_TOKEN", hide_env_values = true)]
+    api_token: Option<String>,
+    /// Don't require a token. Only allowed when listening on loopback.
+    #[arg(long)]
+    no_auth: bool,
+    /// Don't mark session cookies `Secure`, for plain HTTP other than
+    /// localhost (e.g. behind a proxy that terminates TLS elsewhere).
+    #[arg(long)]
+    insecure_cookies: bool,
+}
+
+/// Where to listen and how to authenticate, checked before anything starts.
+#[cfg_attr(not(feature = "api"), allow(dead_code))]
+struct ApiPlan {
+    listen: std::net::SocketAddr,
+    token: Option<String>,
+    secure_cookies: bool,
+}
+
+impl ApiArgs {
+    fn plan(&self, default_listen: Option<&str>) -> anyhow::Result<Option<ApiPlan>> {
+        let listen = match (self.listen, default_listen) {
+            (Some(addr), _) => addr,
+            (None, Some(addr)) => addr.parse()?,
+            (None, None) => return Ok(None),
+        };
+        if !cfg!(feature = "api") {
+            anyhow::bail!("this sewers was built without the `api` feature");
+        }
+        let token = match (&self.api_token, self.no_auth) {
+            (Some(token), false) if !token.is_empty() => Some(token.clone()),
+            (_, true) if listen.ip().is_loopback() => None,
+            (_, true) => {
+                anyhow::bail!("--no-auth is only allowed when listening on loopback, not {listen}")
+            }
+            _ => anyhow::bail!(
+                "the API needs a token: set SEWERS_API_TOKEN (or --api-token), \
+                 or pass --no-auth when listening on loopback"
+            ),
+        };
+        Ok(Some(ApiPlan {
+            listen,
+            token,
+            secure_cookies: !self.insecure_cookies,
+        }))
+    }
 }
 
 fn main() -> ExitCode {
@@ -112,6 +180,13 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         _ => {
             let db = cli.db.to_string_lossy().into_owned();
+            if matches!(cli.command, Command::Api { .. }) && !is_postgres_url(&db) {
+                anyhow::bail!(
+                    "`sewers api` needs a PostgreSQL --db (postgres://…): a redb file \
+                     can only be opened by one process. With redb, run \
+                     `sewers serve --listen <addr>` to serve the API from the scheduler."
+                );
+            }
             if is_postgres_url(&db) {
                 #[cfg(feature = "postgres")]
                 {
@@ -147,7 +222,14 @@ async fn with_store<S: MetadataStore>(
             println!("run {run_id}");
             drive(&sched, &run_id).await
         }
-        Command::Serve { dags } => {
+        Command::Api { api } => {
+            let plan = api.plan(Some("127.0.0.1:8080"))?.expect("has a default");
+            let stop = Stop::on_signal();
+            serve_api(sched.store().clone(), plan, stop.wait()).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Serve { dags, api } => {
+            let plan = api.plan(None)?;
             let dags = dags
                 .iter()
                 .map(|p| {
@@ -158,13 +240,24 @@ async fn with_store<S: MetadataStore>(
             for dag in dags.iter().filter(|d| d.spec().schedule.is_none()) {
                 tracing::warn!(dag = %dag.name(), "no schedule; it will never fire");
             }
+            let stop = Stop::on_signal();
+            let api = match plan {
+                Some(plan) => {
+                    let server = serve_api(sched.store().clone(), plan, stop.wait());
+                    Some(tokio::spawn(server))
+                }
+                None => None,
+            };
             let daemon = Daemon::new(sched, dags)?;
             daemon
                 .run(async {
-                    shutdown_signal().await;
+                    stop.wait().await;
                     eprintln!("shutting down; unfinished runs resume on next start");
                 })
                 .await?;
+            if let Some(api) = api {
+                api.await??;
+            }
             Ok(ExitCode::SUCCESS)
         }
         Command::Resume { run_id } => drive(&sched, run_id).await,
@@ -231,6 +324,62 @@ async fn drive<S: MetadataStore>(sched: &Scheduler<S>, run_id: &str) -> anyhow::
             Ok(ExitCode::from(130))
         }
     }
+}
+
+/// A shutdown signal (Ctrl-C or SIGTERM) several tasks can wait for.
+#[derive(Clone)]
+struct Stop(tokio::sync::watch::Receiver<bool>);
+
+impl Stop {
+    fn on_signal() -> Self {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            shutdown_signal().await;
+            let _ = tx.send(true);
+        });
+        Self(rx)
+    }
+
+    /// Completes once the signal has arrived.
+    fn wait(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut rx = self.0.clone();
+        async move {
+            let _ = rx.wait_for(|stop| *stop).await;
+        }
+    }
+}
+
+/// Serves the REST API until `stop` completes.
+#[cfg(feature = "api")]
+async fn serve_api<S: MetadataStore>(
+    store: S,
+    plan: ApiPlan,
+    stop: impl Future<Output = ()> + Send + 'static,
+) -> anyhow::Result<()> {
+    let auth = match plan.token {
+        Some(token) => sewers_api::Auth::Token(token),
+        None => sewers_api::Auth::Disabled,
+    };
+    let mut config = sewers_api::ApiConfig::new(auth);
+    config.secure_cookies = plan.secure_cookies;
+    let listener = tokio::net::TcpListener::bind(plan.listen)
+        .await
+        .with_context(|| format!("cannot listen on {}", plan.listen))?;
+    let addr = listener.local_addr()?;
+    tracing::info!("API listening on http://{addr} (docs at http://{addr}/api/v1/docs)");
+    axum::serve(listener, sewers_api::router(store, config))
+        .with_graceful_shutdown(stop)
+        .await
+        .context("API server failed")
+}
+
+#[cfg(not(feature = "api"))]
+async fn serve_api<S: MetadataStore>(
+    _: S,
+    _: ApiPlan,
+    _: impl Future<Output = ()> + Send + 'static,
+) -> anyhow::Result<()> {
+    anyhow::bail!("this sewers was built without the `api` feature")
 }
 
 /// Ctrl-C, or SIGTERM (what systemd, `docker stop` and Kubernetes send):

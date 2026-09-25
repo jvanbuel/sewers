@@ -1,0 +1,241 @@
+//! The REST API served by the `sewers` binary: embedded in `serve`, and
+//! standalone with `sewers api`.
+#![cfg(all(unix, feature = "api"))]
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
+
+const TOKEN: &str = "cli-test-token";
+
+fn sewers(dir: &std::path::Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_sewers"));
+    cmd.current_dir(dir)
+        .env("SEWERS_DB", dir.join("meta.redb"))
+        .env("SEWERS_LOGS", dir.join("logs"))
+        .env("NO_COLOR", "1")
+        .env_remove("SEWERS_API_TOKEN");
+    cmd
+}
+
+fn interrupt(child: &Child) {
+    // SAFETY: plain syscall on our own child.
+    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
+}
+
+/// A running `sewers` whose log lines (stdout) are watched.
+struct Server {
+    child: Child,
+    lines: mpsc::Receiver<String>,
+    seen: Vec<String>,
+}
+
+impl Server {
+    fn start(mut cmd: Command) -> Self {
+        let mut child = cmd
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                if tx.send(line.unwrap()).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            child,
+            lines,
+            seen: Vec::new(),
+        }
+    }
+
+    /// Waits for a log line containing `needle` and returns it.
+    fn wait_for(&mut self, needle: &str) -> String {
+        if let Some(line) = self.seen.iter().find(|l| l.contains(needle)) {
+            return line.clone();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let line = self
+                .lines
+                .recv_timeout(left)
+                .unwrap_or_else(|_| panic!("no `{needle}` in the log: {:#?}", self.seen));
+            self.seen.push(line.clone());
+            if line.contains(needle) {
+                return line;
+            }
+        }
+    }
+
+    /// The API's address, from its "listening" log line.
+    fn addr(&mut self) -> String {
+        let line = self.wait_for("API listening on http://");
+        let start = line.find("http://").unwrap() + "http://".len();
+        line[start..].split_whitespace().next().unwrap().to_owned()
+    }
+
+    fn stop(mut self) {
+        interrupt(&self.child);
+        let status = self.child.wait().unwrap();
+        let mut stderr = String::new();
+        self.child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        assert_eq!(status.code(), Some(0), "{stderr}");
+    }
+}
+
+/// A plain HTTP/1.1 GET; returns the status code and body.
+fn get(addr: &str, path: &str, token: Option<&str>) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    let auth = token
+        .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\n{auth}Connection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let status = response[9..12].parse().unwrap();
+    let body = response
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.to_owned())
+        .unwrap_or_default();
+    (status, body)
+}
+
+fn write_dag(dir: &std::path::Path) {
+    std::fs::write(
+        dir.join("tick.yaml"),
+        "name: tick\nschedule: \"* * * * * *\"\ntasks:\n  - { id: t, run: { type: empty } }\n",
+    )
+    .unwrap();
+}
+
+#[test]
+fn serve_can_serve_the_api_too() {
+    let dir = tempfile::tempdir().unwrap();
+    write_dag(dir.path());
+    let mut cmd = sewers(dir.path());
+    cmd.env("SEWERS_API_TOKEN", TOKEN)
+        .args(["serve", "tick.yaml", "--listen", "127.0.0.1:0"]);
+    let mut server = Server::start(cmd);
+    let addr = server.addr();
+    server.wait_for("run started");
+
+    let (status, body) = get(&addr, "/api/v1/dags", Some(TOKEN));
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("\"name\":\"tick\""), "{body}");
+    let (status, body) = get(&addr, "/api/v1/runs", Some(TOKEN));
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("tick__"), "{body}");
+    assert_eq!(get(&addr, "/api/v1/dags", None).0, 401);
+    assert_eq!(get(&addr, "/api/v1/health", None).0, 200);
+    server.stop();
+}
+
+#[test]
+fn the_api_needs_a_token_unless_it_only_listens_locally() {
+    let dir = tempfile::tempdir().unwrap();
+    write_dag(dir.path());
+    let refused = |args: &[&str], expect: &str| {
+        let out = sewers(dir.path()).args(args).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?} was accepted");
+        assert!(stderr.contains(expect), "{args:?}: {stderr}");
+    };
+    refused(
+        &["serve", "tick.yaml", "--listen", "127.0.0.1:0"],
+        "SEWERS_API_TOKEN",
+    );
+    refused(
+        &["serve", "tick.yaml", "--listen", "0.0.0.0:0", "--no-auth"],
+        "loopback",
+    );
+
+    // --no-auth on loopback is fine.
+    let mut cmd = sewers(dir.path());
+    cmd.args(["serve", "tick.yaml", "--listen", "127.0.0.1:0", "--no-auth"]);
+    let mut server = Server::start(cmd);
+    let addr = server.addr();
+    assert_eq!(get(&addr, "/api/v1/dags", None).0, 200);
+    server.stop();
+}
+
+#[test]
+fn the_standalone_api_needs_postgres() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = sewers(dir.path())
+        .env("SEWERS_API_TOKEN", TOKEN)
+        .args(["api", "--listen", "127.0.0.1:0"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(
+        stderr.contains("PostgreSQL") && stderr.contains("serve --listen"),
+        "{stderr}"
+    );
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn the_standalone_api_reads_what_schedulers_wrote() {
+    let Ok(base) = std::env::var("SEWERS_TEST_POSTGRES_URL") else {
+        eprintln!("skipping: SEWERS_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let schema = format!("sewers_cli_api_{}", std::process::id());
+    let admin = sqlx::PgPool::connect(&base).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let sep = if base.contains('?') { '&' } else { '?' };
+    let url = format!("{base}{sep}options=-c%20search_path%3D{schema}");
+
+    let dir = tempfile::tempdir().unwrap();
+    write_dag(dir.path());
+    // A scheduler process writes a run...
+    let out = sewers(dir.path())
+        .args(["--db", &url, "run", "tick.yaml"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // ...and a separate API process serves it.
+    let mut cmd = sewers(dir.path());
+    cmd.env("SEWERS_API_TOKEN", TOKEN)
+        .args(["--db", &url, "api", "--listen", "127.0.0.1:0"]);
+    let mut server = Server::start(cmd);
+    let addr = server.addr();
+    let (status, body) = get(&addr, "/api/v1/runs", Some(TOKEN));
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body.contains("tick__") && body.contains("\"success\""),
+        "{body}"
+    );
+    assert_eq!(get(&addr, "/api/v1/health", None).0, 200);
+    server.stop();
+
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await
+        .unwrap();
+}

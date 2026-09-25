@@ -2130,9 +2130,11 @@ name = "sewers"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "chrono",
  "clap",
  "libc",
+ "sewers-api",
  "sewers-core",
  "sewers-runner-process",
  "sewers-runner-wasm",

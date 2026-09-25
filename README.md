@@ -213,6 +213,25 @@ local redb file; the schema is created on first use (put
 the default). Passwords are masked in error messages. `RUST_LOG`
 controls log verbosity.
 
+### REST API
+
+The API (OpenAPI 3.1, interactive docs at `/api/v1/docs`, spec at
+`/api/v1/openapi.json` and committed as `crates/sewers-api/openapi.json`)
+reads DAGs, runs and task instances, and streams changes as Server-Sent
+Events at `/api/v1/events`. Serve it next to the scheduler, or on its own:
+
+```sh
+SEWERS_API_TOKEN=… sewers serve dags/*.yaml --listen 127.0.0.1:8080
+SEWERS_API_TOKEN=… sewers --db postgres://… api --listen 0.0.0.0:8080
+```
+
+A standalone `sewers api` needs PostgreSQL: a redb file can only be
+opened by one process. Callers send `Authorization: Bearer <token>`;
+browsers exchange the token once at `POST /api/v1/auth/session` for an
+HttpOnly session cookie (signed, 12 hours, invalidated when the token
+changes). `--no-auth` is only accepted on loopback addresses. Behind a
+proxy that serves plain HTTP to users, pass `--insecure-cookies`.
+
 ## Deployment and task semantics
 
 ### Tasks run at least once
@@ -267,6 +286,7 @@ storage backend or runner (enforced by `scripts/check-layering.sh`).
 | `sewers-store-postgres` | PostgreSQL `MetadataStore` (sqlx, embedded migrations) |
 | `sewers-runner-process` | `type: process` |
 | `sewers-runner-wasm` | `type: wasm` (wasmtime) |
+| `sewers-api` | REST API (axum, OpenAPI via utoipa) over any `MetadataStore` |
 | `sewers` | Re-exports, `default_runners()`, and the `sewers` CLI |
 
 ### Embedding and extending
@@ -289,8 +309,10 @@ to `run()` for each attempt. A store implementation should pass
 
 ## Not yet implemented
 
-- Backfill/catch-up of missed schedule ticks, and more than one concurrent
-  run per DAG under `serve`.
+- Backfill/catch-up of missed schedule ticks.
+- Write endpoints in the API (triggering, pausing, clearing, cancelling:
+  the store supports them), task logs over the API, the web UI, and
+  asset-aware scheduling; see `docs/design/api-assets-ui.md`.
 - Killing task processes that escape their process group (`setsid`) on a
   *timeout*; on scheduler death the service's control group or container
   covers them (see "No orphaned task processes").

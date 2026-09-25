@@ -1,7 +1,7 @@
 # Proposal: REST API, partitioned assets and a web UI
 
-Status: **phase 1 implemented** (see [Phase 1 as implemented](#phase-1-as-implemented));
-phases 2–7 proposed. Written against `main` at `3c94a0a`.
+Status: **phases 1–2 implemented** (see the "as implemented" sections at
+the end); phases 3–8 proposed. Written against `main` at `3c94a0a`.
 
 Decisions already taken:
 
@@ -546,3 +546,24 @@ them. Differences from the proposal above:
 - The daemon checks commands on every lease renewal and when the change
   feed shows a command for a run it drives, and prunes changes older than
   seven days.
+
+## Phase 2 as implemented
+
+Commits `ecd527a` (crate, endpoints, SSE) and the CLI commit after it.
+Differences from the proposal:
+
+- **utoipa 6** (released the day before) with utoipa-axum 0.3 and
+  utoipa-scalar 0.4; the spec is OpenAPI 3.1.
+- Run-state filters are comma-separated (`?state=running,queued`), as
+  axum's query extractor has no repeated keys.
+- The CSRF rule checks `Origin` only when a browser sends one (browsers
+  always do on non-GET requests); non-browser clients using a cookie
+  without `Origin` pass, and `SameSite=Strict` covers the rest.
+- `/events` starts with a `hello` event carrying the current cursor when
+  no cursor is given, so a client can subscribe, then load, without a gap.
+  It doesn't yet signal a client whose cursor fell behind the pruning
+  horizon (seven days).
+- The CLI's `--listen` has no default for `serve` (the API is opt-in);
+  `sewers api` defaults to `127.0.0.1:8080`. Tokens come from
+  `SEWERS_API_TOKEN`; `--no-auth` is refused unless listening on loopback.
+- Log locations are returned as paths on the scheduler's host until phase 3.

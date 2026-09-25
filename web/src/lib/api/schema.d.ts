@@ -261,7 +261,7 @@ export interface components {
             type: "command";
         } | {
             asset: string;
-            dag: string;
+            dag?: string | null;
             /** Format: int64 */
             id: number;
             partition?: string | null;

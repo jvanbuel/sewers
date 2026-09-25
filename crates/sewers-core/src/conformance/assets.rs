@@ -3,11 +3,14 @@
 use std::path::Path;
 use std::time::Duration;
 
+use crate::asset::{AssetDef, ConsumedInput};
 use crate::dag::{Dag, DagSpec};
+use crate::partition::PartitionsDef;
 use crate::runner::RunnerRegistry;
 use crate::state::TaskState;
 use crate::store::{
-    ChangeKind, MaterializationQuery, MetadataStore, NewMaterialization, NewRun, StoreError,
+    AssetRecord, ChangeKind, MaterializationQuery, MetadataStore, NewMaterialization, NewRun,
+    Producer, RunQuery, RunTrigger, StoreError,
 };
 
 use super::{LONG, all_changes, kinds, with_state};
@@ -26,6 +29,10 @@ where
     queries_materializations_newest_first(fresh().await).await;
     finds_the_latest_materialization_per_partition(fresh().await).await;
     an_asset_has_one_producing_dag(fresh().await).await;
+    records_the_inputs_runs_consumed(fresh().await).await;
+    registers_what_dags_write(fresh().await).await;
+    registers_external_assets(fresh().await).await;
+    records_external_materializations(fresh().await).await;
 }
 
 /// DAG `name` with tasks `a` -> `b`, where `b` writes `outputs`, partitioned
@@ -108,10 +115,11 @@ async fn records_materializations_with_successful_commits(store: impl MetadataSt
     let m = &orders[0];
     assert_eq!(m.asset, "lake/orders");
     assert_eq!(m.partition.as_deref(), Some("2026-09-23"));
-    assert_eq!(m.dag, "orders");
-    assert_eq!(m.run_id, "r1");
-    assert_eq!(m.task_id, "b");
-    assert_eq!(m.try_number, 2);
+    let t = m.task().expect("written by a task");
+    assert_eq!(t.dag, "orders");
+    assert_eq!(t.run_id, "r1");
+    assert_eq!(t.task_id, "b");
+    assert_eq!(t.try_number, 2);
     assert!(before <= m.at && m.at <= after, "{}", m.at);
     let lines = store
         .materializations(MaterializationQuery::asset("lake/lines"))
@@ -130,15 +138,20 @@ async fn records_materializations_with_successful_commits(store: impl MetadataSt
                 partition,
                 dag,
                 id,
-            } => Some((asset.as_str(), partition.as_deref(), dag.as_str(), *id)),
+            } => Some((asset.as_str(), partition.as_deref(), dag.as_deref(), *id)),
             _ => None,
         })
         .collect();
     assert_eq!(
         materialized,
         [
-            ("lake/orders", Some("2026-09-23"), "orders", m.id),
-            ("lake/lines", Some("2026-09-23"), "orders", lines[0].id),
+            ("lake/orders", Some("2026-09-23"), Some("orders"), m.id),
+            (
+                "lake/lines",
+                Some("2026-09-23"),
+                Some("orders"),
+                lines[0].id
+            ),
         ]
     );
     assert!(matches!(changes[0], ChangeKind::TaskState { .. }));
@@ -240,7 +253,9 @@ async fn queries_materializations_newest_first(store: impl MetadataStore) {
     materialize(&store, &orders, "o3", Some("2026-09-01"), &["lake/orders"]).await;
 
     let runs = |ms: Vec<crate::store::Materialization>| {
-        ms.into_iter().map(|m| m.run_id).collect::<Vec<_>>()
+        ms.into_iter()
+            .map(|m| m.task().unwrap().run_id.clone())
+            .collect::<Vec<_>>()
     };
     let all = store
         .materializations(MaterializationQuery::default().limit(10))
@@ -295,7 +310,7 @@ async fn finds_the_latest_materialization_per_partition(store: impl MetadataStor
     assert_eq!(
         latest
             .iter()
-            .map(|(p, m)| (p.as_str(), m.run_id.as_str()))
+            .map(|(p, m)| (p.as_str(), m.task().unwrap().run_id.as_str()))
             .collect::<Vec<_>>(),
         [("2026-09-01", "o3"), ("2026-09-02", "o2")]
     );
@@ -334,5 +349,203 @@ async fn an_asset_has_one_producing_dag(store: impl MetadataStore) {
     assert!(matches!(
         store.register_dag(&a, "s").await,
         Err(StoreError::AssetProducedElsewhere { .. })
+    ));
+}
+
+fn consumed(asset: &str, partition: Option<&str>, id: u64) -> ConsumedInput {
+    ConsumedInput {
+        asset: asset.into(),
+        partition: partition.map(Into::into),
+        materialization: id,
+    }
+}
+
+async fn records_the_inputs_runs_consumed(store: impl MetadataStore) {
+    let dag = dag_with_outputs("revenue", true, &["marts/revenue"]);
+    let inputs = vec![
+        consumed("lake/orders", Some("2026-09-23"), 7),
+        consumed("lake/fx", Some("2026-09-23"), 9),
+    ];
+    let created = store
+        .create_run_with(
+            NewRun::new("r1", &dag)
+                .partition("2026-09-23")
+                .trigger(RunTrigger::Asset)
+                .inputs(inputs.clone())
+                .queued(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.inputs, inputs);
+    assert_eq!(created.trigger, RunTrigger::Asset);
+    assert_eq!(store.get_run("r1").await.unwrap().unwrap(), created);
+    let page = store
+        .query_runs(RunQuery {
+            dag: Some("revenue".into()),
+            limit: 10,
+            ..RunQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.runs[0].inputs, inputs);
+    // Other runs consumed nothing.
+    store.create_run("r2", &dag).await.unwrap();
+    assert!(
+        store
+            .get_run("r2")
+            .await
+            .unwrap()
+            .unwrap()
+            .inputs
+            .is_empty()
+    );
+}
+
+fn daily() -> PartitionsDef {
+    PartitionsDef::Daily {
+        start: "2026-01-01".into(),
+    }
+}
+
+async fn registers_what_dags_write(store: impl MetadataStore) {
+    let orders = dag_with_outputs("orders", true, &["lake/orders", "lake/lines"]);
+    store.register_dag(&orders, "s").await.unwrap();
+    let got = store
+        .assets(&["lake/orders".into(), "lake/unknown".into()])
+        .await
+        .unwrap();
+    assert_eq!(
+        got,
+        [AssetRecord {
+            key: "lake/orders".into(),
+            producer: Some("orders".into()),
+            partitions: Some(daily()),
+            description: None,
+        }]
+    );
+    assert_eq!(
+        store
+            .list_assets()
+            .await
+            .unwrap()
+            .iter()
+            .map(|a| a.key.as_str())
+            .collect::<Vec<_>>(),
+        ["lake/lines", "lake/orders"]
+    );
+    // A new definition updates them (here: no longer partitioned).
+    let unpartitioned = dag_with_outputs("orders", false, &["lake/orders"]);
+    store.register_dag(&unpartitioned, "s").await.unwrap();
+    let all = store.list_assets().await.unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].partitions, None);
+}
+
+fn external(key: &str, description: &str) -> AssetDef {
+    AssetDef {
+        key: key.into(),
+        partitions: Some(daily()),
+        description: Some(description.into()),
+    }
+}
+
+async fn registers_external_assets(store: impl MetadataStore) {
+    store
+        .register_external_assets(&[external("lake/fx", "treasury")])
+        .await
+        .unwrap();
+    // Re-registering updates the definition.
+    store
+        .register_external_assets(&[external("lake/fx", "treasury v2")])
+        .await
+        .unwrap();
+    assert_eq!(
+        store.assets(&["lake/fx".into()]).await.unwrap(),
+        [AssetRecord {
+            key: "lake/fx".into(),
+            producer: None,
+            partitions: Some(daily()),
+            description: Some("treasury v2".into()),
+        }]
+    );
+
+    // A DAG can't write an external asset, nor the other way round.
+    let head = store.change_head().await.unwrap();
+    let fx_writer = dag_with_outputs("fx_job", true, &["lake/fx"]);
+    assert!(matches!(
+        store.register_dag(&fx_writer, "s").await,
+        Err(StoreError::ExternalAsset(ref a)) if a == "lake/fx"
+    ));
+    assert_eq!(store.get_dag("fx_job").await.unwrap(), None);
+    assert!(all_changes(&store, head.as_ref()).await.is_empty());
+    let orders = dag_with_outputs("orders", true, &["lake/orders"]);
+    store.register_dag(&orders, "s").await.unwrap();
+    let err = store
+        .register_external_assets(&[external("lake/new", "x"), external("lake/orders", "x")])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, StoreError::AssetProducedElsewhere { ref asset, ref dag } if asset == "lake/orders" && dag == "orders"),
+        "{err}"
+    );
+    // All or nothing.
+    assert!(store.assets(&["lake/new".into()]).await.unwrap().is_empty());
+}
+
+async fn records_external_materializations(store: impl MetadataStore) {
+    store
+        .register_external_assets(&[external("lake/fx", "treasury")])
+        .await
+        .unwrap();
+    let head = store.change_head().await.unwrap();
+    let m = store
+        .record_external_materialization("lake/fx", Some("2026-09-23"), "treasury-export")
+        .await
+        .unwrap();
+    assert_eq!(m.asset, "lake/fx");
+    assert_eq!(m.partition.as_deref(), Some("2026-09-23"));
+    assert_eq!(
+        m.producer,
+        Producer::External {
+            by: "treasury-export".into()
+        }
+    );
+    assert_eq!(m.task(), None);
+    assert_eq!(
+        kinds(&all_changes(&store, head.as_ref()).await),
+        [ChangeKind::Materialized {
+            asset: "lake/fx".into(),
+            partition: Some("2026-09-23".into()),
+            dag: None,
+            id: m.id,
+        }]
+    );
+    let latest = store
+        .latest_materializations("lake/fx", &["2026-09-23".into()])
+        .await
+        .unwrap();
+    assert_eq!(latest["2026-09-23"], m);
+    assert_eq!(
+        store
+            .materializations(MaterializationQuery::asset("lake/fx"))
+            .await
+            .unwrap(),
+        std::slice::from_ref(&m)
+    );
+
+    // Only for registered external assets.
+    assert!(matches!(
+        store
+            .record_external_materialization("lake/nope", None, "x")
+            .await,
+        Err(StoreError::UnknownAsset(_))
+    ));
+    let orders = dag_with_outputs("orders", true, &["lake/orders"]);
+    store.register_dag(&orders, "s").await.unwrap();
+    assert!(matches!(
+        store
+            .record_external_materialization("lake/orders", Some("2026-09-23"), "x")
+            .await,
+        Err(StoreError::Invalid(_))
     ));
 }

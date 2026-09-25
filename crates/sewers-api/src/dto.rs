@@ -390,12 +390,13 @@ pub enum ChangeData {
         dag: String,
         id: u64,
     },
-    /// A task wrote a partition of an asset (`partition` is null for
-    /// unpartitioned runs); `id` identifies the materialization.
+    /// A partition of an asset was written (`partition` is null for
+    /// unpartitioned assets), by a DAG, or by an external system (`dag` is
+    /// null); `id` identifies the materialization.
     Materialized {
         asset: String,
         partition: Option<String>,
-        dag: String,
+        dag: Option<String>,
         id: u64,
     },
 }

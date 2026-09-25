@@ -14,9 +14,10 @@ use chrono::{DateTime, SubsecRound, Utc};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sewers_core::{
-    Change, ChangeCursor, ChangeKind, CommandRecord, DagRecord, DagSpec, Fence, Lease,
-    Materialization, MaterializationQuery, MetadataStore, NewMaterialization, NewRun, RunCommand,
-    RunPage, RunQuery, RunRecord, RunState, RunTrigger, StoreError, TaskInstance, TaskState,
+    AssetDef, AssetRecord, Change, ChangeCursor, ChangeKind, CommandRecord, ConsumedInput,
+    DagRecord, DagSpec, Fence, Lease, Materialization, MaterializationQuery, MetadataStore,
+    NewMaterialization, NewRun, PartitionsDef, Producer, RunCommand, RunPage, RunQuery, RunRecord,
+    RunState, RunTrigger, StoreError, TaskInstance, TaskProducer, TaskState,
     check_materializations, dag_outputs,
 };
 use sqlx::postgres::{PgPoolOptions, PgRow};
@@ -30,7 +31,7 @@ const DAG_COLUMNS: &str =
     "name, dag_hash, paused, max_active_runs, registered_by, registered_at, last_seen_at";
 
 const RUN_COLUMNS: &str = "run_id, dag_name, dag_hash, state, trigger, partition_key, \
-     logical_time, created_at, started_at, ended_at";
+     inputs, logical_time, created_at, started_at, ended_at";
 
 fn backend(e: impl std::error::Error + Send + Sync + 'static) -> StoreError {
     StoreError::backend(e)
@@ -66,6 +67,10 @@ fn run_from_row(row: PgRow) -> Result<RunRecord, StoreError> {
             .map_err(backend)?
             .0,
         partition: row.try_get("partition_key").map_err(backend)?,
+        inputs: row
+            .try_get::<Json<Vec<ConsumedInput>>, _>("inputs")
+            .map_err(backend)?
+            .0,
         created_at: row.try_get("created_at").map_err(backend)?,
         logical_time: row.try_get("logical_time").map_err(backend)?,
         started_at: row.try_get("started_at").map_err(backend)?,
@@ -188,20 +193,51 @@ async fn record(tx: &mut sqlx::PgConnection, kinds: &[ChangeKind]) -> Result<(),
 }
 
 const MATERIALIZATION_COLUMNS: &str =
-    "id, asset, partition_key, dag_name, run_id, task_id, try_number, at";
+    "id, asset, partition_key, dag_name, run_id, task_id, try_number, external_by, at";
 
 fn materialization_from_row(row: PgRow) -> Result<Materialization, StoreError> {
     let id: i64 = row.try_get("id").map_err(backend)?;
-    let try_number: i32 = row.try_get("try_number").map_err(backend)?;
+    let external_by: Option<String> = row.try_get("external_by").map_err(backend)?;
+    let producer = match external_by {
+        Some(by) => Producer::External { by },
+        None => {
+            let try_number: i32 = row.try_get("try_number").map_err(backend)?;
+            let text = |col: &str| -> Result<String, StoreError> {
+                row.try_get::<Option<String>, _>(col)
+                    .map_err(backend)?
+                    .ok_or_else(|| {
+                        StoreError::Corrupt(format!("materialization {id} has no {col}"))
+                    })
+            };
+            Producer::Task(TaskProducer {
+                dag: text("dag_name")?,
+                run_id: text("run_id")?,
+                task_id: text("task_id")?,
+                try_number: u32::try_from(try_number)
+                    .map_err(|e| StoreError::Corrupt(e.to_string()))?,
+            })
+        }
+    };
     Ok(Materialization {
         id: u64::try_from(id).map_err(|e| StoreError::Corrupt(e.to_string()))?,
         asset: row.try_get("asset").map_err(backend)?,
         partition: row.try_get("partition_key").map_err(backend)?,
-        dag: row.try_get("dag_name").map_err(backend)?,
-        run_id: row.try_get("run_id").map_err(backend)?,
-        task_id: row.try_get("task_id").map_err(backend)?,
-        try_number: u32::try_from(try_number).map_err(|e| StoreError::Corrupt(e.to_string()))?,
+        producer,
         at: row.try_get("at").map_err(backend)?,
+    })
+}
+
+const ASSET_COLUMNS: &str = "asset, dag_name, partitions, description";
+
+fn asset_from_row(row: PgRow) -> Result<AssetRecord, StoreError> {
+    Ok(AssetRecord {
+        key: row.try_get("asset").map_err(backend)?,
+        producer: row.try_get("dag_name").map_err(backend)?,
+        partitions: row
+            .try_get::<Option<Json<PartitionsDef>>, _>("partitions")
+            .map_err(backend)?
+            .map(|j| j.0),
+        description: row.try_get("description").map_err(backend)?,
     })
 }
 
@@ -399,8 +435,8 @@ impl MetadataStore for PgStore {
         let mut tx = self.pool.begin().await.map_err(backend)?;
         let inserted = sqlx::query(
             "INSERT INTO runs (run_id, dag_name, dag_hash, state, trigger, partition_key,
-                               logical_time, created_at, started_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (run_id) DO NOTHING",
+                               logical_time, created_at, started_at, inputs)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT (run_id) DO NOTHING",
         )
         .bind(&run.run_id)
         .bind(&run.dag_name)
@@ -411,6 +447,7 @@ impl MetadataStore for PgStore {
         .bind(run.logical_time)
         .bind(run.created_at)
         .bind(run.started_at)
+        .bind(Json(&run.inputs))
         .execute(&mut *tx)
         .await
         .map_err(backend)?;
@@ -672,7 +709,7 @@ impl MetadataStore for PgStore {
                 changes.push(ChangeKind::Materialized {
                     asset,
                     partition: partition.clone(),
-                    dag: dag.clone(),
+                    dag: Some(dag.clone()),
                     id: u64::try_from(id).map_err(|e| StoreError::Corrupt(e.to_string()))?,
                 });
             }
@@ -1091,35 +1128,44 @@ impl MetadataStore for PgStore {
             i32::try_from(dag.max_active_runs).map_err(|e| StoreError::Corrupt(e.to_string()))?;
         let mut tx = self.pool.begin().await.map_err(backend)?;
         // Claim the outputs: release the ones the previous definition had,
-        // insert the new ones (waiting on a concurrent claim of the same
-        // asset), then look for any another DAG holds.
+        // insert (or update) the new ones, waiting on a concurrent claim of
+        // the same asset, then look for any held by another DAG or
+        // declared external.
         let outputs = dag_outputs(dag);
-        sqlx::query("DELETE FROM asset_producers WHERE dag_name = $1 AND asset <> ALL($2)")
+        sqlx::query("DELETE FROM assets WHERE dag_name = $1 AND asset <> ALL($2)")
             .bind(&dag.name)
             .bind(&outputs)
             .execute(&mut *tx)
             .await
             .map_err(backend)?;
         sqlx::query(
-            "INSERT INTO asset_producers (asset, dag_name) SELECT a, $1 FROM unnest($2::text[]) AS a
-             ON CONFLICT (asset) DO NOTHING",
+            "INSERT INTO assets (asset, dag_name, partitions)
+             SELECT a, $1, $3 FROM unnest($2::text[]) AS a
+             ON CONFLICT (asset) DO UPDATE SET partitions = EXCLUDED.partitions
+             WHERE assets.dag_name = EXCLUDED.dag_name",
         )
         .bind(&dag.name)
         .bind(&outputs)
+        .bind(dag.partitions.as_ref().map(Json))
         .execute(&mut *tx)
         .await
         .map_err(backend)?;
-        let taken: Option<(String, String)> = sqlx::query_as(
-            "SELECT asset, dag_name FROM asset_producers
-             WHERE asset = ANY($2) AND dag_name <> $1 ORDER BY asset COLLATE \"C\" LIMIT 1",
+        let taken: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT asset, dag_name FROM assets
+             WHERE asset = ANY($2) AND dag_name IS DISTINCT FROM $1
+             ORDER BY asset COLLATE \"C\" LIMIT 1",
         )
         .bind(&dag.name)
         .bind(&outputs)
         .fetch_optional(&mut *tx)
         .await
         .map_err(backend)?;
-        if let Some((asset, other)) = taken {
-            return Err(StoreError::AssetProducedElsewhere { asset, dag: other });
+        match taken {
+            Some((asset, Some(other))) => {
+                return Err(StoreError::AssetProducedElsewhere { asset, dag: other });
+            }
+            Some((asset, None)) => return Err(StoreError::ExternalAsset(asset)),
+            None => {}
         }
         sqlx::query(
             "INSERT INTO dag_snapshots (hash, spec) VALUES ($1, $2) ON CONFLICT (hash) DO NOTHING",
@@ -1225,6 +1271,113 @@ impl MetadataStore for PgStore {
                 Ok((key, m))
             })
             .collect()
+    }
+
+    async fn register_external_assets(&self, defs: &[AssetDef]) -> Result<(), StoreError> {
+        let keys: Vec<&str> = defs.iter().map(|d| d.key.as_str()).collect();
+        let partitions: Vec<Option<Json<&PartitionsDef>>> = defs
+            .iter()
+            .map(|d| d.partitions.as_ref().map(Json))
+            .collect();
+        let descriptions: Vec<Option<&str>> =
+            defs.iter().map(|d| d.description.as_deref()).collect();
+        let mut tx = self.pool.begin().await.map_err(backend)?;
+        sqlx::query(
+            "INSERT INTO assets (asset, dag_name, partitions, description)
+             SELECT a, NULL, p, d FROM unnest($1::text[], $2::jsonb[], $3::text[]) AS u(a, p, d)
+             ON CONFLICT (asset) DO UPDATE
+                 SET partitions = EXCLUDED.partitions, description = EXCLUDED.description
+                 WHERE assets.dag_name IS NULL",
+        )
+        .bind(&keys)
+        .bind(&partitions)
+        .bind(&descriptions)
+        .execute(&mut *tx)
+        .await
+        .map_err(backend)?;
+        let taken: Option<(String, String)> = sqlx::query_as(
+            "SELECT asset, dag_name FROM assets WHERE asset = ANY($1) AND dag_name IS NOT NULL
+             ORDER BY asset COLLATE \"C\" LIMIT 1",
+        )
+        .bind(&keys)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(backend)?;
+        if let Some((asset, dag)) = taken {
+            return Err(StoreError::AssetProducedElsewhere { asset, dag });
+        }
+        tx.commit().await.map_err(backend)
+    }
+
+    async fn assets(&self, keys: &[String]) -> Result<Vec<AssetRecord>, StoreError> {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {ASSET_COLUMNS} FROM assets WHERE asset = ANY($1)"
+        )))
+        .bind(keys)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(backend)?
+        .into_iter()
+        .map(asset_from_row)
+        .collect()
+    }
+
+    async fn list_assets(&self) -> Result<Vec<AssetRecord>, StoreError> {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {ASSET_COLUMNS} FROM assets ORDER BY asset COLLATE \"C\""
+        )))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(backend)?
+        .into_iter()
+        .map(asset_from_row)
+        .collect()
+    }
+
+    async fn record_external_materialization(
+        &self,
+        asset: &str,
+        partition: Option<&str>,
+        by: &str,
+    ) -> Result<Materialization, StoreError> {
+        let mut tx = self.pool.begin().await.map_err(backend)?;
+        // Locks the asset row, so a DAG can't claim it meanwhile.
+        let producer: Option<(Option<String>,)> =
+            sqlx::query_as("SELECT dag_name FROM assets WHERE asset = $1 FOR SHARE")
+                .bind(asset)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(backend)?;
+        match producer {
+            None => return Err(StoreError::UnknownAsset(asset.to_owned())),
+            Some((Some(dag),)) => {
+                return Err(StoreError::Invalid(format!(
+                    "asset `{asset}` is written by DAG `{dag}`, not an external system"
+                )));
+            }
+            Some((None,)) => {}
+        }
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO materializations (asset, partition_key, external_by, at)
+             VALUES ($1, $2, $3, $4) RETURNING {MATERIALIZATION_COLUMNS}"
+        )))
+        .bind(asset)
+        .bind(partition)
+        .bind(by)
+        .bind(micros(Utc::now()))
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(backend)?;
+        let m = materialization_from_row(row)?;
+        let change = ChangeKind::Materialized {
+            asset: asset.to_owned(),
+            partition: m.partition.clone(),
+            dag: None,
+            id: m.id,
+        };
+        record(&mut tx, &[change]).await?;
+        tx.commit().await.map_err(backend)?;
+        Ok(m)
     }
 
     async fn list_dags(&self) -> Result<Vec<DagRecord>, StoreError> {

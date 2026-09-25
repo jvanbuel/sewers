@@ -5,13 +5,14 @@ use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 
+use crate::asset::AssetDef;
 use crate::dag::DagSpec;
 use crate::signal::ChangeSignal;
 use crate::state::{RunState, TaskState};
 use crate::store::{
-    Change, ChangeCursor, ChangeKind, CommandRecord, DagRecord, Fence, Lease, Materialization,
-    MaterializationQuery, MetadataStore, NewMaterialization, NewRun, RunCommand, RunPage, RunQuery,
-    RunRecord, StoreError, TaskInstance, lease_expiry,
+    AssetRecord, Change, ChangeCursor, ChangeKind, CommandRecord, DagRecord, Fence, Lease,
+    Materialization, MaterializationQuery, MetadataStore, NewMaterialization, NewRun, Producer,
+    RunCommand, RunPage, RunQuery, RunRecord, StoreError, TaskInstance, TaskProducer, lease_expiry,
 };
 
 /// Non-durable [`MetadataStore`]; clones share the same data.
@@ -37,8 +38,8 @@ struct Inner {
     commands: BTreeMap<u64, CommandRecord>,
     last_command: u64,
     materializations: Vec<Materialization>,
-    /// Asset -> the DAG whose current definition writes it.
-    producers: BTreeMap<String, String>,
+    /// Known assets: DAG outputs and external ones.
+    assets: BTreeMap<String, AssetRecord>,
 }
 
 impl Inner {
@@ -226,17 +227,19 @@ impl MetadataStore for MemoryStore {
             db.record(ChangeKind::Materialized {
                 asset: m.asset.clone(),
                 partition: partition.clone(),
-                dag: dag.clone(),
+                dag: Some(dag.clone()),
                 id,
             });
             db.materializations.push(Materialization {
                 id,
                 asset: m.asset,
                 partition: partition.clone(),
-                dag: dag.clone(),
-                run_id: run_id.to_owned(),
-                task_id: m.task_id,
-                try_number,
+                producer: Producer::Task(TaskProducer {
+                    dag: dag.clone(),
+                    run_id: run_id.to_owned(),
+                    task_id: m.task_id,
+                    try_number,
+                }),
                 at: now,
             });
         }
@@ -564,16 +567,29 @@ impl MetadataStore for MemoryStore {
         let mut db = self.lock();
         let outputs = crate::store::dag_outputs(dag);
         for asset in &outputs {
-            if let Some(other) = db.producers.get(*asset).filter(|d| **d != dag.name) {
-                return Err(StoreError::AssetProducedElsewhere {
-                    asset: (*asset).to_owned(),
-                    dag: other.clone(),
-                });
+            match db.assets.get(*asset).map(|a| &a.producer) {
+                Some(None) => return Err(StoreError::ExternalAsset((*asset).to_owned())),
+                Some(Some(other)) if *other != dag.name => {
+                    return Err(StoreError::AssetProducedElsewhere {
+                        asset: (*asset).to_owned(),
+                        dag: other.clone(),
+                    });
+                }
+                _ => {}
             }
         }
-        db.producers.retain(|_, d| *d != dag.name);
+        db.assets
+            .retain(|_, a| a.producer.as_deref() != Some(dag.name.as_str()));
         for asset in outputs {
-            db.producers.insert(asset.to_owned(), dag.name.clone());
+            db.assets.insert(
+                asset.to_owned(),
+                AssetRecord {
+                    key: asset.to_owned(),
+                    producer: Some(dag.name.clone()),
+                    partitions: dag.partitions.clone(),
+                    description: None,
+                },
+            );
         }
         let hash = crate::store::dag_hash(dag);
         db.dags.entry(hash.clone()).or_insert_with(|| dag.clone());
@@ -645,6 +661,77 @@ impl MetadataStore for MemoryStore {
             }
         }
         Ok(latest)
+    }
+
+    async fn register_external_assets(&self, defs: &[AssetDef]) -> Result<(), StoreError> {
+        let mut db = self.lock();
+        for def in defs {
+            if let Some(Some(dag)) = db.assets.get(&def.key).map(|a| &a.producer) {
+                return Err(StoreError::AssetProducedElsewhere {
+                    asset: def.key.clone(),
+                    dag: dag.clone(),
+                });
+            }
+        }
+        for def in defs {
+            db.assets.insert(
+                def.key.clone(),
+                AssetRecord {
+                    key: def.key.clone(),
+                    producer: None,
+                    partitions: def.partitions.clone(),
+                    description: def.description.clone(),
+                },
+            );
+        }
+        Ok(())
+    }
+
+    async fn assets(&self, keys: &[String]) -> Result<Vec<AssetRecord>, StoreError> {
+        let db = self.lock();
+        Ok(keys
+            .iter()
+            .filter_map(|k| db.assets.get(k).cloned())
+            .collect())
+    }
+
+    async fn list_assets(&self) -> Result<Vec<AssetRecord>, StoreError> {
+        Ok(self.lock().assets.values().cloned().collect())
+    }
+
+    async fn record_external_materialization(
+        &self,
+        asset: &str,
+        partition: Option<&str>,
+        by: &str,
+    ) -> Result<Materialization, StoreError> {
+        let mut db = self.lock();
+        match db.assets.get(asset).map(|a| &a.producer) {
+            None => return Err(StoreError::UnknownAsset(asset.to_owned())),
+            Some(Some(dag)) => {
+                return Err(StoreError::Invalid(format!(
+                    "asset `{asset}` is written by DAG `{dag}`, not an external system"
+                )));
+            }
+            Some(None) => {}
+        }
+        let id = db.materializations.last().map_or(1, |m| m.id + 1);
+        let m = Materialization {
+            id,
+            asset: asset.to_owned(),
+            partition: partition.map(ToOwned::to_owned),
+            producer: Producer::External { by: by.to_owned() },
+            at: Utc::now(),
+        };
+        db.materializations.push(m.clone());
+        db.record(ChangeKind::Materialized {
+            asset: asset.to_owned(),
+            partition: m.partition.clone(),
+            dag: None,
+            id,
+        });
+        self.publish(db);
+        Ok(m)
     }
 }
 

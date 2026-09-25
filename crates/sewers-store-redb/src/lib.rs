@@ -14,10 +14,11 @@ use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, Tab
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sewers_core::{
-    Change, ChangeCursor, ChangeKind, ChangeSignal, CommandRecord, DagRecord, DagSpec, Fence,
-    Lease, Materialization, MaterializationQuery, MetadataStore, NewMaterialization, NewRun,
-    RunCommand, RunPage, RunQuery, RunRecord, RunState, StoreError, TaskInstance, TaskState,
-    check_materializations, dag_outputs, lease_expiry,
+    AssetDef, AssetRecord, Change, ChangeCursor, ChangeKind, ChangeSignal, CommandRecord,
+    DagRecord, DagSpec, Fence, Lease, Materialization, MaterializationQuery, MetadataStore,
+    NewMaterialization, NewRun, Producer, RunCommand, RunPage, RunQuery, RunRecord, RunState,
+    StoreError, TaskInstance, TaskProducer, TaskState, check_materializations, dag_outputs,
+    lease_expiry,
 };
 
 /// run_id -> JSON [`RunRecord`]
@@ -51,8 +52,11 @@ const MATERIALIZATIONS_BY_ASSET: TableDefinition<(&str, u64), ()> =
 /// (asset, partition) -> id of its latest materialization.
 const LATEST_MATERIALIZATION: TableDefinition<(&str, &str), u64> =
     TableDefinition::new("latest_materialization");
-/// asset -> the DAG whose current definition writes it.
+/// Before external assets: asset -> the DAG writing it. Migrated into
+/// ASSETS when a file is opened.
 const PRODUCERS: TableDefinition<&str, &str> = TableDefinition::new("asset_producers");
+/// asset key -> JSON [`AssetRecord`]: DAG outputs and external assets.
+const ASSETS: TableDefinition<&str, &str> = TableDefinition::new("assets");
 const LAST_MATERIALIZATION_ID: &str = "last_materialization_id";
 /// run_id -> JSON [`LeaseRow`]
 const LEASES: TableDefinition<&str, &str> = TableDefinition::new("leases");
@@ -118,6 +122,51 @@ fn check_fence(
     }
 }
 
+/// Moves the `asset_producers` table of files from before external assets
+/// into `assets`, with each producing DAG's partitions.
+fn migrate_producers(txn: &redb::WriteTransaction) -> Result<(), StoreError> {
+    let old: Vec<(String, String)> = {
+        let Ok(table) = txn.open_table(PRODUCERS) else {
+            return Ok(());
+        };
+        let mut old = Vec::new();
+        for entry in db!(table.iter())? {
+            let (k, v) = db!(entry)?;
+            old.push((k.value().to_owned(), v.value().to_owned()));
+        }
+        old
+    };
+    if old.is_empty() {
+        return Ok(());
+    }
+    {
+        let registry = db!(txn.open_table(REGISTRY))?;
+        let dags = db!(txn.open_table(DAGS))?;
+        let mut assets = db!(txn.open_table(ASSETS))?;
+        for (asset, dag) in old {
+            let partitions = match db!(registry.get(dag.as_str()))? {
+                Some(raw) => {
+                    let hash = de::<DagRecord>(raw.value())?.dag_hash;
+                    match db!(dags.get(hash.as_str()))? {
+                        Some(raw) => de::<DagSpec>(raw.value())?.partitions,
+                        None => None,
+                    }
+                }
+                None => None,
+            };
+            let record = AssetRecord {
+                key: asset.clone(),
+                producer: Some(dag),
+                partitions,
+                description: None,
+            };
+            db!(assets.insert(asset.as_str(), ser(&record)?.as_str()))?;
+        }
+    }
+    db!(txn.delete_table(PRODUCERS))?;
+    Ok(())
+}
+
 /// Cheaply cloneable handle to a redb metadata database.
 #[derive(Clone)]
 pub struct RedbStore {
@@ -149,7 +198,8 @@ impl RedbStore {
         db!(txn.open_table(MATERIALIZATIONS))?;
         db!(txn.open_table(MATERIALIZATIONS_BY_ASSET))?;
         db!(txn.open_table(LATEST_MATERIALIZATION))?;
-        db!(txn.open_table(PRODUCERS))?;
+        db!(txn.open_table(ASSETS))?;
+        migrate_producers(&txn)?;
         // Files written before the indexes existed: build them once.
         let (runs, indexed) = (
             db!(db!(txn.open_table(RUNS))?.len())?,
@@ -435,6 +485,36 @@ impl MetadataStore for RedbStore {
         self.blocking(move |db| db.latest_materializations(&asset, &partitions))
             .await
     }
+
+    async fn register_external_assets(&self, defs: &[AssetDef]) -> Result<(), StoreError> {
+        let defs = defs.to_vec();
+        self.blocking(move |db| db.register_external_assets(&defs))
+            .await
+    }
+
+    async fn assets(&self, keys: &[String]) -> Result<Vec<AssetRecord>, StoreError> {
+        let keys = keys.to_vec();
+        self.blocking(move |db| db.assets(Some(&keys))).await
+    }
+
+    async fn list_assets(&self) -> Result<Vec<AssetRecord>, StoreError> {
+        self.blocking(|db| db.assets(None)).await
+    }
+
+    async fn record_external_materialization(
+        &self,
+        asset: &str,
+        partition: Option<&str>,
+        by: &str,
+    ) -> Result<Materialization, StoreError> {
+        let (asset, partition, by) = (
+            asset.to_owned(),
+            partition.map(ToOwned::to_owned),
+            by.to_owned(),
+        );
+        self.blocking(move |db| db.record_external_materialization(&asset, partition, &by))
+            .await
+    }
 }
 
 impl Inner {
@@ -717,10 +797,12 @@ impl Inner {
                         id,
                         asset: m.asset,
                         partition: run.partition.clone(),
-                        dag: dag.clone(),
-                        run_id: run_id.to_owned(),
-                        task_id: m.task_id,
-                        try_number,
+                        producer: Producer::Task(TaskProducer {
+                            dag: dag.clone(),
+                            run_id: run_id.to_owned(),
+                            task_id: m.task_id,
+                            try_number,
+                        }),
                         at,
                     };
                     db!(all.insert(id, ser(&record)?.as_str()))?;
@@ -731,7 +813,7 @@ impl Inner {
                     kinds.push(ChangeKind::Materialized {
                         asset: record.asset,
                         partition: record.partition,
-                        dag: dag.clone(),
+                        dag: Some(dag.clone()),
                         id,
                     });
                 }
@@ -739,6 +821,100 @@ impl Inner {
             }
         }
         self.commit_recording(txn, kinds)
+    }
+
+    fn register_external_assets(&self, defs: &[AssetDef]) -> Result<(), StoreError> {
+        let txn = db!(self.db.begin_write())?;
+        {
+            let mut assets = db!(txn.open_table(ASSETS))?;
+            for def in defs {
+                if let Some(raw) = db!(assets.get(def.key.as_str()))?
+                    && let Some(dag) = de::<AssetRecord>(raw.value())?.producer
+                {
+                    return Err(StoreError::AssetProducedElsewhere {
+                        asset: def.key.clone(),
+                        dag,
+                    });
+                }
+            }
+            for def in defs {
+                let record = AssetRecord {
+                    key: def.key.clone(),
+                    producer: None,
+                    partitions: def.partitions.clone(),
+                    description: def.description.clone(),
+                };
+                db!(assets.insert(def.key.as_str(), ser(&record)?.as_str()))?;
+            }
+        }
+        self.commit_recording(txn, Vec::new())
+    }
+
+    /// The assets named `keys`, or all of them (by key).
+    fn assets(&self, keys: Option<&[String]>) -> Result<Vec<AssetRecord>, StoreError> {
+        let txn = db!(self.db.begin_read())?;
+        let assets = db!(txn.open_table(ASSETS))?;
+        let mut out = Vec::new();
+        match keys {
+            Some(keys) => {
+                for key in keys {
+                    if let Some(raw) = db!(assets.get(key.as_str()))? {
+                        out.push(de(raw.value())?);
+                    }
+                }
+            }
+            None => {
+                for entry in db!(assets.iter())? {
+                    out.push(de(db!(entry)?.1.value())?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn record_external_materialization(
+        &self,
+        asset: &str,
+        partition: Option<String>,
+        by: &str,
+    ) -> Result<Materialization, StoreError> {
+        let txn = db!(self.db.begin_write())?;
+        let record = {
+            match db!(db!(txn.open_table(ASSETS))?.get(asset))? {
+                None => return Err(StoreError::UnknownAsset(asset.to_owned())),
+                Some(raw) => {
+                    if let Some(dag) = de::<AssetRecord>(raw.value())?.producer {
+                        return Err(StoreError::Invalid(format!(
+                            "asset `{asset}` is written by DAG `{dag}`, not an external system"
+                        )));
+                    }
+                }
+            }
+            let mut meta = db!(txn.open_table(META))?;
+            let id = db!(meta.get(LAST_MATERIALIZATION_ID))?.map_or(0, |v| v.value()) + 1;
+            db!(meta.insert(LAST_MATERIALIZATION_ID, id))?;
+            let record = Materialization {
+                id,
+                asset: asset.to_owned(),
+                partition,
+                producer: Producer::External { by: by.to_owned() },
+                at: Utc::now(),
+            };
+            db!(db!(txn.open_table(MATERIALIZATIONS))?.insert(id, ser(&record)?.as_str()))?;
+            db!(db!(txn.open_table(MATERIALIZATIONS_BY_ASSET))?.insert((asset, id), ()))?;
+            if let Some(p) = &record.partition {
+                db!(db!(txn.open_table(LATEST_MATERIALIZATION))?.insert((asset, p.as_str()), id))?;
+            }
+            record
+        };
+        let change = ChangeKind::Materialized {
+            asset: asset.to_owned(),
+            partition: record.partition.clone(),
+            dag: None,
+            id: record.id,
+        };
+        self.commit_recording(txn, vec![change])?;
+        Ok(record)
     }
 
     fn materializations(
@@ -1082,16 +1258,19 @@ impl Inner {
         let now = Utc::now();
         let txn = db!(self.db.begin_write())?;
         let record = {
-            let mut producers = db!(txn.open_table(PRODUCERS))?;
+            let mut assets = db!(txn.open_table(ASSETS))?;
             let outputs = dag_outputs(dag);
             for asset in &outputs {
-                if let Some(other) = db!(producers.get(*asset))? {
-                    let other = other.value();
-                    if other != dag.name {
-                        return Err(StoreError::AssetProducedElsewhere {
-                            asset: (*asset).to_owned(),
-                            dag: other.to_owned(),
-                        });
+                if let Some(raw) = db!(assets.get(*asset))? {
+                    match de::<AssetRecord>(raw.value())?.producer {
+                        None => return Err(StoreError::ExternalAsset((*asset).to_owned())),
+                        Some(other) if other != dag.name => {
+                            return Err(StoreError::AssetProducedElsewhere {
+                                asset: (*asset).to_owned(),
+                                dag: other,
+                            });
+                        }
+                        Some(_) => {}
                     }
                 }
             }
@@ -1106,11 +1285,17 @@ impl Inner {
                     None => return Err(StoreError::Corrupt(format!("snapshot {hash} is missing"))),
                 };
                 for asset in dag_outputs(&old) {
-                    db!(producers.remove(asset))?;
+                    db!(assets.remove(asset))?;
                 }
             }
             for asset in outputs {
-                db!(producers.insert(asset, dag.name.as_str()))?;
+                let record = AssetRecord {
+                    key: asset.to_owned(),
+                    producer: Some(dag.name.clone()),
+                    partitions: dag.partitions.clone(),
+                    description: None,
+                };
+                db!(assets.insert(asset, ser(&record)?.as_str()))?;
             }
             let mut dags = db!(txn.open_table(DAGS))?;
             if db!(dags.get(hash.as_str()))?.is_none() {
@@ -1278,6 +1463,36 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(page.runs.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn migrates_asset_producers_of_older_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.redb");
+        let dag = conformance::assets::dag_with_outputs("orders", true, &["lake/orders"]);
+        {
+            let store = RedbStore::open(&path).unwrap();
+            store.register_dag(&dag, "s").await.unwrap();
+            // What the previous version left behind: producers by name only.
+            let txn = store.inner.db.begin_write().unwrap();
+            txn.delete_table(ASSETS).unwrap();
+            txn.open_table(PRODUCERS)
+                .unwrap()
+                .insert("lake/orders", "orders")
+                .unwrap();
+            txn.commit().unwrap();
+        }
+        let store = RedbStore::open(&path).unwrap();
+        let assets = store.list_assets().await.unwrap();
+        assert_eq!(assets.len(), 1);
+        assert_eq!(assets[0].producer.as_deref(), Some("orders"));
+        assert_eq!(assets[0].partitions, dag.partitions);
+        // Still one producer per asset.
+        let other = conformance::assets::dag_with_outputs("other", true, &["lake/orders"]);
+        assert!(matches!(
+            store.register_dag(&other, "s").await,
+            Err(StoreError::AssetProducedElsewhere { .. })
+        ));
     }
 
     #[tokio::test]

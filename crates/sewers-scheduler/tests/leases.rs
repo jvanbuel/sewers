@@ -444,4 +444,26 @@ impl MetadataStore for Stealable {
     ) -> Result<std::collections::BTreeMap<String, sewers_core::Materialization>, StoreError> {
         self.inner.latest_materializations(asset, partitions).await
     }
+    async fn register_external_assets(
+        &self,
+        defs: &[sewers_core::AssetDef],
+    ) -> Result<(), StoreError> {
+        self.inner.register_external_assets(defs).await
+    }
+    async fn assets(&self, keys: &[String]) -> Result<Vec<sewers_core::AssetRecord>, StoreError> {
+        self.inner.assets(keys).await
+    }
+    async fn list_assets(&self) -> Result<Vec<sewers_core::AssetRecord>, StoreError> {
+        self.inner.list_assets().await
+    }
+    async fn record_external_materialization(
+        &self,
+        asset: &str,
+        partition: Option<&str>,
+        by: &str,
+    ) -> Result<sewers_core::Materialization, StoreError> {
+        self.inner
+            .record_external_materialization(asset, partition, by)
+            .await
+    }
 }

@@ -817,10 +817,9 @@
           },
           {
             "type": "object",
-            "description": "A task wrote a partition of an asset (`partition` is null for\nunpartitioned runs); `id` identifies the materialization.",
+            "description": "A partition of an asset was written (`partition` is null for\nunpartitioned assets), by a DAG, or by an external system (`dag` is\nnull); `id` identifies the materialization.",
             "required": [
               "asset",
-              "dag",
               "id",
               "type"
             ],
@@ -829,7 +828,10 @@
                 "type": "string"
               },
               "dag": {
-                "type": "string"
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "id": {
                 "type": "integer",

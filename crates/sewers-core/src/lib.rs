@@ -39,9 +39,9 @@ pub use runner::{
 pub use signal::ChangeSignal;
 pub use state::{RunState, TaskState};
 pub use store::{
-    Change, ChangeCursor, ChangeKind, CommandRecord, DagRecord, Fence, Lease, Materialization,
-    MaterializationQuery, MetadataStore, NewMaterialization, NewRun, RunCommand, RunCursor,
-    RunPage, RunQuery, RunRecord, RunTrigger, StoreError, TaskInstance, check_materializations,
-    dag_hash, dag_outputs, lease_expiry,
+    AssetRecord, Change, ChangeCursor, ChangeKind, CommandRecord, DagRecord, Fence, Lease,
+    Materialization, MaterializationQuery, MetadataStore, NewMaterialization, NewRun, Producer,
+    RunCommand, RunCursor, RunPage, RunQuery, RunRecord, RunTrigger, StoreError, TaskInstance,
+    TaskProducer, check_materializations, dag_hash, dag_outputs, lease_expiry,
 };
 pub use trigger::{Readiness, TriggerRule, UpstreamCounts};

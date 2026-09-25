@@ -27,7 +27,10 @@ impl Env {
             .unwrap()
             .into_iter()
             .rev()
-            .map(|m| (m.partition, m.task_id, m.try_number))
+            .map(|m| {
+                let t = m.task().expect("written by a task").clone();
+                (m.partition, t.task_id, t.try_number)
+            })
             .collect()
     }
 }

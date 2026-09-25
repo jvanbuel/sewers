@@ -13,7 +13,9 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::asset::{AssetDef, ConsumedInput};
 use crate::dag::DagSpec;
+use crate::partition::PartitionsDef;
 use crate::state::{RunState, TaskState};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -30,6 +32,9 @@ pub struct RunRecord {
     pub trigger: RunTrigger,
     /// The partition this run materialises, for partitioned DAGs.
     pub partition: Option<String>,
+    /// The materializations of its input assets it was created for
+    /// (asset-triggered runs; empty otherwise).
+    pub inputs: Vec<ConsumedInput>,
     /// The point in time this run is *for*: its schedule tick, or its
     /// creation time for manual runs. Stable across retries and takeovers,
     /// so tasks can use it to process the same data slice every time.
@@ -52,6 +57,9 @@ pub enum RunTrigger {
     Schedule,
     /// A backfill (one of the runs it queued, one per partition).
     Backfill { id: String },
+    /// New materializations of the DAG's input assets (`schedule: {
+    /// assets }`); the run records which ones in `inputs`.
+    Asset,
 }
 
 /// On-disk form, accepting records written by older versions.
@@ -65,6 +73,8 @@ struct StoredRunRecord {
     trigger: RunTrigger,
     #[serde(default)]
     partition: Option<String>,
+    #[serde(default)]
+    inputs: Vec<ConsumedInput>,
     #[serde(default)]
     logical_time: Option<DateTime<Utc>>,
     created_at: DateTime<Utc>,
@@ -95,6 +105,7 @@ impl From<StoredRunRecord> for RunRecord {
             state: r.state,
             trigger: r.trigger,
             partition: r.partition,
+            inputs: r.inputs,
             created_at: r.created_at,
             ended_at: r.ended_at,
         }
@@ -112,6 +123,8 @@ pub struct NewRun<'a> {
     pub logical_time: Option<DateTime<Utc>>,
     pub partition: Option<String>,
     pub trigger: RunTrigger,
+    /// See [`RunRecord::inputs`].
+    pub inputs: Vec<ConsumedInput>,
     /// Created `queued` (waiting for [`MetadataStore::start_queued_runs`])
     /// rather than `running`.
     pub queued: bool,
@@ -125,6 +138,7 @@ impl<'a> NewRun<'a> {
             logical_time: None,
             partition: None,
             trigger: RunTrigger::Manual,
+            inputs: Vec::new(),
             queued: false,
         }
     }
@@ -148,6 +162,11 @@ impl<'a> NewRun<'a> {
         self.queued = true;
         self
     }
+
+    pub fn inputs(mut self, inputs: Vec<ConsumedInput>) -> Self {
+        self.inputs = inputs;
+        self
+    }
 }
 
 impl RunRecord {
@@ -164,6 +183,7 @@ impl RunRecord {
             },
             trigger: new.trigger.clone(),
             partition: new.partition.clone(),
+            inputs: new.inputs.clone(),
             logical_time: new.logical_time.unwrap_or(now),
             created_at: now,
             started_at: (!new.queued).then_some(now),
@@ -332,8 +352,8 @@ pub enum ChangeKind {
     Materialized {
         asset: String,
         partition: Option<String>,
-        /// The producing DAG.
-        dag: String,
+        /// The producing DAG (none for an external system).
+        dag: Option<String>,
         /// The [`Materialization::id`].
         id: u64,
     },
@@ -371,21 +391,104 @@ pub struct CommandRecord {
     pub at: DateTime<Utc>,
 }
 
-/// A record that a task wrote one partition of an asset (or the whole
-/// asset, for unpartitioned runs).
+/// A record that one partition of an asset (or the whole asset, for
+/// unpartitioned ones) was written, by a task or an external system.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "StoredMaterialization")]
 pub struct Materialization {
     /// Increases with every materialization recorded in the store.
     pub id: u64,
     pub asset: String,
-    /// The producing run's partition.
+    /// The producing run's partition, or the one an external system
+    /// reported.
     pub partition: Option<String>,
+    pub producer: Producer,
+    pub at: DateTime<Utc>,
+}
+
+/// What wrote a materialization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Producer {
+    Task(TaskProducer),
+    /// Reported by a system outside sewers (see
+    /// [`MetadataStore::record_external_materialization`]).
+    External {
+        by: String,
+    },
+}
+
+/// The attempt of a task that wrote a materialization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskProducer {
     pub dag: String,
     pub run_id: String,
     pub task_id: String,
-    /// The attempt that wrote it.
     pub try_number: u32,
-    pub at: DateTime<Utc>,
+}
+
+impl Materialization {
+    /// The task attempt that wrote it, unless an external system did.
+    pub fn task(&self) -> Option<&TaskProducer> {
+        match &self.producer {
+            Producer::Task(t) => Some(t),
+            Producer::External { .. } => None,
+        }
+    }
+
+    /// The producing DAG, for materializations written by tasks.
+    pub fn dag(&self) -> Option<&str> {
+        self.task().map(|t| t.dag.as_str())
+    }
+}
+
+/// On-disk form, also accepting the flat task fields of version 0.1's
+/// first materializations.
+#[derive(Deserialize)]
+struct StoredMaterialization {
+    id: u64,
+    asset: String,
+    partition: Option<String>,
+    #[serde(default)]
+    producer: Option<Producer>,
+    #[serde(default)]
+    dag: String,
+    #[serde(default)]
+    run_id: String,
+    #[serde(default)]
+    task_id: String,
+    #[serde(default)]
+    try_number: u32,
+    at: DateTime<Utc>,
+}
+
+impl From<StoredMaterialization> for Materialization {
+    fn from(m: StoredMaterialization) -> Self {
+        Self {
+            id: m.id,
+            asset: m.asset,
+            partition: m.partition,
+            producer: m.producer.unwrap_or(Producer::Task(TaskProducer {
+                dag: m.dag,
+                run_id: m.run_id,
+                task_id: m.task_id,
+                try_number: m.try_number,
+            })),
+            at: m.at,
+        }
+    }
+}
+
+/// An asset known to the store: written by a registered DAG, or declared
+/// external.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetRecord {
+    pub key: String,
+    /// The DAG that writes it; `None` for an external asset.
+    pub producer: Option<String>,
+    /// Its partitions: the producing DAG's, or as declared.
+    pub partitions: Option<PartitionsDef>,
+    pub description: Option<String>,
 }
 
 /// An asset a task wrote, to record with the commit that makes the task
@@ -613,6 +716,10 @@ pub enum StoreError {
     Invalid(String),
     #[error("asset `{asset}` is already written by DAG `{dag}`")]
     AssetProducedElsewhere { asset: String, dag: String },
+    #[error("asset `{0}` is written outside sewers, so no DAG can write it")]
+    ExternalAsset(String),
+    #[error("asset `{0}` is not known")]
+    UnknownAsset(String),
     #[error("corrupt record: {0}")]
     Corrupt(String),
     /// Backend-specific failure (I/O, connection, ...).
@@ -858,7 +965,9 @@ pub trait MetadataStore: Clone + Send + Sync + 'static {
     ///
     /// Each asset is written by one DAG: fails with
     /// [`StoreError::AssetProducedElsewhere`], changing nothing, if another
-    /// registered DAG's current definition has one of `dag`'s outputs.
+    /// registered DAG's current definition has one of `dag`'s outputs, or
+    /// [`StoreError::ExternalAsset`] if one is declared external. The
+    /// outputs are recorded as assets with the DAG's partitions.
     fn register_dag(
         &self,
         dag: &DagSpec,
@@ -895,6 +1004,35 @@ pub trait MetadataStore: Clone + Send + Sync + 'static {
         asset: &str,
         partitions: &[String],
     ) -> impl Future<Output = Result<BTreeMap<String, Materialization>, StoreError>> + Send;
+
+    /// Declares (or updates) assets written outside sewers. Fails with
+    /// [`StoreError::AssetProducedElsewhere`], changing nothing, if a DAG
+    /// writes one of them.
+    fn register_external_assets(
+        &self,
+        defs: &[AssetDef],
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// The known assets among `keys` (in no particular order).
+    fn assets(
+        &self,
+        keys: &[String],
+    ) -> impl Future<Output = Result<Vec<AssetRecord>, StoreError>> + Send;
+
+    /// Every known asset, by key.
+    fn list_assets(&self) -> impl Future<Output = Result<Vec<AssetRecord>, StoreError>> + Send;
+
+    /// Records that an external system (`by`) wrote `partition` of the
+    /// external asset `asset`, with a [`ChangeKind::Materialized`]. Fails
+    /// with [`StoreError::UnknownAsset`] for an asset never declared, or
+    /// [`StoreError::Invalid`] for one a DAG writes. Partition keys are the
+    /// caller's to check.
+    fn record_external_materialization(
+        &self,
+        asset: &str,
+        partition: Option<&str>,
+        by: &str,
+    ) -> impl Future<Output = Result<Materialization, StoreError>> + Send;
 }
 
 #[cfg(test)]
@@ -937,5 +1075,24 @@ mod tests {
         // And the current form round-trips.
         let back: RunRecord = serde_json::from_str(&serde_json::to_string(&run).unwrap()).unwrap();
         assert_eq!(back, run);
+    }
+
+    #[test]
+    fn materializations_from_before_external_assets_still_read() {
+        let legacy = r#"{"id":3,"asset":"lake/x","partition":"2026-09-23","dag":"d",
+            "run_id":"r","task_id":"t","try_number":2,"at":"2026-09-24T00:00:00Z"}"#;
+        let m: Materialization = serde_json::from_str(legacy).unwrap();
+        assert_eq!(
+            m.task(),
+            Some(&TaskProducer {
+                dag: "d".into(),
+                run_id: "r".into(),
+                task_id: "t".into(),
+                try_number: 2
+            })
+        );
+        let back: Materialization =
+            serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
+        assert_eq!(back, m);
     }
 }

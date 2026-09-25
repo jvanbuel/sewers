@@ -1,0 +1,25 @@
+# Quickstart: one container that schedules the example DAG and serves the
+# API, with metadata (redb) and task logs on a local volume. No database
+# server, no cloud storage.
+#
+#   SEWERS_API_TOKEN=pick-a-secret docker compose up --build
+#   open http://localhost:8080/api/v1/docs
+#
+# See deploy/compose/postgres.yml for several schedulers on PostgreSQL.
+services:
+  sewers:
+    build: .
+    image: sewers:local
+    command: [serve, /dags/hello.yaml, --listen, "0.0.0.0:8080", --insecure-cookies]
+    environment:
+      SEWERS_API_TOKEN: ${SEWERS_API_TOKEN:?set SEWERS_API_TOKEN to a secret}
+    ports:
+      - "127.0.0.1:${SEWERS_PORT:-8080}:8080"
+    volumes:
+      - ./examples/quickstart:/dags:ro
+      - sewers-data:/data
+    stop_signal: SIGTERM
+    restart: unless-stopped
+
+volumes:
+  sewers-data:

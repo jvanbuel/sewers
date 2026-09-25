@@ -39,3 +39,20 @@ jobs:
       - run: cargo test --workspace
       - run: cargo test -p sewers --no-default-features
       - run: ./scripts/check-layering.sh
+
+  # The documented docker compose setups, end to end: build the image, bring
+  # each setup up, and check a scheduled run and its log through the API.
+  quickstart:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          tags: sewers:local
+          load: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - run: QUICKSTART_NO_BUILD=1 scripts/quickstart-test.sh docker-compose.yml
+      - run: QUICKSTART_NO_BUILD=1 scripts/quickstart-test.sh deploy/compose/postgres.yml

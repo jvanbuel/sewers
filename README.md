@@ -27,6 +27,28 @@ sandboxed **WebAssembly** (wasmtime) as well as native process task runners.
    └───────────────────┘    └───────────────────┘
 ```
 
+## Quickstart
+
+Nothing but Docker: one container schedules an example DAG every 15 seconds
+and serves the API, keeping its metadata (redb) and task logs on a local
+volume.
+
+```sh
+SEWERS_API_TOKEN=pick-a-secret docker compose up --build
+curl -H "Authorization: Bearer pick-a-secret" localhost:8080/api/v1/runs
+```
+
+Interactive API docs are at <http://localhost:8080/api/v1/docs>. To try
+several schedulers on PostgreSQL with a separate API process (still no
+cloud storage: logs go to a shared volume), use
+`docker compose -f deploy/compose/postgres.yml up --build`. Without Docker:
+`cargo run -p sewers -- serve examples/quickstart/hello.yaml --listen
+127.0.0.1:8080 --no-auth`.
+
+Remote log storage (`--log-store s3://…`) is optional: it is only needed
+when the API runs on a different host than the schedulers and there is no
+shared filesystem.
+
 ## Why not an ECS?
 
 An ECS (specs, bevy_ecs, hecs) optimises cache-friendly iteration over many

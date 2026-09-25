@@ -18,6 +18,11 @@ cargo test -p sewers --no-default-features
 ./scripts/check-layering.sh
 ```
 
+When changing the Dockerfile, compose files, example DAGs or CLI flags they
+use, also run `scripts/quickstart-test.sh` and
+`scripts/quickstart-test.sh deploy/compose/postgres.yml` (needs Docker; CI
+runs both).
+
 Postgres-backed tests (`sewers-store-postgres`, and the CLI's Postgres test)
 skip unless `SEWERS_TEST_POSTGRES_URL` points at a server, e.g.
 `postgresql://postgres@127.0.0.1:5432/sewers_test`. CI provides one; set it

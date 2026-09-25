@@ -1,0 +1,58 @@
+# Several schedulers and a separate API on PostgreSQL, still without cloud
+# storage: the schedulers ship task logs to a shared volume (`file://`),
+# which the API reads. Swap it for `s3://…` etc. in production.
+#
+#   SEWERS_API_TOKEN=pick-a-secret docker compose -f deploy/compose/postgres.yml up --build
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: sewers
+      POSTGRES_PASSWORD: sewers
+      POSTGRES_DB: sewers
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "sewers"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  scheduler:
+    build: ../..
+    image: sewers:local
+    command: [serve, /dags/hello.yaml]
+    deploy:
+      replicas: 2
+    environment: &sewers-env
+      SEWERS_DB: postgres://sewers:sewers@postgres:5432/sewers
+      SEWERS_LOG_STORE: file:///var/lib/sewers/logs
+    volumes:
+      - ../../examples/quickstart:/dags:ro
+      - shared-logs:/var/lib/sewers/logs
+    depends_on:
+      postgres:
+        condition: service_healthy
+    stop_signal: SIGTERM
+    restart: unless-stopped
+
+  api:
+    image: sewers:local
+    command: [api, --listen, "0.0.0.0:8080", --insecure-cookies]
+    environment:
+      <<: *sewers-env
+      SEWERS_API_TOKEN: ${SEWERS_API_TOKEN:?set SEWERS_API_TOKEN to a secret}
+    ports:
+      - "127.0.0.1:${SEWERS_PORT:-8080}:8080"
+    volumes:
+      - shared-logs:/var/lib/sewers/logs:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      scheduler:
+        condition: service_started
+    restart: unless-stopped
+
+volumes:
+  pg-data:
+  shared-logs:

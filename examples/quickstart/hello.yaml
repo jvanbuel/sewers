@@ -1,0 +1,19 @@
+# The quickstart DAG: two tasks, every 15 seconds.
+name: hello
+description: Says hello, then reports how many runs this instance has done.
+schedule: "*/15 * * * * *"
+defaults:
+  retries: 1
+  timeout_secs: 30
+
+tasks:
+  - id: greet
+    run:
+      type: process
+      command: [sh, -c, 'echo "Hello from sewers (run $SEWERS_RUN_ID, attempt $SEWERS_TRY_NUMBER, for $SEWERS_LOGICAL_TIME)"']
+
+  - id: report
+    depends_on: [greet]
+    run:
+      type: process
+      command: [sh, -c, 'echo "greeted at $(date -u +%H:%M:%S)"']

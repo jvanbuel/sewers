@@ -312,9 +312,13 @@ async fn two_serve_processes_share_a_schedule() {
     let url = format!("{base}{sep}options=-c%20search_path%3D{schema}");
 
     let dir = tempfile::tempdir().unwrap();
+    // A cron tick is skipped while `max_active_runs` runs are unfinished
+    // (by design). With 1, a run that outlives a second on a loaded
+    // machine makes the next tick be skipped; with 3, a gap in the ticks
+    // below can only mean a daemon failed to fire.
     std::fs::write(
         dir.path().join("tick.yaml"),
-        "name: tick\nschedule: \"* * * * * *\"\ntasks:\n  - { id: t, run: { type: empty } }\n",
+        "name: tick\nschedule: \"* * * * * *\"\nmax_active_runs: 3\ntasks:\n  - { id: t, run: { type: empty } }\n",
     )
     .unwrap();
     // Create the schema before the two processes race to migrate it.

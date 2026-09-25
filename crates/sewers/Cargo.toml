@@ -26,7 +26,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [features]
-default = ["process", "wasm", "postgres", "api", "aws", "gcp", "azure"]
+default = ["process", "wasm", "postgres", "api", "ui", "aws", "gcp", "azure"]
 process = ["dep:sewers-runner-process"]
 wasm = ["dep:sewers-runner-wasm"]
 postgres = ["dep:sewers-store-postgres"]
@@ -36,6 +36,8 @@ gcp = ["sewers-logs/gcp"]
 azure = ["sewers-logs/azure"]
 # The REST API (`serve --listen`, `sewers api`).
 api = ["dep:sewers-api", "dep:axum", "tokio/net"]
+# The web UI at `/` of the API (embeds web/build; a placeholder if unbuilt).
+ui = ["api", "sewers-api/ui"]
 
 [dev-dependencies]
 serde_json.workspace = true

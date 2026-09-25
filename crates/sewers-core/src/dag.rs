@@ -174,6 +174,35 @@ pub enum DagError {
     InvalidSchedule { schedule: String, reason: String },
 }
 
+/// A topological order of an acyclic `graph` that, among tasks ready at
+/// the same time, takes the one defined first (Kahn's algorithm with a
+/// priority queue; node index == definition position).
+fn stable_order(graph: &DiGraph<usize, ()>) -> Vec<NodeIndex> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    let mut waiting: Vec<usize> = graph
+        .node_indices()
+        .map(|n| graph.neighbors_directed(n, Direction::Incoming).count())
+        .collect();
+    let mut ready: BinaryHeap<Reverse<NodeIndex>> = graph
+        .node_indices()
+        .filter(|n| waiting[n.index()] == 0)
+        .map(Reverse)
+        .collect();
+    let mut order = Vec::with_capacity(graph.node_count());
+    while let Some(Reverse(n)) = ready.pop() {
+        order.push(n);
+        for d in graph.neighbors_directed(n, Direction::Outgoing) {
+            waiting[d.index()] -= 1;
+            if waiting[d.index()] == 0 {
+                ready.push(Reverse(d));
+            }
+        }
+    }
+    order
+}
+
 /// A validated DAG.
 #[derive(Debug, Clone)]
 pub struct Dag {
@@ -274,8 +303,11 @@ impl Dag {
             }
         }
 
-        let topo = toposort(&graph, None)
+        // petgraph finds (and names) a cycle; the order itself comes from
+        // `stable_order`, so tasks nothing orders stay as written.
+        toposort(&graph, None)
             .map_err(|cycle| DagError::Cycle(spec.tasks[graph[cycle.node_id()]].id.clone()))?;
+        let topo = stable_order(&graph);
 
         Ok(Self {
             spec,
@@ -338,7 +370,8 @@ impl Dag {
         self.index.get(id).map(|&n| &self.spec.tasks[self.graph[n]])
     }
 
-    /// Task ids in a topological order (every task after all of its upstreams).
+    /// Task ids in a topological order (every task after all of its
+    /// upstreams), keeping definition order where dependencies allow.
     pub fn topological_order(&self) -> impl Iterator<Item = &str> + '_ {
         self.topo
             .iter()
@@ -635,6 +668,43 @@ tasks:
         assert!(
             matches!(err, DagError::UnknownTask(ref t) if t == "nope"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn topological_order_follows_the_definition_where_it_can() {
+        // Nothing forces an order between the roots or the middle tasks, so
+        // they keep the order they were written in (what people expect to
+        // see, e.g. as grid rows).
+        let dag = parse(
+            r#"
+name: x
+tasks:
+  - { id: zeta, run: { type: empty } }
+  - { id: alpha, run: { type: empty } }
+  - { id: mid2, depends_on: [zeta], run: { type: empty } }
+  - { id: mid1, depends_on: [alpha], run: { type: empty } }
+  - { id: end, depends_on: [mid1, mid2], run: { type: empty } }
+  - { id: early, depends_on: [end], run: { type: empty } }
+"#,
+        )
+        .unwrap();
+        let order: Vec<_> = dag.topological_order().collect();
+        assert_eq!(order, ["zeta", "alpha", "mid2", "mid1", "end", "early"]);
+
+        // Dependencies still win over definition order.
+        let dag = parse(
+            r#"
+name: y
+tasks:
+  - { id: last, depends_on: [first], run: { type: empty } }
+  - { id: first, run: { type: empty } }
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            dag.topological_order().collect::<Vec<_>>(),
+            ["first", "last"]
         );
     }
 

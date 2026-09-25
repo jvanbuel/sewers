@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 axum.workspace = true
+mime_guess = { version = "2", optional = true }
+rust-embed = { version = "8", optional = true, features = ["debug-embed", "interpolate-folder-path"] }
 base64.workspace = true
 chrono.workspace = true
 futures-util.workspace = true
@@ -24,6 +26,10 @@ tracing.workspace = true
 utoipa.workspace = true
 utoipa-axum.workspace = true
 utoipa-scalar.workspace = true
+
+[features]
+# Serve the web UI (web/build, embedded at compile time) at `/`.
+ui = ["dep:rust-embed", "dep:mime_guess"]
 
 [dev-dependencies]
 futures-util.workspace = true

@@ -1,7 +1,7 @@
 # Proposal: REST API, partitioned assets and a web UI
 
-Status: **phases 1–3 implemented** (see the "as implemented" sections at
-the end); phases 4–8 proposed. Written against `main` at `3c94a0a`.
+Status: **phases 1–4 implemented** (see the "as implemented" sections at
+the end); phases 5–8 proposed. Written against `main` at `3c94a0a`.
 
 Decisions already taken:
 
@@ -589,3 +589,25 @@ and CLI commit after them. Differences from the proposal:
   character across events.
 - `TaskInstance::log_path` still records the local path (the API doesn't
   need it).
+
+## Phase 4 as implemented
+
+Commits `e328f7e` (scaffold, typed client, live updates) and the pages,
+embedding and end-to-end commit after it. Differences from the proposal:
+
+- **No xyflow / elkjs.** A read-only graph needs only a layout: a small
+  layered layout (`web/src/lib/graph.ts`: longest-path layers, rows ordered
+  by their upstreams' positions) drawn as SVG. Revisit if the graph needs
+  editing or panning.
+- **No login page per se**: any 401 shows the token form in place.
+- **Logs are followed by polling** the offset endpoint (every second) rather
+  than the SSE follow mode, which keeps one code path for finished and
+  running attempts.
+- The grid applies change events in place and reloads only when a run of
+  the DAG appears; the DAG list reloads (at most twice a second) on any
+  change.
+- `Dag::topological_order` now keeps definition order among tasks that
+  dependencies don't order (found by the end-to-end tests: grid rows came
+  out in DFS order).
+- The Docker image builds the UI in a Node stage; `cargo build` without it
+  embeds a placeholder page rather than failing.

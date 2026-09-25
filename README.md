@@ -38,7 +38,10 @@ SEWERS_API_TOKEN=pick-a-secret docker compose up --build
 curl -H "Authorization: Bearer pick-a-secret" localhost:8080/api/v1/runs
 ```
 
-Interactive API docs are at <http://localhost:8080/api/v1/docs>. To try
+Open <http://localhost:8080> and log in with the token: a list of DAGs, a
+grid of recent runs by task that fills in live, the task graph, and each
+attempt's log. Interactive API docs are at
+<http://localhost:8080/api/v1/docs>. To try
 several schedulers on PostgreSQL with a separate API process (still no
 cloud storage: logs go to a shared volume), use
 `docker compose -f deploy/compose/postgres.yml up --build`. Without Docker:
@@ -329,6 +332,7 @@ storage backend or runner (enforced by `scripts/check-layering.sh`).
 | `sewers-api` | REST API (axum, OpenAPI via utoipa) over any `MetadataStore` |
 | `sewers-logs` | Log stores: local attempt files, object stores (S3, GCS, Azure, `file://`) |
 | `sewers` | Re-exports, `default_runners()`, and the `sewers` CLI |
+| `web/` | The web UI (SvelteKit, TypeScript), embedded into the binary (feature `ui`) |
 
 ### Embedding and extending
 
@@ -351,9 +355,9 @@ to `run()` for each attempt. A store implementation should pass
 ## Not yet implemented
 
 - Backfill/catch-up of missed schedule ticks.
-- Write endpoints in the API (triggering, pausing, clearing, cancelling:
-  the store supports them), the web UI, and asset-aware scheduling; see
-  `docs/design/api-assets-ui.md`.
+- Write endpoints in the API and actions in the UI (triggering, pausing,
+  clearing, cancelling: the store supports them), and asset-aware
+  scheduling; see `docs/design/api-assets-ui.md`.
 - Killing task processes that escape their process group (`setsid`) on a
   *timeout*; on scheduler death the service's control group or container
   covers them (see "No orphaned task processes").

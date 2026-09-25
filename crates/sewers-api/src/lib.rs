@@ -16,12 +16,13 @@ mod events;
 mod logs;
 mod routes;
 mod store;
+#[cfg(feature = "ui")]
+pub mod ui;
 
 use std::sync::Arc;
 
 use axum::Router;
 use axum::http::header;
-use axum::response::IntoResponse;
 use axum::routing::get;
 use sewers_core::MetadataStore;
 use utoipa::openapi::security::{ApiKey, ApiKeyValue, HttpAuthScheme, HttpBuilder, SecurityScheme};
@@ -127,7 +128,19 @@ pub fn openapi_json() -> String {
     openapi().to_pretty_json().expect("the spec serialises")
 }
 
-/// The API over `store`, under `/api/v1`.
+#[cfg(feature = "ui")]
+async fn fallback(uri: axum::http::Uri) -> axum::response::Response {
+    ui::serve(uri).await
+}
+
+#[cfg(not(feature = "ui"))]
+async fn fallback() -> axum::response::Response {
+    use axum::response::IntoResponse;
+    ApiError::not_found("no such endpoint").into_response()
+}
+
+/// The API over `store`, under `/api/v1` (and the web UI at `/` with
+/// feature `ui`).
 pub fn router(store: impl MetadataStore, config: ApiConfig) -> Router {
     let auth = Arc::new(AuthState::new(
         config.auth,
@@ -152,6 +165,6 @@ pub fn router(store: impl MetadataStore, config: ApiConfig) -> Router {
             get(move || async move { ([(header::CONTENT_TYPE, "application/json")], spec_json) }),
         )
         .merge(Scalar::with_url("/api/v1/docs", spec))
-        .fallback(|| async { ApiError::not_found("no such endpoint").into_response() })
+        .fallback(fallback)
         .with_state(state)
 }

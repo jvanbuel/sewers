@@ -1,10 +1,20 @@
 # syntax=docker/dockerfile:1
 #
-# The `sewers` binary on Debian slim, with `sh` and coreutils for process
-# tasks. Build: `docker build -t sewers .`
+# The `sewers` binary (with the web UI embedded) on Debian slim, with `sh`
+# and coreutils for process tasks. Build: `docker build -t sewers .`
 #
 # Behind a TLS-intercepting proxy, pass its CA as a build secret:
 #   docker build --secret id=ca,src=proxy-ca.pem …
+
+FROM node:22-bookworm-slim AS web
+WORKDIR /web
+COPY web/package.json web/package-lock.json ./
+RUN --mount=type=cache,target=/root/.npm \
+    --mount=type=secret,id=ca,required=false \
+    if [ -f /run/secrets/ca ]; then export NODE_EXTRA_CA_CERTS=/run/secrets/ca; fi; \
+    npm ci --no-audit --no-fund
+COPY web/ ./
+RUN npm run build
 
 FROM rust:1.98-slim-bookworm AS build
 WORKDIR /src
@@ -13,6 +23,8 @@ WORKDIR /src
 ENV RUSTUP_TOOLCHAIN=1.98.0 \
     CARGO_PROFILE_RELEASE_DEBUG=false
 COPY . .
+# The UI, embedded into the binary by sewers-api's build script.
+COPY --from=web /web/build web/build
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     --mount=type=secret,id=ca,required=false \

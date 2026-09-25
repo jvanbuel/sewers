@@ -1,0 +1,16 @@
+name: demo
+description: End-to-end test DAG.
+schedule: "*/2 * * * * *"
+defaults:
+  retry_delay_secs: 0
+tasks:
+  - id: greet
+    run: { type: process, command: [sh, -c, "echo hello e2e"] }
+  - id: flaky
+    retries: 1
+    run:
+      type: process
+      command: [sh, -c, 'if [ "$SEWERS_TRY_NUMBER" = 1 ]; then echo boom; exit 1; fi; echo fine']
+  - id: report
+    depends_on: [greet, flaky]
+    run: { type: process, command: [sh, -c, "echo done"] }

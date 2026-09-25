@@ -1,0 +1,84 @@
+<script lang="ts">
+	import { page } from '$app/state';
+	import { api, live } from '$lib/app.svelte';
+	import type { DagDetail, Graph, Grid } from '$lib/api';
+	import GraphView from '$lib/components/GraphView.svelte';
+	import GridView from '$lib/components/GridView.svelte';
+	import { applyToGrid } from '$lib/live';
+
+	const name = $derived(page.params.dag ?? '');
+	let dag = $state<DagDetail | null>(null);
+	let grid = $state<Grid | null>(null);
+	let graph = $state<Graph | null>(null);
+	let tab = $state<'grid' | 'graph'>('grid');
+	let error = $state<string | null>(null);
+
+	async function load(dagName: string) {
+		try {
+			[dag, grid, graph] = await Promise.all([
+				api.dag(dagName),
+				api.grid(dagName),
+				api.graph(dagName)
+			]);
+		} catch (e) {
+			error = String((e as Error).message);
+		}
+	}
+
+	$effect(() => {
+		const dagName = name;
+		load(dagName);
+		return live.subscribe((change) => {
+			if (!grid) return;
+			const next = applyToGrid(grid, dagName, change);
+			if (next === 'reload') api.grid(dagName).then((g) => (grid = g));
+			else grid = next;
+			if (change.type === 'dag_paused' || change.type === 'dag_registered') {
+				if (change.dag === dagName) api.dag(dagName).then((d) => (dag = d));
+			}
+		});
+	});
+</script>
+
+{#if error}
+	<p class="error" role="alert">{error}</p>
+{:else if dag}
+	<h1>
+		{dag.name}
+		{#if dag.paused}<span class="tag">paused</span>{/if}
+	</h1>
+	{#if dag.description}<p class="muted">{dag.description}</p>{/if}
+	<p class="small muted">
+		{#if dag.schedule}Schedule <code>{dag.schedule}</code> (UTC){#if dag.next_fire && !dag.paused},
+				next {new Date(dag.next_fire).toLocaleString()}{/if}.
+		{:else}No schedule.{/if}
+		{dag.tasks.length} tasks, at most {dag.max_active_runs} active run{dag.max_active_runs === 1
+			? ''
+			: 's'}.
+	</p>
+	<div class="tabs" role="tablist">
+		<button role="tab" aria-selected={tab === 'grid'} onclick={() => (tab = 'grid')}>Grid</button>
+		<button role="tab" aria-selected={tab === 'graph'} onclick={() => (tab = 'graph')}>Graph</button>
+		<a href="/runs?dag={encodeURIComponent(dag.name)}">All runs</a>
+	</div>
+	{#if tab === 'grid' && grid}
+		{#if grid.runs.length}<GridView {grid} />{:else}<p class="muted">No runs yet.</p>{/if}
+	{:else if tab === 'graph' && graph}
+		<GraphView {graph} />
+	{/if}
+{:else}
+	<p class="muted">Loading…</p>
+{/if}
+
+<style>
+	.tabs {
+		display: flex;
+		gap: 0.5rem;
+		align-items: center;
+		margin: 1rem 0;
+	}
+	.tabs [aria-selected='true'] {
+		border-color: var(--accent);
+		color: var(--accent);
+	}
+</style>

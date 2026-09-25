@@ -19,7 +19,12 @@ cargo test -p sewers --no-default-features
 ```
 
 The web UI (`web/`, SvelteKit + TypeScript) has its own checks, run from
-`web/`: `npm run check`, `npm test`, `npm run build`. After changing the
+`web/`: `npm run check`, `npm test`, `npm run build`, and the Playwright
+end-to-end tests `npm run test:e2e` (they run `../target/debug/sewers`, so
+build it after `npm run build`; in this sandbox pass
+`CHROMIUM_PATH=/opt/pw-browsers/chromium-1194/chrome-linux/chrome`). The
+`ui` feature embeds `web/build` into the binary, or a placeholder page when
+it hasn't been built. After changing the
 API, regenerate `crates/sewers-api/openapi.json` and then the client types
 with `npm run api:types` (CI fails if they differ).
 

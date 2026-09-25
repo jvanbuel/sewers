@@ -50,6 +50,12 @@ fi
 echo "waiting for the API"
 retry 120 curl -fsS "$api/health"
 
+echo "checking the web UI is served"
+curl -fsS "http://127.0.0.1:$port/" | grep -q '/_app/' || {
+    echo "/ doesn't serve the built web UI" >&2
+    exit 1
+}
+
 echo "checking the example DAG is registered"
 retry 30 sh -c "curl -fsS -H 'Authorization: Bearer $token' '$api/dags' | jq -e '.dags[] | select(.name == \"hello\")'"
 [[ $(curl -s -o /dev/null -w '%{http_code}' "$api/dags") == 401 ]] || {

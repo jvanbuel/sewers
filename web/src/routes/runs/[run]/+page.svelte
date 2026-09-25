@@ -1,0 +1,84 @@
+<script lang="ts">
+	import { goto } from '$app/navigation';
+	import { page } from '$app/state';
+	import { api, live } from '$lib/app.svelte';
+	import type { Graph, Run, TaskRun } from '$lib/api';
+	import GraphView from '$lib/components/GraphView.svelte';
+	import LogView from '$lib/components/LogView.svelte';
+	import StateBadge from '$lib/components/StateBadge.svelte';
+	import TaskList from '$lib/components/TaskList.svelte';
+	import { duration } from '$lib/format';
+
+	const runId = $derived(page.params.run ?? '');
+	const selected = $derived(page.url.searchParams.get('task'));
+	let run = $state<Run | null>(null);
+	let tasks = $state<TaskRun[]>([]);
+	let graph = $state<Graph | null>(null);
+	let attempt = $state<number | null>(null);
+	let error = $state<string | null>(null);
+
+	const states = $derived(Object.fromEntries(tasks.map((t) => [t.task_id, t.state])));
+	const task = $derived(tasks.find((t) => t.task_id === selected) ?? null);
+	const shownAttempt = $derived(attempt ?? task?.try_number ?? 0);
+
+	async function load(id: string) {
+		try {
+			[run, tasks] = await Promise.all([api.run(id), api.tasks(id)]);
+			if (!graph && run) graph = await api.graph(run.dag).catch(() => null);
+		} catch (e) {
+			error = String((e as Error).message);
+		}
+	}
+
+	$effect(() => {
+		const id = runId;
+		graph = null;
+		load(id);
+		return live.subscribe((c) => {
+			if ((c.type === 'task_state' || c.type === 'run_state') && c.run_id === id) load(id);
+		});
+	});
+
+	function select(taskId: string) {
+		attempt = null;
+		const url = new URL(page.url);
+		url.searchParams.set('task', taskId);
+		goto(url, { replaceState: true, noScroll: true, keepFocus: true });
+	}
+</script>
+
+{#if error}
+	<p class="error" role="alert">{error}</p>
+{:else if run}
+	<h1>{run.run_id} <StateBadge state={run.state} /></h1>
+	<p class="small muted">
+		<a href="/dags/{encodeURIComponent(run.dag)}">{run.dag}</a> · for
+		{new Date(run.logical_time).toLocaleString()} · {run.trigger}
+		{#if run.partition}· partition <code>{run.partition}</code>{/if}
+		{#if run.started_at}· {duration(run.started_at, run.ended_at ?? null)}{/if}
+	</p>
+	{#if graph}<GraphView {graph} {states} onSelect={select} />{/if}
+	<h2>Tasks</h2>
+	<TaskList {tasks} {selected} onSelect={select} />
+	{#if task}
+		<h2>
+			Log of {task.task_id}
+			{#if task.try_number > 1}
+				<select bind:value={attempt} aria-label="Attempt">
+					{#each Array.from({ length: task.try_number }, (_, i) => task.try_number - i) as n (n)}
+						<option value={n === task.try_number ? null : n}>attempt {n}</option>
+					{/each}
+				</select>
+			{/if}
+		</h2>
+		{#if shownAttempt > 0}
+			{#key `${task.task_id}/${shownAttempt}`}
+				<LogView read={(offset) => api.log(run!.run_id, task.task_id, shownAttempt, offset)} />
+			{/key}
+		{:else}
+			<p class="muted">Not started yet.</p>
+		{/if}
+	{/if}
+{:else}
+	<p class="muted">Loading…</p>
+{/if}

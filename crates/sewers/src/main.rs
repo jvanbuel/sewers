@@ -77,6 +77,8 @@ enum Command {
     /// resume any unfinished runs in the database. With `--listen`, also
     /// serve the REST API.
     Serve {
+        /// DAG files, and files with only `assets:` (assets written
+        /// outside sewers).
         dags: Vec<PathBuf>,
         #[command(flatten)]
         api: ApiArgs,
@@ -87,6 +89,29 @@ enum Command {
     Api {
         #[command(flatten)]
         api: ApiArgs,
+    },
+    /// List assets: DAG outputs and assets written outside sewers.
+    Assets,
+    /// Show whether partitions of an asset are missing, materialized or
+    /// stale (an input changed since they were built).
+    Asset {
+        key: String,
+        /// First partition (static partitions default to all of them).
+        #[arg(long)]
+        from: Option<String>,
+        /// Last partition, included.
+        #[arg(long)]
+        to: Option<String>,
+    },
+    /// Record that a system outside sewers wrote (a partition of) an
+    /// external asset, triggering the DAGs that read it.
+    Materialize {
+        key: String,
+        #[arg(long)]
+        partition: Option<String>,
+        /// Which system wrote it.
+        #[arg(long, default_value = "cli")]
+        by: String,
     },
     /// Continue a run that was interrupted (e.g. by a crash or Ctrl-C).
     Resume { run_id: String },
@@ -183,10 +208,36 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     })?;
     match &cli.command {
         Command::Validate { dag } => {
-            let dag = Dag::from_yaml_file(dag, &runners)?;
+            let dag = match sewers::Definition::from_yaml_file(dag, &runners)? {
+                sewers::Definition::Dag(dag) => dag,
+                sewers::Definition::Assets(assets) => {
+                    println!("asset file is valid ({} external assets)", assets.len());
+                    for a in &assets {
+                        let partitions = a
+                            .partitions
+                            .as_ref()
+                            .map_or("unpartitioned".to_owned(), ToString::to_string);
+                        match &a.description {
+                            Some(d) => println!("  {} ({partitions}): {d}", a.key),
+                            None => println!("  {} ({partitions})", a.key),
+                        }
+                    }
+                    return Ok(ExitCode::SUCCESS);
+                }
+            };
             println!("DAG `{}` is valid ({} tasks)", dag.name(), dag.len());
             if let Some(schedule) = &dag.spec().schedule {
-                if dag.schedules_partitions() {
+                if let Some(assets) = dag.asset_schedule() {
+                    let window = if assets.mapping == sewers::Mapping::Window {
+                        " (each partition takes the input partitions in its window)"
+                    } else {
+                        ""
+                    };
+                    println!(
+                        "schedule: when {} are materialized{window}",
+                        assets.assets.join(", ")
+                    );
+                } else if dag.schedules_partitions() {
                     let catchup = if dag.spec().catchup {
                         ", catching up on missed ones"
                     } else {
@@ -201,14 +252,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 }
             }
             if let Some(partitions) = &dag.spec().partitions {
-                use sewers::PartitionsDef as P;
-                let text = match partitions {
-                    P::Daily { start } => format!("daily from {start}"),
-                    P::Hourly { start } => format!("hourly from {start}"),
-                    P::Cron { schedule, start } => format!("cron `{schedule}` from {start}"),
-                    P::Static(keys) => keys.join(", "),
-                };
-                println!("partitions: {text}");
+                println!("partitions: {partitions}");
             }
             for (i, task) in dag.topological_order().enumerate() {
                 let mut line = format!("{:>3}. {task}", i + 1);
@@ -333,15 +377,21 @@ async fn with_store<S: MetadataStore>(
             serve_api(sched.store().clone(), log_store, plan, stop.wait()).await?;
             Ok(ExitCode::SUCCESS)
         }
-        Command::Serve { dags, api } => {
+        Command::Serve { dags: files, api } => {
             let plan = api.plan(None)?;
-            let dags = dags
-                .iter()
-                .map(|p| {
-                    Dag::from_yaml_file(p, sched.runners())
-                        .with_context(|| format!("{}", p.display()))
-                })
-                .collect::<anyhow::Result<Vec<_>>>()?;
+            let mut dags = Vec::new();
+            let mut assets = Vec::new();
+            for path in files {
+                match sewers::Definition::from_yaml_file(path, sched.runners())
+                    .with_context(|| format!("{}", path.display()))?
+                {
+                    sewers::Definition::Dag(dag) => dags.push(*dag),
+                    sewers::Definition::Assets(defs) => assets.extend(defs),
+                }
+            }
+            if !assets.is_empty() {
+                sched.store().register_external_assets(&assets).await?;
+            }
             for dag in dags.iter().filter(|d| d.spec().schedule.is_none()) {
                 tracing::warn!(dag = %dag.name(), "no schedule; it will never fire");
             }
@@ -366,6 +416,72 @@ async fn with_store<S: MetadataStore>(
                 .await?;
             if let Some(api) = api {
                 api.await??;
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Assets => {
+            for a in sched.store().list_assets().await? {
+                let producer = a.producer.as_deref().unwrap_or("external");
+                let partitions = a
+                    .partitions
+                    .as_ref()
+                    .map_or("unpartitioned".to_owned(), ToString::to_string);
+                println!("{}  {producer}  {partitions}", a.key);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Asset { key, from, to } => {
+            let asset = known_asset(sched.store(), key).await?;
+            let keys: Vec<Option<String>> = match &asset.partitions {
+                None => vec![None],
+                Some(def) => {
+                    let partitions = sewers::Partitions::new(def)?;
+                    let range = match (from, to) {
+                        (Some(from), Some(to)) => partitions.range(from, to)?,
+                        (None, None) => partitions.all().with_context(|| {
+                            format!("`{key}` has time partitions: give --from and --to")
+                        })?,
+                        _ => anyhow::bail!("give both --from and --to"),
+                    };
+                    range.into_iter().map(|p| Some(p.key)).collect()
+                }
+            };
+            for p in keys {
+                let status = match sched.partition_status(key, p.as_deref()).await? {
+                    sewers::PartitionStatus::Missing => "missing".to_owned(),
+                    sewers::PartitionStatus::Materialized { .. } => "materialized".to_owned(),
+                    sewers::PartitionStatus::Stale { changed, .. } => {
+                        format!("stale ({} changed)", changed.join(", "))
+                    }
+                };
+                println!("{}  {status}", p.as_deref().unwrap_or("(unpartitioned)"));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Materialize { key, partition, by } => {
+            let asset = known_asset(sched.store(), key).await?;
+            if let Some(dag) = &asset.producer {
+                anyhow::bail!(
+                    "asset `{key}` is written by DAG `{dag}`, which records its materializations"
+                );
+            }
+            match (&asset.partitions, partition) {
+                (Some(def), Some(p)) => {
+                    sewers::Partitions::new(def)?.partition(p)?;
+                }
+                (Some(_), None) => {
+                    anyhow::bail!("asset `{key}` is partitioned: give --partition")
+                }
+                (None, Some(_)) => anyhow::bail!("asset `{key}` is not partitioned"),
+                (None, None) => {}
+            }
+            let m = sched
+                .store()
+                .record_external_materialization(key, partition.as_deref(), by)
+                .await?;
+            match &m.partition {
+                Some(p) => println!("recorded materialization {} of {key}, partition {p}", m.id),
+                None => println!("recorded materialization {} of {key}", m.id),
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -413,6 +529,17 @@ async fn with_store<S: MetadataStore>(
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+async fn known_asset<S: MetadataStore>(
+    store: &S,
+    key: &str,
+) -> anyhow::Result<sewers::AssetRecord> {
+    store
+        .assets(&[key.to_owned()])
+        .await?
+        .pop()
+        .with_context(|| format!("asset `{key}` is not known (a `serve` registers assets)"))
 }
 
 fn open_redb(path: &Path) -> anyhow::Result<RedbStore> {

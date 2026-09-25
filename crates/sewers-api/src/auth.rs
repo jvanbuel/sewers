@@ -45,6 +45,8 @@ pub enum Principal {
 pub enum Action {
     /// Read DAGs, runs and task instances.
     Read,
+    /// Report that an external asset was written.
+    Materialize,
 }
 
 /// What an action applies to.
@@ -53,6 +55,7 @@ pub enum Resource {
     /// Everything (e.g. listing all runs).
     All,
     Dag(String),
+    Asset(String),
 }
 
 /// Decides whether a principal may perform an action. Every handler asks,

@@ -282,7 +282,7 @@ to confuse, because each builds on the one before:
 | --- | --- | --- |
 | Time-based (classic Airflow) | the clock | "the job ran for this date" |
 | Partitioned assets (sewers phase 5) | the clock, per partition window | "this slice of this data exists, built by this run" |
-| Asset-triggered (sewers phase 6, Airflow assets) | an upstream materialization | the above, plus lineage |
+| Asset-triggered (sewers phase 6, Airflow assets) | an upstream materialization | the above, plus lineage and staleness |
 | Declarative (Dagster's automation) | the gap between desired and actual state | the above, plus a freshness goal |
 
 Partitions alone don't change *what starts a run*: a partitioned daily DAG
@@ -292,6 +292,19 @@ still runs because a day ended. What they change is what the scheduler
 what makes the next two levels precise: without it, "orders changed"
 can only mean "rerun everything downstream"; with it, it means "rebuild
 2026-09-23".
+
+**How sewers decides an asset-triggered run is due** (`crates/sewers-scheduler/src/assets.rs`)
+is a good example of *comparing state instead of queueing events*. An
+event queue ("orders changed, fx changed, orders changed…") must be
+delivered exactly once, survive restarts, and be deduplicated across
+schedulers. Instead, sewers looks at the current state: for partition
+2026-09-23, take the latest materialization of each input; if one is
+missing, wait; otherwise name the run after exactly those
+materializations. Evaluating the same state again yields the same name,
+which the database refuses as a duplicate, so it doesn't matter how often,
+or by how many schedulers, the question is asked. That's *level-triggered*
+logic (react to what *is*), as opposed to *edge-triggered* (react to each
+change), and it's why Kubernetes controllers are written the same way.
 
 **Code vs configuration.** Airflow DAGs are Python programs, which is
 flexible, but then the scheduler must *execute user code* to find out what

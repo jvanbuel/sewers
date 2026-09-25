@@ -1,0 +1,19 @@
+# Runs for a day once both of its inputs have that day: `lake/orders`
+# (written by orders_daily) and `lake/fx_rates` (reported by treasury).
+# When either is written again for a day, that day's revenue runs again.
+#
+#   sewers serve examples/partitions/*.yaml
+#   sewers asset marts/revenue --from 2026-09-01 --to 2026-09-07   # missing / materialized / stale
+name: revenue_daily
+description: Revenue per day in EUR.
+partitions: { daily: { start: 2026-09-01 } }
+schedule:
+  assets: [lake/orders, lake/fx_rates]   # the same day of each (mapping: identity)
+max_active_runs: 3
+
+tasks:
+  - id: compute
+    outputs: [marts/revenue]
+    run:
+      type: process
+      command: [sh, -c, 'echo "revenue for $SEWERS_PARTITION from the orders and rates of that day"']

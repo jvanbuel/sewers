@@ -207,8 +207,9 @@ impl<S: MetadataStore> Scheduler<S> {
 
     /// Evaluates every partition of `dag` that input materializations newer
     /// than anything its recent runs consumed may have made due (after
-    /// downtime, or when it's unpaused); returns the runs it queued. A DAG
-    /// that never ran on its inputs starts from new materializations only.
+    /// downtime, or when it's unpaused); returns the runs it queued. For a
+    /// DAG that never ran on its inputs, that's materializations since its
+    /// current definition was registered.
     pub async fn reconcile_asset_triggers(&self, dag: &Dag) -> Result<Vec<String>, SchedulerError> {
         const PAGE: usize = 500;
         let Some(schedule) = dag.asset_schedule() else {
@@ -222,13 +223,24 @@ impl<S: MetadataStore> Scheduler<S> {
                 ..RunQuery::default()
             })
             .await?;
-        let Some(watermark) = recent
+        // Newer than anything the recent runs consumed; for a DAG that
+        // never ran on its inputs, made since its definition was registered.
+        let consumed = recent
             .runs
             .iter()
             .flat_map(|r| r.inputs.iter().map(|i| i.materialization))
-            .max()
-        else {
-            return Ok(Vec::new());
+            .max();
+        let registered = match consumed {
+            Some(_) => None,
+            None => match self.store().get_dag(dag.name()).await? {
+                Some(record) => Some(record.registered_at),
+                None => return Ok(Vec::new()),
+            },
+        };
+        let seen = |m: &Materialization| match (consumed, registered) {
+            (Some(id), _) => m.id <= id,
+            (None, Some(at)) => m.at < at,
+            (None, None) => true,
         };
 
         let mut partitions = BTreeSet::new();
@@ -245,7 +257,7 @@ impl<S: MetadataStore> Scheduler<S> {
                     })
                     .await?;
                 for m in &page {
-                    if m.id <= watermark {
+                    if seen(m) {
                         break 'pages;
                     }
                     partitions.extend(

@@ -18,7 +18,8 @@ use std::path::PathBuf;
 pub use sewers_core::*;
 pub use sewers_logs::{LocalLogs, ObjectStoreLogs};
 pub use sewers_scheduler::{
-    Backfill, BackfillSkip, Daemon, RunReport, RunStats, Scheduler, SchedulerError,
+    Backfill, BackfillSkip, Daemon, Evaluation, PartitionStatus, RunReport, RunStats, Scheduler,
+    SchedulerError,
 };
 pub use sewers_store_redb::RedbStore;
 

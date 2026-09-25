@@ -612,3 +612,141 @@ fn example_dags_are_valid() {
     }
     assert!(checked >= 3, "only {checked} examples found");
 }
+
+/// Runs `sewers serve <files>` until `done` holds for its log (stdout),
+/// then interrupts it.
+#[cfg(all(unix, feature = "process"))]
+fn serve_until(dir: &std::path::Path, files: &[&str], done: impl Fn(&str) -> bool) {
+    let log_path = dir.join("serve.log");
+    let log = std::fs::File::create(&log_path).unwrap();
+    let child = sewers(dir)
+        .arg("serve")
+        .args(files)
+        .env("RUST_LOG", "info")
+        .stdout(log)
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let text = std::fs::read_to_string(&log_path).unwrap_or_default();
+        if done(&text) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "serve didn't get there within 15s:\n{text}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    interrupt(&child);
+    assert!(child.wait_with_output().unwrap().status.success());
+}
+
+#[cfg(all(unix, feature = "process"))]
+fn ok(dir: &std::path::Path, args: &[&str]) -> String {
+    let out = sewers(dir).args(args).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[cfg(all(unix, feature = "process"))]
+#[test]
+fn asset_scheduled_dags_run_when_their_inputs_materialize() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    std::fs::write(
+        d.join("orders.yaml"),
+        "name: orders\npartitions: { daily: { start: 2026-01-01 } }\ntasks:\n  - { id: load, outputs: [lake/orders], run: { type: process, command: ['true'] } }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("fx.yaml"),
+        "assets:\n  - key: lake/fx\n    partitions: { daily: { start: 2026-01-01 } }\n    description: Treasury rates\n",
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("revenue.yaml"),
+        "name: revenue\npartitions: { daily: { start: 2026-01-01 } }\nschedule: { assets: [lake/orders, lake/fx] }\ntasks:\n  - { id: compute, outputs: [marts/revenue], run: { type: process, cwd: ., command: [sh, -c, 'touch revenue.$SEWERS_PARTITION'] } }\n",
+    )
+    .unwrap();
+    let files = ["orders.yaml", "fx.yaml", "revenue.yaml"];
+    let text = ok(d, &["validate", "revenue.yaml"]);
+    assert!(
+        text.contains("schedule: when lake/orders, lake/fx are materialized"),
+        "{text}"
+    );
+    assert!(ok(d, &["validate", "fx.yaml"]).contains("lake/fx (daily from 2026-01-01)"));
+
+    // A first `serve` registers everything.
+    serve_until(d, &files, |log| log.contains("serving"));
+    let text = ok(d, &["assets"]);
+    for line in [
+        "lake/fx  external  daily from 2026-01-01",
+        "lake/orders  orders  daily from 2026-01-01",
+        "marts/revenue  revenue  daily from 2026-01-01",
+    ] {
+        assert!(text.contains(line), "{line:?} in\n{text}");
+    }
+
+    // Inputs arrive while nothing serves (redb allows one process).
+    let text = ok(
+        d,
+        &[
+            "materialize",
+            "lake/fx",
+            "--partition",
+            "2026-09-23",
+            "--by",
+            "treasury",
+        ],
+    );
+    assert!(text.contains("recorded"), "{text}");
+    ok(d, &["run", "orders.yaml", "--partition", "2026-09-23"]);
+    let status = || {
+        ok(
+            d,
+            &[
+                "asset",
+                "marts/revenue",
+                "--from",
+                "2026-09-23",
+                "--to",
+                "2026-09-23",
+            ],
+        )
+    };
+    assert!(status().contains("2026-09-23  missing"), "{}", status());
+
+    // The next `serve` catches up: revenue runs for that day.
+    serve_until(d, &files, |log| {
+        log.lines()
+            .any(|l| l.contains("run finished") && l.contains("revenue__2026-09-23__"))
+    });
+    assert!(d.join("revenue.2026-09-23").exists());
+    assert!(
+        status().contains("2026-09-23  materialized"),
+        "{}",
+        status()
+    );
+
+    // New orders for that day make revenue stale.
+    ok(d, &["run", "orders.yaml", "--partition", "2026-09-23"]);
+    assert!(
+        status().contains("2026-09-23  stale (lake/orders changed)"),
+        "{}",
+        status()
+    );
+
+    // Only external assets take reports.
+    let out = sewers(d)
+        .args(["materialize", "lake/orders", "--partition", "2026-09-23"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("written by DAG `orders`"));
+}

@@ -338,6 +338,88 @@ pub struct Grid {
     pub runs: Vec<GridRun>,
 }
 
+/// An asset: written by a DAG (`producer`), or by a system outside sewers
+/// (`producer` is null).
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct Asset {
+    pub key: String,
+    pub producer: Option<String>,
+    /// How it's partitioned, e.g. `daily from 2026-01-01`.
+    pub partitions: Option<String>,
+    pub description: Option<String>,
+}
+
+impl From<sewers_core::AssetRecord> for Asset {
+    fn from(a: sewers_core::AssetRecord) -> Self {
+        Self {
+            key: a.key,
+            producer: a.producer,
+            partitions: a.partitions.map(|p| p.to_string()),
+            description: a.description,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct AssetList {
+    /// By key.
+    pub assets: Vec<Asset>,
+}
+
+/// An external system reports that it wrote (a partition of) an asset.
+#[derive(Debug, Default, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NewMaterialization {
+    /// Required for partitioned assets, e.g. `2026-09-23`.
+    #[serde(default)]
+    pub partition: Option<String>,
+    /// Which system wrote it (default `api`).
+    #[serde(default)]
+    pub by: Option<String>,
+}
+
+/// A record that (a partition of) an asset was written: by a task
+/// (`dag`, `run_id`, `task_id`, `try_number`) or by an external system
+/// (`by`).
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct Materialization {
+    pub id: u64,
+    pub asset: String,
+    pub partition: Option<String>,
+    pub dag: Option<String>,
+    pub run_id: Option<String>,
+    pub task_id: Option<String>,
+    pub try_number: Option<u32>,
+    pub by: Option<String>,
+    pub at: DateTime<Utc>,
+}
+
+impl From<sewers_core::Materialization> for Materialization {
+    fn from(m: sewers_core::Materialization) -> Self {
+        let (dag, run_id, task_id, try_number, by) = match m.producer {
+            sewers_core::Producer::Task(t) => (
+                Some(t.dag),
+                Some(t.run_id),
+                Some(t.task_id),
+                Some(t.try_number),
+                None,
+            ),
+            sewers_core::Producer::External { by } => (None, None, None, None, Some(by)),
+        };
+        Self {
+            id: m.id,
+            asset: m.asset,
+            partition: m.partition,
+            dag,
+            run_id,
+            task_id,
+            try_number,
+            by,
+            at: m.at,
+        }
+    }
+}
+
 /// First event of a stream opened without a cursor: where "now" is.
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct Hello {

@@ -233,8 +233,43 @@ tasks:
   whose output another registered DAG writes is refused when it's
   registered; `serve` logs it and serves the rest.
 
-Asset-triggered runs (run `revenue` when `orders` has a new partition) and
-staleness are next; see `docs/design/api-assets-ui.md`.
+### Asset-triggered runs
+
+A DAG can run when its inputs are written instead of on a clock:
+
+```yaml
+name: revenue_daily
+partitions: { daily: { start: 2026-09-01 } }
+schedule:
+  assets: [lake/orders, lake/fx_rates]
+  mapping: identity          # the default: the same partition of each input
+tasks:
+  - id: compute
+    outputs: [marts/revenue]
+    run: { type: process, command: [./revenue.sh] }
+```
+
+- **When it runs**: a partition runs once every input has it. With
+  `mapping: window` a partition takes every input partition inside its
+  window instead (a daily DAG over hourly inputs waits for all 24 hours).
+  An unpartitioned DAG runs when each input has something new. Writing an
+  input again (a rerun, a backfill) runs the affected partitions again.
+- **Exactly the inputs it used**: a run records which materializations it
+  consumed, and is named after them (`revenue_daily__2026-09-23__<hash>`),
+  so evaluating the same state twice, or from two schedulers, creates it
+  once. Materializations made while the DAG is paused, or while no
+  scheduler runs, are caught up on afterwards, one run per partition
+  however many times an input was written.
+- **Staleness**: a partition is *stale* when an input it was built from has
+  been written again since. `sewers asset marts/revenue --from 2026-09-01
+  --to 2026-09-07` shows each partition as missing, materialized or stale.
+- **Assets written outside sewers**: a file with only `assets:` declares
+  them (see [`examples/partitions/fx.yaml`](examples/partitions/fx.yaml));
+  `serve` loads it with the DAGs. Their writers report each partition with
+  `POST /api/v1/assets/{key}/materializations` (`{"partition": "…",
+  "by": "…"}`), or `sewers materialize <key> --partition …` when no
+  scheduler holds a redb file. `sewers assets` lists every asset and who
+  writes it.
 
 ## Usage
 
@@ -244,6 +279,8 @@ cargo run -p sewers -- graph examples/etl/etl.yaml | dot -Tsvg > etl.svg
 cargo run -p sewers -- run examples/etl/etl.yaml        # create a run and execute it
 cargo run -p sewers -- run examples/partitions/orders.yaml --partition 2026-09-23
 cargo run -p sewers -- backfill examples/partitions/orders.yaml --from 2026-09-01 --to 2026-09-07
+cargo run -p sewers -- serve examples/partitions/*.yaml   # revenue runs as orders and rates arrive
+cargo run -p sewers -- asset marts/revenue --from 2026-09-01 --to 2026-09-07
 cargo run -p sewers -- status                           # list runs
 cargo run -p sewers -- status <run_id>                  # task instances of one run
 cargo run -p sewers -- resume <run_id>                  # continue after a crash / Ctrl-C
@@ -410,10 +447,10 @@ to `run()` for each attempt. A store implementation should pass
 ## Not yet implemented
 
 - Catch-up of missed *cron* ticks (partitioned DAGs have `catchup`).
-- Asset-triggered runs, staleness and assets written outside sewers;
-  write endpoints in the API and actions in the UI (triggering, pausing,
-  clearing, cancelling, backfilling: the store supports them); asset
-  pages. See `docs/design/api-assets-ui.md`.
+- Write endpoints in the API and actions in the UI (triggering, pausing,
+  clearing, cancelling, backfilling: the store supports them), and asset
+  pages; see `docs/design/api-assets-ui.md`. Reporting external
+  materializations is the one write endpoint so far.
 - Killing task processes that escape their process group (`setsid`) on a
   *timeout*; on scheduler death the service's control group or container
   covers them (see "No orphaned task processes").

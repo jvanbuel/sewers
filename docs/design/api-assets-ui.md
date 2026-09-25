@@ -1,7 +1,7 @@
 # Proposal: REST API, partitioned assets and a web UI
 
-Status: **phases 1–5 implemented** (see the "as implemented" sections at
-the end); phases 6–8 proposed. Written against `main` at `3c94a0a`.
+Status: **phases 1–6 implemented** (see the "as implemented" sections at
+the end); phases 7–8 proposed. Written against `main` at `3c94a0a`.
 
 Decisions already taken:
 
@@ -651,4 +651,39 @@ CLI). Differences from the proposal:
   and `POST /assets/{key}/materializations` come with asset triggers.
 - The API streams `materialized` change events; runs show `trigger:
   backfill`. No new endpoints yet.
+
+## Phase 6 as implemented
+
+Commits `7a48964` (model), `2352cc9` (stores), `986dfb5` (scheduler and
+daemon) and the CLI/API commit after them. Differences from the proposal:
+
+- **Due rule as proposed, cursor-free as proposed**: the run id is
+  `<dag>__<partition>__<hash of the consumed materialization ids>`, so
+  "due" is simply "the run for the current inputs doesn't exist yet".
+  Because each evaluation takes the latest materialization of every input
+  partition, a new id always means something newer.
+- **Pause coalescing and downtime** are one mechanism: paused DAGs aren't
+  evaluated; when one is unpaused, and when a daemon starts, it
+  *reconciles*: it evaluates every partition touched by input
+  materializations newer than what its recent runs consumed (or, if it
+  never ran, made since its definition was registered).
+- **Mapping checks happen at evaluation**, not registration: inputs may be
+  registered later, by other daemons. An incompatible input (identity with
+  a different partitions definition, window partitions that don't fill a
+  window, a partitioned DAG over an unpartitioned input) is logged as an
+  error for that partition and never triggers. A partitioned consumer can't
+  read an unpartitioned input yet.
+- **The asset registry** replaced `asset_producers`: every asset with its
+  producing DAG (or none, for external assets), partitions and
+  description. `Materialization::producer` is a task attempt or an
+  external system (`by`).
+- **Staleness** is computed on demand (`Scheduler::partition_status`, the
+  `sewers asset` command) from the inputs the producing run recorded; the
+  UI's partition strip comes with asset pages (phase 7).
+- **API**: `GET /api/v1/assets` and `POST
+  /api/v1/assets/{key}/materializations` (validated against the asset's
+  partitions; 409 for DAG outputs). `Action::Materialize` is the first
+  write action the authorizer sees.
+- **CLI**: `serve` loads `assets:` files; `assets`, `asset <key>`,
+  `materialize <key>`; `validate` handles asset files and asset schedules.
 

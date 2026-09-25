@@ -10,6 +10,97 @@
     "version": "0.1.0"
   },
   "paths": {
+    "/api/v1/assets": {
+      "get": {
+        "tags": [
+          "assets"
+        ],
+        "summary": "Every known asset: DAG outputs and assets written outside sewers.",
+        "operationId": "list_assets",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssetList"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/assets/{key}/materializations": {
+      "post": {
+        "tags": [
+          "assets"
+        ],
+        "summary": "Report that a system outside sewers wrote (a partition of) an external\nasset. Asset-scheduled DAGs that read it are triggered as usual.",
+        "operationId": "report_materialization",
+        "parameters": [
+          {
+            "name": "key",
+            "in": "path",
+            "description": "Asset key, percent-encoded (`lake%2Ffx`)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewMaterialization"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Materialization"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The partition doesn't fit the asset",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such asset",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A DAG writes this asset",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/auth/session": {
       "post": {
         "tags": [
@@ -651,6 +742,52 @@
   },
   "components": {
     "schemas": {
+      "Asset": {
+        "type": "object",
+        "description": "An asset: written by a DAG (`producer`), or by a system outside sewers\n(`producer` is null).",
+        "required": [
+          "key"
+        ],
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "key": {
+            "type": "string"
+          },
+          "partitions": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "How it's partitioned, e.g. `daily from 2026-01-01`."
+          },
+          "producer": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "AssetList": {
+        "type": "object",
+        "required": [
+          "assets"
+        ],
+        "properties": {
+          "assets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Asset"
+            },
+            "description": "By key."
+          }
+        }
+      },
       "ChangeData": {
         "oneOf": [
           {
@@ -1182,6 +1319,88 @@
           }
         }
       },
+      "Materialization": {
+        "type": "object",
+        "description": "A record that (a partition of) an asset was written: by a task\n(`dag`, `run_id`, `task_id`, `try_number`) or by an external system\n(`by`).",
+        "required": [
+          "id",
+          "asset",
+          "at"
+        ],
+        "properties": {
+          "asset": {
+            "type": "string"
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "by": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dag": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "partition": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "task_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "try_number": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "NewMaterialization": {
+        "type": "object",
+        "description": "An external system reports that it wrote (a partition of) an asset.",
+        "properties": {
+          "by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Which system wrote it (default `api`)."
+          },
+          "partition": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Required for partitioned assets, e.g. `2026-09-23`."
+          }
+        },
+        "additionalProperties": false
+      },
       "Problem": {
         "type": "object",
         "description": "An RFC 9457 problem document.",
@@ -1467,6 +1686,10 @@
     {
       "name": "events",
       "description": "Live changes (Server-Sent Events)"
+    },
+    {
+      "name": "assets",
+      "description": "Assets and their materializations"
     }
   ]
 }

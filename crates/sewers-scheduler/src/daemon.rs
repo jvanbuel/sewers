@@ -118,6 +118,7 @@ impl<S: MetadataStore> Daemon<S> {
         // not served; the others are.
         let refused = self.register_dags().await?;
         self.dags.retain(|d| !refused.iter().any(|r| r == d.name()));
+        tracing::info!(dags = self.dags.len(), "serving");
 
         // Windows that closed while no daemon ran (a paused DAG catches up
         // at its first tick after unpausing).

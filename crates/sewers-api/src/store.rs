@@ -6,8 +6,8 @@ use std::future::Future;
 use std::pin::Pin;
 
 use sewers_core::{
-    Change, ChangeCursor, DagRecord, DagSpec, MetadataStore, RunPage, RunQuery, RunRecord,
-    StoreError, TaskInstance,
+    AssetRecord, Change, ChangeCursor, DagRecord, DagSpec, Materialization, MetadataStore, RunPage,
+    RunQuery, RunRecord, StoreError, TaskInstance,
 };
 
 pub(crate) type StoreFuture<'a, T> =
@@ -33,6 +33,14 @@ pub(crate) trait DynStore: Send + Sync + 'static {
     ) -> StoreFuture<'a, Vec<Change>>;
     fn change_head(&self) -> StoreFuture<'_, Option<ChangeCursor>>;
     fn wait_for_changes<'a>(&'a self, after: Option<&'a ChangeCursor>) -> StoreFuture<'a, ()>;
+    fn list_assets(&self) -> StoreFuture<'_, Vec<AssetRecord>>;
+    fn assets<'a>(&'a self, keys: &'a [String]) -> StoreFuture<'a, Vec<AssetRecord>>;
+    fn record_external_materialization<'a>(
+        &'a self,
+        asset: &'a str,
+        partition: Option<&'a str>,
+        by: &'a str,
+    ) -> StoreFuture<'a, Materialization>;
 }
 
 impl<S: MetadataStore> DynStore for S {
@@ -72,5 +80,21 @@ impl<S: MetadataStore> DynStore for S {
     }
     fn wait_for_changes<'a>(&'a self, after: Option<&'a ChangeCursor>) -> StoreFuture<'a, ()> {
         Box::pin(MetadataStore::wait_for_changes(self, after))
+    }
+    fn list_assets(&self) -> StoreFuture<'_, Vec<AssetRecord>> {
+        Box::pin(MetadataStore::list_assets(self))
+    }
+    fn assets<'a>(&'a self, keys: &'a [String]) -> StoreFuture<'a, Vec<AssetRecord>> {
+        Box::pin(MetadataStore::assets(self, keys))
+    }
+    fn record_external_materialization<'a>(
+        &'a self,
+        asset: &'a str,
+        partition: Option<&'a str>,
+        by: &'a str,
+    ) -> StoreFuture<'a, Materialization> {
+        Box::pin(MetadataStore::record_external_materialization(
+            self, asset, partition, by,
+        ))
     }
 }

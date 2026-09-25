@@ -53,12 +53,15 @@ impl From<StoreError> for ApiError {
         let status = match &e {
             StoreError::UnknownRun(_)
             | StoreError::UnknownDag(_)
+            | StoreError::UnknownAsset(_)
             | StoreError::UnknownTask { .. } => StatusCode::NOT_FOUND,
             StoreError::Invalid(_) => StatusCode::BAD_REQUEST,
             StoreError::DuplicateRun(_)
             | StoreError::Conflict { .. }
             | StoreError::RunActive(_)
-            | StoreError::RunFinished(_) => StatusCode::CONFLICT,
+            | StoreError::RunFinished(_)
+            | StoreError::ExternalAsset(_)
+            | StoreError::AssetProducedElsewhere { .. } => StatusCode::CONFLICT,
             _ => {
                 tracing::error!("store error: {e}");
                 return Self::new(StatusCode::INTERNAL_SERVER_ERROR, "storage error");

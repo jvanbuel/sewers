@@ -18,8 +18,8 @@ use utoipa::IntoParams;
 
 use crate::auth::{Action, Principal, Resource, SESSION_TTL, SharedAuth};
 use crate::dto::{
-    DagDetail, DagList, DagSummary, Graph, Grid, GridCell, GridRun, Health, Login, Run, RunList,
-    RunState, TaskRun, TaskRunList,
+    Asset, AssetList, DagDetail, DagList, DagSummary, Graph, Grid, GridCell, GridRun, Health,
+    Login, Materialization, NewMaterialization, Run, RunList, RunState, TaskRun, TaskRunList,
 };
 use crate::error::{ApiError, ApiResult, Problem};
 use crate::store::DynStore;
@@ -384,4 +384,80 @@ pub(crate) async fn get_run_tasks(
         .map(TaskRun::from)
         .collect();
     Ok(Json(TaskRunList { tasks }))
+}
+
+/// Every known asset: DAG outputs and assets written outside sewers.
+#[utoipa::path(get, path = "/api/v1/assets", tag = "assets",
+    responses((status = OK, body = AssetList)))]
+pub(crate) async fn list_assets(
+    State(state): State<AppState>,
+    principal: axum::Extension<Principal>,
+) -> ApiResult<Json<AssetList>> {
+    state.authorize(&principal, Action::Read, Resource::All)?;
+    let assets = state.store.list_assets().await?;
+    Ok(Json(AssetList {
+        assets: assets.into_iter().map(Asset::from).collect(),
+    }))
+}
+
+/// Report that a system outside sewers wrote (a partition of) an external
+/// asset. Asset-scheduled DAGs that read it are triggered as usual.
+#[utoipa::path(post, path = "/api/v1/assets/{key}/materializations", tag = "assets",
+    params(("key" = String, Path, description = "Asset key, percent-encoded (`lake%2Ffx`)")),
+    request_body = NewMaterialization,
+    responses(
+        (status = CREATED, body = Materialization),
+        (status = BAD_REQUEST, body = Problem, description = "The partition doesn't fit the asset"),
+        (status = NOT_FOUND, body = Problem, description = "No such asset"),
+        (status = CONFLICT, body = Problem, description = "A DAG writes this asset"),
+    ))]
+pub(crate) async fn report_materialization(
+    State(state): State<AppState>,
+    principal: axum::Extension<Principal>,
+    Path(key): Path<String>,
+    Json(body): Json<NewMaterialization>,
+) -> ApiResult<(StatusCode, Json<Materialization>)> {
+    state.authorize(
+        &principal,
+        Action::Materialize,
+        Resource::Asset(key.clone()),
+    )?;
+    let asset = state
+        .store
+        .assets(std::slice::from_ref(&key))
+        .await?
+        .pop()
+        .ok_or_else(|| ApiError::not_found(format!("asset `{key}` is not known")))?;
+    if let Some(dag) = asset.producer {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            format!("asset `{key}` is written by DAG `{dag}`, which records its materializations"),
+        ));
+    }
+    match (&asset.partitions, &body.partition) {
+        (Some(def), Some(p)) => {
+            let partitions = sewers_core::Partitions::new(def)
+                .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            partitions
+                .partition(p)
+                .map_err(|e| ApiError::bad_request(e.to_string()))?;
+        }
+        (Some(_), None) => {
+            return Err(ApiError::bad_request(format!(
+                "asset `{key}` is partitioned: say which partition was written"
+            )));
+        }
+        (None, Some(_)) => {
+            return Err(ApiError::bad_request(format!(
+                "asset `{key}` is not partitioned"
+            )));
+        }
+        (None, None) => {}
+    }
+    let by = body.by.as_deref().unwrap_or("api");
+    let m = state
+        .store
+        .record_external_materialization(&key, body.partition.as_deref(), by)
+        .await?;
+    Ok((StatusCode::CREATED, Json(m.into())))
 }

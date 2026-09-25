@@ -415,10 +415,12 @@ async fn reconciling_catches_up_on_materializations_since_the_last_run() {
         env.producer("fx", "lake/fx"),
         env.revenue(),
     );
-    env.register(&[&orders, &fx, &revenue]).await;
-    // A consumer that never ran starts from new materializations only.
-    env.build(&orders, "2026-09-22").await;
-    env.build(&fx, "2026-09-22").await;
+    env.register(&[&orders, &fx]).await;
+    // Materializations from before the consumer was defined don't count...
+    env.build(&orders, "2026-09-21").await;
+    env.build(&fx, "2026-09-21").await;
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    env.register(&[&revenue]).await;
     assert!(
         env.sched
             .reconcile_asset_triggers(&revenue)
@@ -426,13 +428,13 @@ async fn reconciling_catches_up_on_materializations_since_the_last_run() {
             .unwrap()
             .is_empty()
     );
+    // ...those since do, even before it has ever run.
+    env.build(&orders, "2026-09-22").await;
+    env.build(&fx, "2026-09-22").await;
+    let first = env.sched.reconcile_asset_triggers(&revenue).await.unwrap();
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert!(first[0].starts_with("revenue__2026-09-22__"));
 
-    queued(
-        env.sched
-            .evaluate_asset_trigger(&revenue, Some("2026-09-22"))
-            .await
-            .unwrap(),
-    );
     // Materializations nobody evaluated (e.g. while no daemon ran, or the
     // consumer was paused): three of the same day, one of another.
     for _ in 0..3 {

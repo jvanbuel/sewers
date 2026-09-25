@@ -4,6 +4,43 @@
  */
 
 export interface paths {
+    "/api/v1/assets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Every known asset: DAG outputs and assets written outside sewers. */
+        get: operations["list_assets"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/assets/{key}/materializations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Report that a system outside sewers wrote (a partition of) an external
+         *     asset. Asset-scheduled DAGs that read it are triggered as usual.
+         */
+        post: operations["report_materialization"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/auth/session": {
         parameters: {
             query?: never;
@@ -221,6 +258,21 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /**
+         * @description An asset: written by a DAG (`producer`), or by a system outside sewers
+         *     (`producer` is null).
+         */
+        Asset: {
+            description?: string | null;
+            key: string;
+            /** @description How it's partitioned, e.g. `daily from 2026-01-01`. */
+            partitions?: string | null;
+            producer?: string | null;
+        };
+        AssetList: {
+            /** @description By key. */
+            assets: components["schemas"]["Asset"][];
+        };
         ChangeData: {
             dag: string;
             run_id: string;
@@ -373,6 +425,32 @@ export interface components {
             /** @description The API token (`SEWERS_API_TOKEN`). */
             token: string;
         };
+        /**
+         * @description A record that (a partition of) an asset was written: by a task
+         *     (`dag`, `run_id`, `task_id`, `try_number`) or by an external system
+         *     (`by`).
+         */
+        Materialization: {
+            asset: string;
+            /** Format: date-time */
+            at: string;
+            by?: string | null;
+            dag?: string | null;
+            /** Format: int64 */
+            id: number;
+            partition?: string | null;
+            run_id?: string | null;
+            task_id?: string | null;
+            /** Format: int32 */
+            try_number?: number | null;
+        };
+        /** @description An external system reports that it wrote (a partition of) an asset. */
+        NewMaterialization: {
+            /** @description Which system wrote it (default `api`). */
+            by?: string | null;
+            /** @description Required for partitioned assets, e.g. `2026-09-23`. */
+            partition?: string | null;
+        };
         /** @description An RFC 9457 problem document. */
         Problem: {
             detail: string;
@@ -457,6 +535,78 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    list_assets: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssetList"];
+                };
+            };
+        };
+    };
+    report_materialization: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Asset key, percent-encoded (`lake%2Ffx`) */
+                key: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NewMaterialization"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Materialization"];
+                };
+            };
+            /** @description The partition doesn't fit the asset */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such asset */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A DAG writes this asset */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     login: {
         parameters: {
             query?: never;

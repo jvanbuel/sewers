@@ -103,6 +103,17 @@ impl From<PartitionsDef> for RawDef {
     }
 }
 
+impl std::fmt::Display for PartitionsDef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Daily { start } => write!(f, "daily from {start}"),
+            Self::Hourly { start } => write!(f, "hourly from {start}"),
+            Self::Cron { schedule, start } => write!(f, "cron `{schedule}` from {start}"),
+            Self::Static(keys) => write!(f, "{}", keys.join(", ")),
+        }
+    }
+}
+
 /// A window of time `[start, end)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Window {

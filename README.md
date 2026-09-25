@@ -49,6 +49,10 @@ Remote log storage (`--log-store s3://…`) is optional: it is only needed
 when the API runs on a different host than the schedulers and there is no
 shared filesystem.
 
+New to orchestrators? [`docs/learn/schedulers.md`](docs/learn/schedulers.md)
+explains the vocabulary, paradigms and trade-offs, with pointers into this
+code.
+
 ## Why not an ECS?
 
 An ECS (specs, bevy_ecs, hecs) optimises cache-friendly iteration over many

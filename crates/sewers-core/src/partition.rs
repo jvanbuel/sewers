@@ -123,6 +123,8 @@ pub enum PartitionError {
     InvalidDef(String),
     #[error("`{key}` is not a partition: {reason}")]
     UnknownKey { key: String, reason: String },
+    #[error("time partitions need a range: give both the first and the last partition")]
+    RangeNeeded,
 }
 
 /// A validated [`PartitionsDef`].
@@ -265,6 +267,22 @@ impl Partitions {
             }
         };
         Ok(Self { kind })
+    }
+
+    /// Every partition, for static partitions (time partitions are
+    /// unbounded).
+    pub fn all(&self) -> Option<Vec<Partition>> {
+        match &self.kind {
+            Kind::Static(keys) => Some(
+                keys.iter()
+                    .map(|key| Partition {
+                        key: key.clone(),
+                        window: None,
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        }
     }
 
     /// Whether partitions are windows of time (all kinds but `static`).

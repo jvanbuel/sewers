@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use sewers_core::{DagError, StoreError, TaskState};
+use sewers_core::{DagError, PartitionError, StoreError, TaskState};
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -33,4 +33,12 @@ pub enum SchedulerError {
     RunQueued(String),
     #[error("DAG `{0}` is defined more than once")]
     DuplicateDag(String),
+    #[error(transparent)]
+    Partition(#[from] PartitionError),
+    #[error("DAG `{0}` is not partitioned")]
+    NotPartitioned(String),
+    #[error("DAG `{0}` is partitioned: its runs need a partition")]
+    PartitionRequired(String),
+    #[error("DAG `{0}` has no outputs, so no partition can be missing")]
+    NoOutputs(String),
 }

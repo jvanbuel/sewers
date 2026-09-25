@@ -48,7 +48,8 @@ pub struct DagSpec {
     pub description: Option<String>,
     /// When `sewers serve` creates runs: a cron expression (UTC; 5 fields,
     /// or 6 with seconds), or `partitions` for a run per time partition,
-    /// created when its window closes.
+    /// created when its window closes. With static partitions, each cron
+    /// tick creates a run per partition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule: Option<String>,
     /// Splits the DAG's runs, and the assets its tasks write, into
@@ -329,12 +330,20 @@ impl Dag {
                 }
                 Schedule::Partitions
             }
-            Some(expr) => Schedule::Cron(Box::new(expr.parse::<Cron>().map_err(|e| {
-                DagError::InvalidSchedule {
-                    schedule: expr.to_owned(),
-                    reason: e.to_string(),
+            Some(expr) => {
+                if partitions.as_ref().is_some_and(Partitions::is_time_based) {
+                    return Err(DagError::InvalidSchedule {
+                        schedule: expr.to_owned(),
+                        reason: "time-partitioned DAGs use `schedule: partitions`".into(),
+                    });
                 }
-            })?)),
+                Schedule::Cron(Box::new(expr.parse::<Cron>().map_err(|e| {
+                    DagError::InvalidSchedule {
+                        schedule: expr.to_owned(),
+                        reason: e.to_string(),
+                    }
+                })?))
+            }
         };
         if spec.catchup && !matches!(schedule, Schedule::Partitions) {
             return Err(DagError::InvalidCatchup);
@@ -974,6 +983,14 @@ tasks:
         )
         .unwrap();
         assert!(dag.next_fire_after(utc("2026-01-01T00:00:00Z")).is_some());
+        // A cron tick of a time-partitioned DAG wouldn't say which window it
+        // is for; `schedule: partitions` does.
+        assert!(matches!(
+            parse(
+                "name: p\npartitions: { daily: { start: 2026-01-01 } }\nschedule: '0 0 * * *'\ntasks:\n  - { id: a, run: { type: empty } }\n",
+            ),
+            Err(DagError::InvalidSchedule { .. })
+        ));
     }
 
     #[test]

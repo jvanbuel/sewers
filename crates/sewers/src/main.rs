@@ -51,7 +51,28 @@ enum Command {
     /// Print a DAG as Graphviz DOT.
     Graph { dag: PathBuf },
     /// Create a new run of a DAG and execute it to completion.
-    Run { dag: PathBuf },
+    Run {
+        dag: PathBuf,
+        /// The partition to run, for partitioned DAGs (e.g. `2026-09-23`).
+        #[arg(long)]
+        partition: Option<String>,
+    },
+    /// Queue a run for each partition of a DAG in a range, for `sewers
+    /// serve` to start (`max_active_runs` at a time).
+    Backfill {
+        dag: PathBuf,
+        /// First partition (e.g. `2026-09-01`). Static partitions default
+        /// to all of them.
+        #[arg(long)]
+        from: Option<String>,
+        /// Last partition, included.
+        #[arg(long)]
+        to: Option<String>,
+        /// Skip partitions that every output of the DAG has already been
+        /// materialized for.
+        #[arg(long)]
+        missing_only: bool,
+    },
     /// Fire runs of the given DAGs on their `schedule` until Ctrl-C, and
     /// resume any unfinished runs in the database. With `--listen`, also
     /// serve the REST API.
@@ -165,18 +186,41 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let dag = Dag::from_yaml_file(dag, &runners)?;
             println!("DAG `{}` is valid ({} tasks)", dag.name(), dag.len());
             if let Some(schedule) = &dag.spec().schedule {
-                println!("schedule: {schedule} (UTC)");
+                if dag.schedules_partitions() {
+                    let catchup = if dag.spec().catchup {
+                        ", catching up on missed ones"
+                    } else {
+                        ""
+                    };
+                    println!("schedule: a run per partition as its window closes{catchup}");
+                } else {
+                    println!("schedule: {schedule} (UTC)");
+                }
                 if let Some(next) = dag.next_fire_after(chrono::Utc::now()) {
                     println!("next run: {next}");
                 }
             }
+            if let Some(partitions) = &dag.spec().partitions {
+                use sewers::PartitionsDef as P;
+                let text = match partitions {
+                    P::Daily { start } => format!("daily from {start}"),
+                    P::Hourly { start } => format!("hourly from {start}"),
+                    P::Cron { schedule, start } => format!("cron `{schedule}` from {start}"),
+                    P::Static(keys) => keys.join(", "),
+                };
+                println!("partitions: {text}");
+            }
             for (i, task) in dag.topological_order().enumerate() {
+                let mut line = format!("{:>3}. {task}", i + 1);
                 let deps: Vec<_> = dag.upstream(task).collect();
-                if deps.is_empty() {
-                    println!("{:>3}. {task}", i + 1);
-                } else {
-                    println!("{:>3}. {task}  <- {}", i + 1, deps.join(", "));
+                if !deps.is_empty() {
+                    line += &format!("  <- {}", deps.join(", "));
                 }
+                let outputs = &dag.task(task).expect("listed task").outputs;
+                if !outputs.is_empty() {
+                    line += &format!("  -> {}", outputs.join(", "));
+                }
+                println!("{line}");
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -230,11 +274,57 @@ async fn with_store<S: MetadataStore>(
     }
     match &cli.command {
         Command::Validate { .. } | Command::Graph { .. } => unreachable!("handled without a store"),
-        Command::Run { dag } => {
+        Command::Run { dag, partition } => {
             let dag = Dag::from_yaml_file(dag, sched.runners())?;
-            let run_id = sched.create_run(&dag).await?;
+            let run_id = match partition {
+                Some(key) => sched.create_partition_run(&dag, key).await?,
+                None if dag.partitions().is_some() => anyhow::bail!(
+                    "DAG `{}` is partitioned: choose one with --partition",
+                    dag.name()
+                ),
+                None => sched.create_run(&dag).await?,
+            };
             println!("run {run_id}");
             drive(&sched, &run_id).await
+        }
+        Command::Backfill {
+            dag,
+            from,
+            to,
+            missing_only,
+        } => {
+            let dag = Dag::from_yaml_file(dag, sched.runners())?;
+            // Queued runs only start for registered DAGs.
+            sched
+                .store()
+                .register_dag(dag.spec(), "sewers backfill")
+                .await?;
+            let backfill = sched
+                .backfill(&dag, from.as_deref(), to.as_deref(), *missing_only)
+                .await?;
+            let n = backfill.queued.len();
+            println!(
+                "backfill {}: queued {n} run{}",
+                backfill.id,
+                if n == 1 { "" } else { "s" }
+            );
+            for (key, why) in &backfill.skipped {
+                match why {
+                    sewers::BackfillSkip::Active(run_id) => {
+                        println!("  skipped {key}: run {run_id} is already queued or running")
+                    }
+                    sewers::BackfillSkip::Materialized => {
+                        println!("  skipped {key}: already materialized")
+                    }
+                }
+            }
+            if n > 0 {
+                println!(
+                    "`sewers serve` with this DAG starts them, {} at a time (max_active_runs)",
+                    dag.spec().max_active_runs
+                );
+            }
+            Ok(ExitCode::SUCCESS)
         }
         Command::Api { api } => {
             let plan = api.plan(Some("127.0.0.1:8080"))?.expect("has a default");

@@ -50,6 +50,8 @@ pub enum RunTrigger {
     Manual,
     /// The DAG's `schedule`.
     Schedule,
+    /// A backfill (one of the runs it queued, one per partition).
+    Backfill { id: String },
 }
 
 /// On-disk form, accepting records written by older versions.

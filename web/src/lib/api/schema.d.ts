@@ -259,6 +259,14 @@ export interface components {
             run_id: string;
             /** @enum {string} */
             type: "command";
+        } | {
+            asset: string;
+            dag: string;
+            /** Format: int64 */
+            id: number;
+            partition?: string | null;
+            /** @enum {string} */
+            type: "materialized";
         };
         /**
          * @description One entry of the change feed (`GET /api/v1/events`). The SSE event

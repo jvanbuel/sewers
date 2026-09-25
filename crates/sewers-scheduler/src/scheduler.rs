@@ -12,9 +12,9 @@ use std::time::Duration;
 
 use chrono::Utc;
 use sewers_core::{
-    AttemptRef, Dag, Fence, LogStore, MetadataStore, NewRun, Readiness, RunCommand, RunRecord,
-    RunState, RunTrigger, RunnerRegistry, StoreError, TaskContext, TaskInstance, TaskOutcome,
-    TaskState, UpstreamCounts,
+    AttemptRef, Dag, Fence, LogStore, MetadataStore, NewMaterialization, NewRun, Partition,
+    PartitionError, Readiness, RunCommand, RunRecord, RunState, RunTrigger, RunnerRegistry,
+    StoreError, TaskContext, TaskInstance, TaskOutcome, TaskState, UpstreamCounts, dag_outputs,
 };
 use tokio::sync::mpsc;
 
@@ -43,6 +43,61 @@ pub struct RunReport {
 }
 
 const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(30);
+
+/// What [`Scheduler::backfill`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Backfill {
+    /// Recorded in each run's trigger ([`RunTrigger::Backfill`]).
+    pub id: String,
+    /// Ids of the runs it queued, in partition order.
+    pub queued: Vec<String>,
+    /// Partitions it left alone, and why.
+    pub skipped: Vec<(String, BackfillSkip)>,
+}
+
+/// A run id suffix for "now", unique per microsecond.
+fn stamp(t: chrono::DateTime<Utc>) -> String {
+    t.format("%Y%m%dT%H%M%S%.6fZ").to_string()
+}
+
+/// Partition `key` of `dag`.
+fn partition_of(dag: &Dag, key: &str) -> Result<Partition, SchedulerError> {
+    let partitions = dag
+        .partitions()
+        .ok_or_else(|| SchedulerError::NotPartitioned(dag.name().to_owned()))?;
+    Ok(partitions.partition(key)?)
+}
+
+fn unpartitioned(dag: &Dag) -> Result<(), SchedulerError> {
+    match dag.partitions() {
+        Some(_) => Err(SchedulerError::PartitionRequired(dag.name().to_owned())),
+        None => Ok(()),
+    }
+}
+
+/// A new run of `dag` for partition `p`, its logical time the window start.
+fn partition_run<'a>(run_id: &'a str, dag: &'a Dag, p: &Partition) -> NewRun<'a> {
+    let new = NewRun::new(run_id, dag.spec()).partition(p.key.clone());
+    match p.window {
+        Some(w) => new.at(w.start),
+        None => new,
+    }
+}
+
+/// The id of the scheduled run of partition `key` of `dag`.
+pub fn scheduled_partition_run_id(dag: &Dag, key: &str) -> String {
+    format!("{}__{}", dag.name(), key)
+}
+
+/// Why a backfill skipped a partition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackfillSkip {
+    /// This run of it is queued or running.
+    Active(String),
+    /// Every output of the DAG has been materialised for it (with
+    /// `missing_only`).
+    Materialized,
+}
 
 /// Creates and drives runs against any [`MetadataStore`], dispatching tasks
 /// to the runners in a [`RunnerRegistry`].
@@ -145,6 +200,7 @@ impl<S: MetadataStore> Scheduler<S> {
         dag: &Dag,
         tick: chrono::DateTime<Utc>,
     ) -> Result<String, SchedulerError> {
+        unpartitioned(dag)?;
         let run_id = format!("{}__{}", dag.name(), tick.format("%Y%m%dT%H%M%SZ"));
         self.store
             .create_run_with(
@@ -179,14 +235,174 @@ impl<S: MetadataStore> Scheduler<S> {
     }
 
     /// Records a new run of `dag` (all tasks `pending`) and returns its id.
+    /// Partitioned DAGs need [`Scheduler::create_partition_run`].
     pub async fn create_run(&self, dag: &Dag) -> Result<String, SchedulerError> {
-        let run_id = format!(
-            "{}__{}",
-            dag.name(),
-            Utc::now().format("%Y%m%dT%H%M%S%.6fZ")
-        );
+        unpartitioned(dag)?;
+        let run_id = format!("{}__{}", dag.name(), stamp(Utc::now()));
         self.store.create_run(&run_id, dag.spec()).await?;
         Ok(run_id)
+    }
+
+    /// Records a manual, `running` run of partition `key` of `dag` and
+    /// returns its id.
+    pub async fn create_partition_run(
+        &self,
+        dag: &Dag,
+        key: &str,
+    ) -> Result<String, SchedulerError> {
+        let p = partition_of(dag, key)?;
+        let run_id = format!("{}__{}__{}", dag.name(), p.key, stamp(Utc::now()));
+        self.store
+            .create_run_with(partition_run(&run_id, dag, &p))
+            .await?;
+        Ok(run_id)
+    }
+
+    /// Queues the scheduled run of time partition `p` (see `schedule:
+    /// partitions`). Its id is `<dag>__<key>`, so daemons sharing a store
+    /// create it once; the others get
+    /// `SchedulerError::Store(StoreError::DuplicateRun)`.
+    pub async fn queue_scheduled_partition(
+        &self,
+        dag: &Dag,
+        p: &Partition,
+    ) -> Result<String, SchedulerError> {
+        let run_id = scheduled_partition_run_id(dag, &p.key);
+        self.store
+            .create_run_with(
+                partition_run(&run_id, dag, p)
+                    .trigger(RunTrigger::Schedule)
+                    .queued(),
+            )
+            .await?;
+        Ok(run_id)
+    }
+
+    /// Queues a run of each static partition of `dag` for the cron tick
+    /// `tick`, with ids `<dag>__<tick>__<key>` (created once across daemons,
+    /// like [`Scheduler::create_run_at`]). Returns the ids it created.
+    pub async fn queue_tick_partitions(
+        &self,
+        dag: &Dag,
+        tick: chrono::DateTime<Utc>,
+    ) -> Result<Vec<String>, SchedulerError> {
+        let all = dag
+            .partitions()
+            .and_then(|p| p.all())
+            .ok_or_else(|| SchedulerError::NotPartitioned(dag.name().to_owned()))?;
+        let mut created = Vec::new();
+        for p in all {
+            let run_id = format!(
+                "{}__{}__{}",
+                dag.name(),
+                tick.format("%Y%m%dT%H%M%SZ"),
+                p.key
+            );
+            match self
+                .store
+                .create_run_with(
+                    partition_run(&run_id, dag, &p)
+                        .at(tick)
+                        .trigger(RunTrigger::Schedule)
+                        .queued(),
+                )
+                .await
+            {
+                Ok(_) => created.push(run_id),
+                Err(StoreError::DuplicateRun(_)) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(created)
+    }
+
+    /// Creates a run of partition `key` and drives it to completion.
+    pub async fn trigger_partition(
+        &self,
+        dag: &Dag,
+        key: &str,
+    ) -> Result<(String, RunState), SchedulerError> {
+        let run_id = self.create_partition_run(dag, key).await?;
+        let state = self.drive(&run_id).await?;
+        Ok((run_id, state))
+    }
+
+    /// Queues a run for each partition from `from` to `to` (both included;
+    /// all static partitions when both are `None`), except partitions that
+    /// have a queued or running run already and, with `missing_only`,
+    /// partitions every output of the DAG has been materialised for. A
+    /// daemon starts them as `max_active_runs` allows.
+    pub async fn backfill(
+        &self,
+        dag: &Dag,
+        from: Option<&str>,
+        to: Option<&str>,
+        missing_only: bool,
+    ) -> Result<Backfill, SchedulerError> {
+        let partitions = dag
+            .partitions()
+            .ok_or_else(|| SchedulerError::NotPartitioned(dag.name().to_owned()))?;
+        let range = match (from, to) {
+            (Some(from), Some(to)) => partitions.range(from, to)?,
+            (None, None) => partitions.all().ok_or(PartitionError::RangeNeeded)?,
+            _ => return Err(PartitionError::RangeNeeded.into()),
+        };
+        let outputs = dag_outputs(dag.spec());
+        if missing_only && outputs.is_empty() {
+            return Err(SchedulerError::NoOutputs(dag.name().to_owned()));
+        }
+
+        // Partitions with a queued or running run.
+        let mut active: HashMap<String, String> = HashMap::new();
+        for run in self.store.active_runs().await? {
+            if run.dag_name == dag.name()
+                && let Some(p) = run.partition
+            {
+                active.entry(p).or_insert(run.run_id);
+            }
+        }
+        // Partitions every output has been materialised for.
+        let keys: Vec<String> = range.iter().map(|p| p.key.clone()).collect();
+        let mut complete: Option<std::collections::HashSet<String>> = None;
+        if missing_only {
+            for asset in &outputs {
+                let done = self.store.latest_materializations(asset, &keys).await?;
+                let done: std::collections::HashSet<String> = done.into_keys().collect();
+                complete = Some(match complete {
+                    None => done,
+                    Some(c) => c.intersection(&done).cloned().collect(),
+                });
+            }
+        }
+
+        let id = Utc::now().format("%Y%m%dT%H%M%S%.3fZ").to_string();
+        let mut backfill = Backfill {
+            id: id.clone(),
+            queued: Vec::new(),
+            skipped: Vec::new(),
+        };
+        for p in range {
+            if let Some(run_id) = active.get(&p.key) {
+                backfill
+                    .skipped
+                    .push((p.key, BackfillSkip::Active(run_id.clone())));
+                continue;
+            }
+            if complete.as_ref().is_some_and(|c| c.contains(&p.key)) {
+                backfill.skipped.push((p.key, BackfillSkip::Materialized));
+                continue;
+            }
+            let run_id = format!("{}__{}__backfill-{id}", dag.name(), p.key);
+            self.store
+                .create_run_with(
+                    partition_run(&run_id, dag, &p)
+                        .trigger(RunTrigger::Backfill { id: id.clone() })
+                        .queued(),
+                )
+                .await?;
+            backfill.queued.push(run_id);
+        }
+        Ok(backfill)
     }
 
     /// Creates a run and drives it to completion.
@@ -295,8 +511,19 @@ impl<S: MetadataStore> Scheduler<S> {
                 stats: RunStats::default(),
             });
         }
+        let partition = match &record.partition {
+            None => None,
+            Some(key) => Some(match dag.partitions() {
+                Some(partitions) => partitions.partition(key)?,
+                // A run recorded with a key its DAG doesn't define.
+                None => Partition {
+                    key: key.clone(),
+                    window: None,
+                },
+            }),
+        };
         let instances = self.store.task_instances(run_id).await?;
-        let mut run = RunDriver::new(self.clone(), &record, dag, fence, instances)?;
+        let mut run = RunDriver::new(self.clone(), &record, dag, fence, instances, partition)?;
         run.recover()?;
         // Commands that arrived while the run was queued or undriven.
         run.apply_commands().await?;
@@ -353,6 +580,9 @@ struct RunDriver<S> {
     sched: Scheduler<S>,
     run_id: String,
     logical_time: chrono::DateTime<Utc>,
+    partition: Option<Partition>,
+    /// Outputs of tasks that succeeded since the last commit.
+    materialized: Vec<NewMaterialization>,
     /// Every write carries it, so none lands once the run changed hands.
     fence: Fence,
     dag: Dag,
@@ -386,6 +616,7 @@ impl<S: MetadataStore> RunDriver<S> {
         dag: Dag,
         fence: Fence,
         mut persisted: BTreeMap<String, TaskInstance>,
+        partition: Option<Partition>,
     ) -> Result<Self, SchedulerError> {
         let run_id = record.run_id.clone();
         let instances = dag
@@ -419,6 +650,8 @@ impl<S: MetadataStore> RunDriver<S> {
             sched,
             run_id,
             logical_time: record.logical_time,
+            partition,
+            materialized: Vec::new(),
             fence,
             dag,
             instances,
@@ -707,7 +940,7 @@ impl<S: MetadataStore> RunDriver<S> {
                 .effective_timeout_secs(&self.dag.spec().defaults)
                 .map(Duration::from_secs),
             log_path,
-            partition: None,
+            partition: self.partition.clone(),
         };
         self.running += 1;
         self.to_dispatch.push((pos, ctx));
@@ -724,9 +957,10 @@ impl<S: MetadataStore> RunDriver<S> {
             .drain()
             .map(|(pos, persisted)| (persisted, self.instances[pos].clone()))
             .collect();
+        let materialized = std::mem::take(&mut self.materialized);
         self.sched
             .store
-            .commit_batch_fenced(&self.run_id, Some(&self.fence), writes)
+            .commit_tasks(&self.run_id, Some(&self.fence), writes, materialized)
             .await
             .map_err(|e| self.fenced_error(e))?;
         self.stats.commits += 1;
@@ -791,7 +1025,15 @@ impl<S: MetadataStore> RunDriver<S> {
                 self.transition(pos, TaskState::Success, |ti| {
                     ti.ended_at = Some(now);
                     ti.last_error = None;
-                })
+                })?;
+                // Recorded with the commit that makes the task succeed.
+                let spec = &self.dag.spec().tasks[pos];
+                self.materialized
+                    .extend(spec.outputs.iter().map(|asset| NewMaterialization {
+                        task_id: spec.id.clone(),
+                        asset: asset.clone(),
+                    }));
+                Ok(())
             }
             TaskOutcome::Failed(reason) if try_number <= max_retries => {
                 tracing::warn!(run = %self.run_id, task = %self.id(pos), try_number, %reason,

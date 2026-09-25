@@ -9,9 +9,16 @@
 //! tick, when one of its runs finishes, and on its periodic scan (which
 //! also picks up runs queued by other processes).
 //!
-//! Policies: a tick is skipped while the DAG already has `max_active_runs`
-//! unfinished runs (so slow runs don't pile up a backlog), and ticks missed
-//! while the daemon was down are not caught up.
+//! Policies: a cron tick is skipped while the DAG already has
+//! `max_active_runs` unfinished runs (so slow runs don't pile up a
+//! backlog), and ticks missed while the daemon was down are not caught up.
+//!
+//! Partitions are different: with `schedule: partitions`, each closed
+//! window gets a run (`<dag>__<key>`), queued however busy the DAG is, and
+//! with `catchup: true`, windows that closed while no daemon ran (or while
+//! the DAG was paused) are queued too, back to the newest one that has its
+//! run. A DAG with static partitions on a cron schedule gets a run per
+//! partition at each tick.
 //!
 //! Besides its own timers, the daemon follows the store's change feed, so
 //! runs queued by other processes (the API) start at once, as do queued
@@ -35,7 +42,7 @@ use chrono::{DateTime, Utc};
 use sewers_core::{ChangeKind, Dag, MetadataStore, RunState, StoreError};
 use tokio::task::JoinSet;
 
-use crate::{Scheduler, SchedulerError};
+use crate::{Scheduler, SchedulerError, scheduled_partition_run_id};
 
 type Driven = Result<RunState, SchedulerError>;
 type Nudgers = HashMap<String, tokio::sync::mpsc::UnboundedSender<()>>;
@@ -87,7 +94,7 @@ impl<S: MetadataStore> Daemon<S> {
     /// Serves until `shutdown` completes. Runs still in flight are abandoned
     /// in their persisted state (their leases released) and resumed by the
     /// next `serve` or `resume`, or adopted by another daemon.
-    pub async fn run(self, shutdown: impl Future<Output = ()>) -> Result<(), SchedulerError> {
+    pub async fn run(mut self, shutdown: impl Future<Output = ()>) -> Result<(), SchedulerError> {
         let mut drivers: JoinSet<Driven> = JoinSet::new();
         // Driver task -> (DAG name, run id), so even a panicked driver can be
         // attributed.
@@ -100,9 +107,25 @@ impl<S: MetadataStore> Daemon<S> {
         let mut adopt = tokio::time::interval(self.sched.lease_ttl());
         adopt.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-        self.register_dags().await?;
+        // A DAG the store refuses (its outputs belong to another DAG) is
+        // not served; the others are.
+        let refused = self.register_dags().await?;
+        self.dags.retain(|d| !refused.iter().any(|r| r == d.name()));
 
+        // Windows that closed while no daemon ran (a paused DAG catches up
+        // at its first tick after unpausing).
         let now = Utc::now();
+        for dag in self.dags.iter().filter(|d| d.spec().catchup) {
+            let paused = self
+                .sched
+                .store()
+                .get_dag(dag.name())
+                .await?
+                .is_some_and(|d| d.paused);
+            if !paused {
+                self.queue_closed_partitions(dag, now).await;
+            }
+        }
         let mut next_fire: Vec<Option<DateTime<Utc>>> =
             self.dags.iter().map(|d| d.next_fire_after(now)).collect();
 
@@ -223,6 +246,22 @@ impl<S: MetadataStore> Daemon<S> {
                         tracing::info!(dag = %dag.name(), "paused; skipping tick");
                         continue;
                     }
+                    if dag.schedules_partitions() {
+                        self.queue_closed_partitions(dag, at).await;
+                        self.promote(&mut drivers, &mut owners, &mut nudgers, dag.name()).await;
+                        continue;
+                    }
+                    if dag.partitions().is_some() {
+                        match self.sched.queue_tick_partitions(dag, at).await {
+                            Ok(created) if !created.is_empty() => {
+                                tracing::info!(dag = %dag.name(), runs = created.len(), "scheduled runs queued, one per partition");
+                            }
+                            Ok(_) => tracing::debug!(dag = %dag.name(), "tick already fired by another daemon"),
+                            Err(e) => tracing::warn!(dag = %dag.name(), "could not queue scheduled runs: {e}"),
+                        }
+                        self.promote(&mut drivers, &mut owners, &mut nudgers, dag.name()).await;
+                        continue;
+                    }
                     let active = self.sched.store().active_runs().await?;
                     let unfinished = active.iter().filter(|r| r.dag_name == dag.name()).count();
                     if unfinished >= dag.spec().max_active_runs as usize {
@@ -258,14 +297,68 @@ impl<S: MetadataStore> Daemon<S> {
         Ok(())
     }
 
-    async fn register_dags(&self) -> Result<(), SchedulerError> {
+    /// Queues the scheduled run of the window of `dag` that closed last at
+    /// `at`, and with `catchup`, of every earlier window back to the latest
+    /// one that has its run (or the first). Failures are logged.
+    async fn queue_closed_partitions(&self, dag: &Dag, at: DateTime<Utc>) {
+        let Some(partitions) = dag.partitions() else {
+            return;
+        };
+        let mut missing = Vec::new();
+        let mut next = partitions.last_closed_at(at);
+        while let Some(p) = next {
+            let run_id = scheduled_partition_run_id(dag, &p.key);
+            match self.sched.store().get_run(&run_id).await {
+                Ok(None) => {}
+                Ok(Some(_)) => break,
+                Err(e) => {
+                    tracing::warn!(dag = %dag.name(), "cannot look up scheduled runs: {e}");
+                    return;
+                }
+            }
+            next = if dag.spec().catchup {
+                partitions.previous(&p)
+            } else {
+                None
+            };
+            missing.push(p);
+        }
+        for p in missing.iter().rev() {
+            match self.sched.queue_scheduled_partition(dag, p).await {
+                Ok(run_id) => {
+                    tracing::info!(dag = %dag.name(), run = %run_id, partition = %p.key, "scheduled run queued");
+                }
+                Err(SchedulerError::Store(StoreError::DuplicateRun(run_id))) => {
+                    tracing::debug!(run = %run_id, "partition already queued by another daemon");
+                }
+                Err(e) => {
+                    tracing::warn!(dag = %dag.name(), partition = %p.key, "could not queue scheduled run: {e}");
+                }
+            }
+        }
+    }
+
+    /// Registers every DAG served; returns the names of those the store
+    /// refused because another DAG writes one of their outputs.
+    async fn register_dags(&self) -> Result<Vec<String>, SchedulerError> {
+        let mut refused = Vec::new();
         for dag in &self.dags {
-            self.sched
+            match self
+                .sched
                 .store()
                 .register_dag(dag.spec(), self.sched.owner())
-                .await?;
+                .await
+            {
+                Ok(_) => {}
+                Err(StoreError::AssetProducedElsewhere { asset, dag: other }) => {
+                    tracing::error!(dag = %dag.name(), %asset, producer = %other,
+                        "not serving this DAG: another DAG writes one of its outputs");
+                    refused.push(dag.name().to_owned());
+                }
+                Err(e) => return Err(e.into()),
+            }
         }
-        Ok(())
+        Ok(refused)
     }
 
     /// Starts whatever queued runs of `dag` fit under its `max_active_runs`

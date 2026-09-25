@@ -151,6 +151,45 @@ async fn task_changes_carry_their_task() {
 }
 
 #[tokio::test]
+async fn materializations_are_streamed() {
+    let store = MemoryStore::new();
+    let dag = sewers_core::conformance::assets::dag_with_outputs("orders", true, &["lake/orders"]);
+    store
+        .create_run_with(sewers_core::NewRun::new("r1", &dag).partition("2026-09-23"))
+        .await
+        .unwrap();
+    let head = store.change_head().await.unwrap().unwrap();
+    let mut b = sewers_core::TaskInstance::new("b");
+    b.state = sewers_core::TaskState::Success;
+    b.try_number = 1;
+    store
+        .commit_tasks(
+            "r1",
+            None,
+            vec![(sewers_core::TaskState::Pending, b)],
+            vec![sewers_core::NewMaterialization {
+                task_id: "b".into(),
+                asset: "lake/orders".into(),
+            }],
+        )
+        .await
+        .unwrap();
+    let mut reader = Reader::open(
+        &store,
+        get(&format!("/api/v1/events?after={head}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    let text = reader.until("event: materialized").await.to_owned();
+    let change = &events(&text, "materialized")[0];
+    assert_eq!(change["asset"], "lake/orders");
+    assert_eq!(change["partition"], "2026-09-23");
+    assert_eq!(change["dag"], "orders");
+    assert!(change["id"].as_u64().is_some());
+}
+
+#[tokio::test]
 async fn rejects_bad_cursors_and_anonymous_callers() {
     let store = MemoryStore::new();
     let res = app(&store)

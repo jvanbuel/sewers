@@ -814,6 +814,41 @@
                 ]
               }
             }
+          },
+          {
+            "type": "object",
+            "description": "A task wrote a partition of an asset (`partition` is null for\nunpartitioned runs); `id` identifies the materialization.",
+            "required": [
+              "asset",
+              "dag",
+              "id",
+              "type"
+            ],
+            "properties": {
+              "asset": {
+                "type": "string"
+              },
+              "dag": {
+                "type": "string"
+              },
+              "id": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              },
+              "partition": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "materialized"
+                ]
+              }
+            }
           }
         ]
       },

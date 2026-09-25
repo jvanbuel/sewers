@@ -440,3 +440,143 @@ fn serve_shuts_down_gracefully_on_sigterm() {
     );
     assert!(stderr.contains("shutting down"), "{stderr}");
 }
+
+/// A daily-partitioned DAG whose task writes its partition's window to
+/// `out.<partition>` and declares `lake/orders` as its output.
+#[cfg(all(unix, feature = "process"))]
+fn write_partitioned_dag(dir: &std::path::Path) {
+    std::fs::write(
+        dir.join("orders.yaml"),
+        "name: orders\npartitions: { daily: { start: 2026-01-01 } }\nmax_active_runs: 2\ntasks:\n  - { id: load, outputs: [lake/orders], run: { type: process, cwd: ., command: [sh, -c, 'echo \"$SEWERS_PARTITION $SEWERS_PARTITION_START $SEWERS_PARTITION_END\" > out.$SEWERS_PARTITION'] } }\n",
+    )
+    .unwrap();
+}
+
+#[cfg(all(unix, feature = "process"))]
+#[test]
+fn runs_a_partition_with_its_window_in_the_environment() {
+    let dir = tempfile::tempdir().unwrap();
+    write_partitioned_dag(dir.path());
+    let out = sewers(dir.path())
+        .args(["run", "orders.yaml", "--partition", "2026-09-23"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("out.2026-09-23")).unwrap(),
+        "2026-09-23 2026-09-23T00:00:00Z 2026-09-24T00:00:00Z\n"
+    );
+
+    // A partitioned DAG's runs need a partition, and it must exist.
+    for args in [
+        &["run", "orders.yaml"][..],
+        &["run", "orders.yaml", "--partition", "2025-01-01"],
+    ] {
+        let out = sewers(dir.path()).args(args).output().unwrap();
+        assert!(!out.status.success(), "{args:?} succeeded");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("partition"), "{err}");
+    }
+}
+
+#[cfg(all(unix, feature = "process"))]
+#[test]
+fn backfills_queue_runs_for_serve_to_start() {
+    let dir = tempfile::tempdir().unwrap();
+    write_partitioned_dag(dir.path());
+    let out = sewers(dir.path())
+        .args([
+            "backfill",
+            "orders.yaml",
+            "--from",
+            "2026-09-01",
+            "--to",
+            "2026-09-03",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("queued 3 runs"), "{text}");
+
+    // `serve` starts them (two at a time), without a schedule.
+    let log = std::fs::File::create(dir.path().join("serve.log")).unwrap();
+    let child = sewers(dir.path())
+        .args(["serve", "orders.yaml"])
+        .env("RUST_LOG", "info")
+        .stdout(log)
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    // Finished means committed (a task's file appears before its outcome is).
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let finished = |day: &str| {
+        std::fs::read_to_string(dir.path().join("serve.log"))
+            .unwrap_or_default()
+            .lines()
+            .any(|l| l.contains("run finished") && l.contains(&format!("orders__2026-09-{day}__")))
+    };
+    while !["01", "02", "03"].iter().all(|d| finished(d)) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "backfilled runs didn't finish within 15s:\n{}",
+            std::fs::read_to_string(dir.path().join("serve.log")).unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    interrupt(&child);
+    assert!(child.wait_with_output().unwrap().status.success());
+    for day in ["01", "02", "03"] {
+        assert!(dir.path().join(format!("out.2026-09-{day}")).exists());
+    }
+
+    // Only the day that wasn't materialised is missing.
+    let out = sewers(dir.path())
+        .args([
+            "backfill",
+            "orders.yaml",
+            "--from",
+            "2026-09-01",
+            "--to",
+            "2026-09-04",
+            "--missing-only",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("queued 1 run"), "{text}");
+    assert!(text.contains("2026-09-01: already materialized"), "{text}");
+}
+
+#[test]
+fn validate_reports_partitions_and_outputs() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("d.yaml"),
+        "name: d\npartitions: { daily: { start: 2026-01-01 } }\nschedule: partitions\ntasks:\n  - { id: t, outputs: [lake/x], run: { type: empty } }\n",
+    )
+    .unwrap();
+    let out = sewers(dir.path())
+        .args(["validate", "d.yaml"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("schedule: a run per partition"), "{text}");
+    assert!(text.contains("next run:"), "{text}");
+    assert!(text.contains("partitions: daily from 2026-01-01"), "{text}");
+    assert!(text.contains("t  -> lake/x"), "{text}");
+}

@@ -390,6 +390,14 @@ pub enum ChangeData {
         dag: String,
         id: u64,
     },
+    /// A task wrote a partition of an asset (`partition` is null for
+    /// unpartitioned runs); `id` identifies the materialization.
+    Materialized {
+        asset: String,
+        partition: Option<String>,
+        dag: String,
+        id: u64,
+    },
 }
 
 impl ChangeData {
@@ -423,6 +431,17 @@ impl ChangeData {
             K::DagRegistered { dag, dag_hash } => Self::DagRegistered { dag, dag_hash },
             K::DagPaused { dag, paused } => Self::DagPaused { dag, paused },
             K::Command { run_id, dag, id } => Self::Command { run_id, dag, id },
+            K::Materialized {
+                asset,
+                partition,
+                dag,
+                id,
+            } => Self::Materialized {
+                asset,
+                partition,
+                dag,
+                id,
+            },
             _ => return None,
         })
     }
@@ -436,6 +455,7 @@ impl ChangeData {
             Self::DagRegistered { .. } => "dag_registered",
             Self::DagPaused { .. } => "dag_paused",
             Self::Command { .. } => "command",
+            Self::Materialized { .. } => "materialized",
         }
     }
 }

@@ -11,4 +11,6 @@ mod ship;
 
 pub use daemon::Daemon;
 pub use error::SchedulerError;
-pub use scheduler::{RunReport, RunStats, Scheduler};
+pub use scheduler::{
+    Backfill, BackfillSkip, RunReport, RunStats, Scheduler, scheduled_partition_run_id,
+};

@@ -1,0 +1,1315 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "sewers",
+    "description": "Event-driven DAG scheduler: DAGs, runs and tasks.",
+    "license": {
+      "name": "MIT OR Apache-2.0",
+      "identifier": "MIT OR Apache-2.0"
+    },
+    "version": "0.1.0"
+  },
+  "paths": {
+    "/api/v1/auth/session": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Exchanges the API token for a session cookie (for browsers).",
+        "operationId": "login",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Login"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Logged in; the session cookie is set",
+            "headers": {
+              "Set-Cookie": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      },
+      "delete": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Clears the session cookie.",
+        "operationId": "logout",
+        "responses": {
+          "204": {
+            "description": "Logged out"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/dags": {
+      "get": {
+        "tags": [
+          "dags"
+        ],
+        "summary": "Registered DAGs, by name, with each one's latest run.",
+        "operationId": "list_dags",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DagList"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/dags/{dag}": {
+      "get": {
+        "tags": [
+          "dags"
+        ],
+        "summary": "A DAG's current definition and settings.",
+        "operationId": "get_dag",
+        "parameters": [
+          {
+            "name": "dag",
+            "in": "path",
+            "description": "DAG name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DagDetail"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/dags/{dag}/graph": {
+      "get": {
+        "tags": [
+          "dags"
+        ],
+        "summary": "A DAG's tasks and dependencies.",
+        "operationId": "get_graph",
+        "parameters": [
+          {
+            "name": "dag",
+            "in": "path",
+            "description": "DAG name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Graph"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/dags/{dag}/grid": {
+      "get": {
+        "tags": [
+          "dags"
+        ],
+        "summary": "Recent runs of a DAG by task, in one response.",
+        "operationId": "get_grid",
+        "parameters": [
+          {
+            "name": "dag",
+            "in": "path",
+            "description": "DAG name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "How many recent runs (default 25, at most 500).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Grid"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/dags/{dag}/runs": {
+      "get": {
+        "tags": [
+          "runs"
+        ],
+        "summary": "A DAG's runs, newest first.",
+        "operationId": "list_dag_runs",
+        "parameters": [
+          {
+            "name": "dag",
+            "in": "path",
+            "description": "DAG name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "description": "Comma-separated run states, e.g. `running,queued`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "partition",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "From the previous page's `next`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size (default 50, at most 500).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunList"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/events": {
+      "get": {
+        "tags": [
+          "events"
+        ],
+        "summary": "Changes as they happen. Without a cursor the stream starts now with a\n`hello` event naming the current cursor; with one (`Last-Event-ID`, as\nbrowsers send on reconnect, or `after`) it continues from there.",
+        "operationId": "events",
+        "parameters": [
+          {
+            "name": "after",
+            "in": "query",
+            "description": "Resume after this cursor (an event id); `Last-Event-ID` wins.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One event per change; the first is a `hello` (`Hello`) when no cursor was given",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangeEvent"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/health": {
+      "get": {
+        "tags": [
+          "meta"
+        ],
+        "summary": "Liveness: the API answers and can reach the store.",
+        "operationId": "health",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
+    "/api/v1/runs": {
+      "get": {
+        "tags": [
+          "runs"
+        ],
+        "summary": "Runs of every DAG, newest first.",
+        "operationId": "list_runs",
+        "parameters": [
+          {
+            "name": "dag",
+            "in": "query",
+            "description": "Only runs of this DAG.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "description": "Comma-separated run states, e.g. `running,queued`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "partition",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "From the previous page's `next`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size (default 50, at most 500).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunList"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/runs/{run}": {
+      "get": {
+        "tags": [
+          "runs"
+        ],
+        "summary": "One run.",
+        "operationId": "get_run",
+        "parameters": [
+          {
+            "name": "run",
+            "in": "path",
+            "description": "Run id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Run"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/runs/{run}/tasks": {
+      "get": {
+        "tags": [
+          "runs"
+        ],
+        "summary": "A run's task instances, in execution order.",
+        "operationId": "get_run_tasks",
+        "parameters": [
+          {
+            "name": "run",
+            "in": "path",
+            "description": "Run id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskRunList"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "ChangeData": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "run_id",
+              "dag",
+              "state",
+              "type"
+            ],
+            "properties": {
+              "dag": {
+                "type": "string"
+              },
+              "run_id": {
+                "type": "string"
+              },
+              "state": {
+                "$ref": "#/components/schemas/RunState"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "run_created"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "run_id",
+              "dag",
+              "state",
+              "type"
+            ],
+            "properties": {
+              "dag": {
+                "type": "string"
+              },
+              "run_id": {
+                "type": "string"
+              },
+              "state": {
+                "$ref": "#/components/schemas/RunState"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "run_state"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "run_id",
+              "dag",
+              "task_id",
+              "state",
+              "try_number",
+              "type"
+            ],
+            "properties": {
+              "dag": {
+                "type": "string"
+              },
+              "run_id": {
+                "type": "string"
+              },
+              "state": {
+                "$ref": "#/components/schemas/TaskState"
+              },
+              "task_id": {
+                "type": "string"
+              },
+              "try_number": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "task_state"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Registered for the first time, or with a new definition.",
+            "required": [
+              "dag",
+              "dag_hash",
+              "type"
+            ],
+            "properties": {
+              "dag": {
+                "type": "string"
+              },
+              "dag_hash": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "dag_registered"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "dag",
+              "paused",
+              "type"
+            ],
+            "properties": {
+              "dag": {
+                "type": "string"
+              },
+              "paused": {
+                "type": "boolean"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "dag_paused"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A command for the scheduler driving the run.",
+            "required": [
+              "run_id",
+              "dag",
+              "id",
+              "type"
+            ],
+            "properties": {
+              "dag": {
+                "type": "string"
+              },
+              "id": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              },
+              "run_id": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "command"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "ChangeEvent": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/ChangeData"
+          },
+          {
+            "type": "object",
+            "required": [
+              "cursor",
+              "at"
+            ],
+            "properties": {
+              "at": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "cursor": {
+                "type": "string"
+              }
+            }
+          }
+        ],
+        "description": "One entry of the change feed (`GET /api/v1/events`). The SSE event\nname is `type`, and the SSE id is `cursor` (send it back as\n`Last-Event-ID` to resume)."
+      },
+      "DagDetail": {
+        "type": "object",
+        "description": "A DAG's current definition and settings.",
+        "required": [
+          "name",
+          "paused",
+          "max_active_runs",
+          "max_active_tasks",
+          "dag_hash",
+          "tasks"
+        ],
+        "properties": {
+          "dag_hash": {
+            "type": "string"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "max_active_runs": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "max_active_tasks": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string"
+          },
+          "next_fire": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "paused": {
+            "type": "boolean"
+          },
+          "schedule": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tasks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TaskDef"
+            },
+            "description": "In execution order."
+          }
+        }
+      },
+      "DagList": {
+        "type": "object",
+        "required": [
+          "dags"
+        ],
+        "properties": {
+          "dags": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DagSummary"
+            }
+          }
+        }
+      },
+      "DagSummary": {
+        "type": "object",
+        "description": "A registered DAG, for listings.",
+        "required": [
+          "name",
+          "paused",
+          "max_active_runs",
+          "task_count",
+          "registered_by",
+          "registered_at",
+          "last_seen_at"
+        ],
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_seen_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Schedulers re-register the DAGs they serve periodically; a stale\nvalue means no scheduler is serving it."
+          },
+          "latest_run": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Run"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "max_active_runs": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string"
+          },
+          "next_fire": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "paused": {
+            "type": "boolean"
+          },
+          "registered_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "registered_by": {
+            "type": "string",
+            "description": "Scheduler that registered it last."
+          },
+          "schedule": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Cron expression (UTC)."
+          },
+          "task_count": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "Graph": {
+        "type": "object",
+        "required": [
+          "nodes",
+          "edges"
+        ],
+        "properties": {
+          "edges": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GraphEdge"
+            }
+          },
+          "nodes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GraphNode"
+            },
+            "description": "In execution order."
+          }
+        }
+      },
+      "GraphEdge": {
+        "type": "object",
+        "description": "`from` must finish before `to` may start.",
+        "required": [
+          "from",
+          "to"
+        ],
+        "properties": {
+          "from": {
+            "type": "string"
+          },
+          "to": {
+            "type": "string"
+          }
+        }
+      },
+      "GraphNode": {
+        "type": "object",
+        "required": [
+          "id",
+          "runner"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "runner": {
+            "type": "string"
+          }
+        }
+      },
+      "Grid": {
+        "type": "object",
+        "description": "Recent runs of a DAG by task, for the grid view.",
+        "required": [
+          "tasks",
+          "runs"
+        ],
+        "properties": {
+          "runs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GridRun"
+            },
+            "description": "Newest first (the grid's columns)."
+          },
+          "tasks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Task ids in execution order (the grid's rows)."
+          }
+        }
+      },
+      "GridCell": {
+        "type": "object",
+        "required": [
+          "state",
+          "try_number"
+        ],
+        "properties": {
+          "state": {
+            "$ref": "#/components/schemas/TaskState"
+          },
+          "try_number": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "GridRun": {
+        "type": "object",
+        "required": [
+          "run",
+          "tasks"
+        ],
+        "properties": {
+          "run": {
+            "$ref": "#/components/schemas/Run"
+          },
+          "tasks": {
+            "type": "object",
+            "description": "By task id.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/GridCell"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "Health": {
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "description": "`ok` when the store answers."
+          }
+        }
+      },
+      "Login": {
+        "type": "object",
+        "required": [
+          "token"
+        ],
+        "properties": {
+          "token": {
+            "type": "string",
+            "description": "The API token (`SEWERS_API_TOKEN`)."
+          }
+        }
+      },
+      "Problem": {
+        "type": "object",
+        "description": "An RFC 9457 problem document.",
+        "required": [
+          "type",
+          "title",
+          "status",
+          "detail"
+        ],
+        "properties": {
+          "detail": {
+            "type": "string"
+          },
+          "status": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "title": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string",
+            "description": "Always `about:blank`: the status says what kind of problem it is."
+          }
+        }
+      },
+      "Run": {
+        "type": "object",
+        "description": "A run of a DAG.",
+        "required": [
+          "run_id",
+          "dag",
+          "dag_hash",
+          "state",
+          "trigger",
+          "logical_time",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "dag": {
+            "type": "string"
+          },
+          "dag_hash": {
+            "type": "string",
+            "description": "Snapshot of the DAG definition the run executes."
+          },
+          "ended_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "logical_time": {
+            "type": "string",
+            "format": "date-time",
+            "description": "The point in time the run is for (its schedule tick, or creation)."
+          },
+          "partition": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "started_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "state": {
+            "$ref": "#/components/schemas/RunState"
+          },
+          "trigger": {
+            "type": "string",
+            "description": "What created it: `manual` or `schedule`."
+          }
+        }
+      },
+      "RunList": {
+        "type": "object",
+        "required": [
+          "runs"
+        ],
+        "properties": {
+          "next": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Pass as `cursor` for the next page; absent on the last page."
+          },
+          "runs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Run"
+            }
+          }
+        }
+      },
+      "RunState": {
+        "type": "string",
+        "enum": [
+          "queued",
+          "running",
+          "success",
+          "failed"
+        ]
+      },
+      "TaskDef": {
+        "type": "object",
+        "description": "A task of a DAG definition.",
+        "required": [
+          "id",
+          "depends_on",
+          "runner",
+          "trigger_rule",
+          "retries",
+          "retry_delay_secs"
+        ],
+        "properties": {
+          "depends_on": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "id": {
+            "type": "string"
+          },
+          "retries": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "retry_delay_secs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "runner": {
+            "type": "string",
+            "description": "Runner type, e.g. `process` or `wasm`."
+          },
+          "timeout_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "trigger_rule": {
+            "type": "string"
+          }
+        }
+      },
+      "TaskRun": {
+        "type": "object",
+        "description": "One task's state within one run.",
+        "required": [
+          "task_id",
+          "state",
+          "try_number"
+        ],
+        "properties": {
+          "ended_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "log_path": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where the latest attempt's log is (on the scheduler's host for now)."
+          },
+          "started_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "state": {
+            "$ref": "#/components/schemas/TaskState"
+          },
+          "task_id": {
+            "type": "string"
+          },
+          "try_number": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Attempts started so far.",
+            "minimum": 0
+          }
+        }
+      },
+      "TaskRunList": {
+        "type": "object",
+        "required": [
+          "tasks"
+        ],
+        "properties": {
+          "tasks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TaskRun"
+            },
+            "description": "In execution order."
+          }
+        }
+      },
+      "TaskState": {
+        "type": "string",
+        "enum": [
+          "pending",
+          "queued",
+          "running",
+          "up_for_retry",
+          "success",
+          "failed",
+          "upstream_failed",
+          "skipped"
+        ]
+      }
+    },
+    "securitySchemes": {
+      "session": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "sewers_session"
+      },
+      "token": {
+        "type": "http",
+        "scheme": "bearer"
+      }
+    }
+  },
+  "security": [
+    {
+      "token": []
+    },
+    {
+      "session": []
+    }
+  ],
+  "tags": [
+    {
+      "name": "meta",
+      "description": "Health and documentation"
+    },
+    {
+      "name": "auth",
+      "description": "Browser sessions"
+    },
+    {
+      "name": "dags",
+      "description": "Registered DAGs"
+    },
+    {
+      "name": "runs",
+      "description": "Runs and their task instances"
+    },
+    {
+      "name": "events",
+      "description": "Live changes (Server-Sent Events)"
+    }
+  ]
+}

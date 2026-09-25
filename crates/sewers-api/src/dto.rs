@@ -1,0 +1,441 @@
+//! The API's own types. They mirror the store's records but are defined
+//! here, so storage can change without changing the public contract.
+
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use sewers_core::{Dag, DagRecord, RunRecord, TaskInstance};
+use utoipa::ToSchema;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RunState {
+    Queued,
+    Running,
+    Success,
+    Failed,
+}
+
+impl From<sewers_core::RunState> for RunState {
+    fn from(s: sewers_core::RunState) -> Self {
+        use sewers_core::RunState as S;
+        match s {
+            S::Queued => Self::Queued,
+            S::Running => Self::Running,
+            S::Success => Self::Success,
+            S::Failed => Self::Failed,
+        }
+    }
+}
+
+impl From<RunState> for sewers_core::RunState {
+    fn from(s: RunState) -> Self {
+        match s {
+            RunState::Queued => Self::Queued,
+            RunState::Running => Self::Running,
+            RunState::Success => Self::Success,
+            RunState::Failed => Self::Failed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskState {
+    Pending,
+    Queued,
+    Running,
+    UpForRetry,
+    Success,
+    Failed,
+    UpstreamFailed,
+    Skipped,
+}
+
+impl From<sewers_core::TaskState> for TaskState {
+    fn from(s: sewers_core::TaskState) -> Self {
+        use sewers_core::TaskState as S;
+        match s {
+            S::Pending => Self::Pending,
+            S::Queued => Self::Queued,
+            S::Running => Self::Running,
+            S::UpForRetry => Self::UpForRetry,
+            S::Success => Self::Success,
+            S::Failed => Self::Failed,
+            S::UpstreamFailed => Self::UpstreamFailed,
+            S::Skipped => Self::Skipped,
+        }
+    }
+}
+
+/// Serde name of a unit-like value, e.g. a trigger rule (`all_success`).
+pub(crate) fn serde_name(value: &impl Serialize) -> String {
+    match serde_json::to_value(value) {
+        Ok(serde_json::Value::String(s)) => s,
+        Ok(serde_json::Value::Object(map)) => map
+            .get("kind")
+            .and_then(|k| k.as_str())
+            .unwrap_or_default()
+            .to_owned(),
+        _ => String::new(),
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct Health {
+    /// `ok` when the store answers.
+    pub status: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct Login {
+    /// The API token (`SEWERS_API_TOKEN`).
+    pub token: String,
+}
+
+/// A run of a DAG.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct Run {
+    pub run_id: String,
+    pub dag: String,
+    /// Snapshot of the DAG definition the run executes.
+    pub dag_hash: String,
+    pub state: RunState,
+    /// What created it: `manual` or `schedule`.
+    pub trigger: String,
+    pub partition: Option<String>,
+    /// The point in time the run is for (its schedule tick, or creation).
+    pub logical_time: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub ended_at: Option<DateTime<Utc>>,
+}
+
+impl From<RunRecord> for Run {
+    fn from(r: RunRecord) -> Self {
+        Self {
+            trigger: serde_name(&r.trigger),
+            run_id: r.run_id,
+            dag: r.dag_name,
+            dag_hash: r.dag_hash,
+            state: r.state.into(),
+            partition: r.partition,
+            logical_time: r.logical_time,
+            created_at: r.created_at,
+            started_at: r.started_at,
+            ended_at: r.ended_at,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct RunList {
+    pub runs: Vec<Run>,
+    /// Pass as `cursor` for the next page; absent on the last page.
+    pub next: Option<String>,
+}
+
+/// A registered DAG, for listings.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct DagSummary {
+    pub name: String,
+    pub description: Option<String>,
+    /// Cron expression (UTC).
+    pub schedule: Option<String>,
+    pub paused: bool,
+    pub max_active_runs: u32,
+    pub task_count: usize,
+    /// Scheduler that registered it last.
+    pub registered_by: String,
+    pub registered_at: DateTime<Utc>,
+    /// Schedulers re-register the DAGs they serve periodically; a stale
+    /// value means no scheduler is serving it.
+    pub last_seen_at: DateTime<Utc>,
+    pub next_fire: Option<DateTime<Utc>>,
+    pub latest_run: Option<Run>,
+}
+
+impl DagSummary {
+    pub(crate) fn new(record: DagRecord, dag: &Dag, latest_run: Option<Run>) -> Self {
+        let spec = dag.spec();
+        Self {
+            description: spec.description.clone(),
+            schedule: spec.schedule.clone(),
+            task_count: dag.len(),
+            next_fire: dag.next_fire_after(Utc::now()),
+            latest_run,
+            name: record.name,
+            paused: record.paused,
+            max_active_runs: record.max_active_runs,
+            registered_by: record.registered_by,
+            registered_at: record.registered_at,
+            last_seen_at: record.last_seen_at,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct DagList {
+    pub dags: Vec<DagSummary>,
+}
+
+/// A task of a DAG definition.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct TaskDef {
+    pub id: String,
+    pub depends_on: Vec<String>,
+    /// Runner type, e.g. `process` or `wasm`.
+    pub runner: String,
+    pub trigger_rule: String,
+    pub retries: u32,
+    pub retry_delay_secs: u64,
+    pub timeout_secs: Option<u64>,
+}
+
+/// A DAG's current definition and settings.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct DagDetail {
+    pub name: String,
+    pub description: Option<String>,
+    pub schedule: Option<String>,
+    pub paused: bool,
+    pub max_active_runs: u32,
+    pub max_active_tasks: usize,
+    pub dag_hash: String,
+    pub next_fire: Option<DateTime<Utc>>,
+    /// In execution order.
+    pub tasks: Vec<TaskDef>,
+}
+
+impl DagDetail {
+    pub(crate) fn new(record: DagRecord, dag: &Dag) -> Self {
+        let spec = dag.spec();
+        let tasks = dag
+            .topological_order()
+            .map(|id| {
+                let t = dag.task(id).expect("ids come from the DAG");
+                TaskDef {
+                    id: t.id.clone(),
+                    depends_on: t.depends_on.clone(),
+                    runner: t.run.kind.clone(),
+                    trigger_rule: serde_name(&t.trigger_rule),
+                    retries: t.effective_retries(&spec.defaults),
+                    retry_delay_secs: t.effective_retry_delay_secs(&spec.defaults),
+                    timeout_secs: t.effective_timeout_secs(&spec.defaults),
+                }
+            })
+            .collect();
+        Self {
+            description: spec.description.clone(),
+            schedule: spec.schedule.clone(),
+            max_active_tasks: spec.max_active_tasks,
+            next_fire: dag.next_fire_after(Utc::now()),
+            tasks,
+            name: record.name,
+            paused: record.paused,
+            max_active_runs: record.max_active_runs,
+            dag_hash: record.dag_hash,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct GraphNode {
+    pub id: String,
+    pub runner: String,
+}
+
+/// `from` must finish before `to` may start.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct GraphEdge {
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct Graph {
+    /// In execution order.
+    pub nodes: Vec<GraphNode>,
+    pub edges: Vec<GraphEdge>,
+}
+
+impl Graph {
+    pub(crate) fn of(dag: &Dag) -> Self {
+        let nodes = dag
+            .topological_order()
+            .map(|id| GraphNode {
+                id: id.to_owned(),
+                runner: dag.task(id).expect("from the DAG").run.kind.clone(),
+            })
+            .collect();
+        let edges = dag
+            .topological_order()
+            .flat_map(|to| {
+                dag.upstream(to).map(move |from| GraphEdge {
+                    from: from.to_owned(),
+                    to: to.to_owned(),
+                })
+            })
+            .collect();
+        Self { nodes, edges }
+    }
+}
+
+/// One task's state within one run.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct TaskRun {
+    pub task_id: String,
+    pub state: TaskState,
+    /// Attempts started so far.
+    pub try_number: u32,
+    pub started_at: Option<DateTime<Utc>>,
+    pub ended_at: Option<DateTime<Utc>>,
+    pub last_error: Option<String>,
+    /// Where the latest attempt's log is (on the scheduler's host for now).
+    pub log_path: Option<String>,
+}
+
+impl From<TaskInstance> for TaskRun {
+    fn from(ti: TaskInstance) -> Self {
+        Self {
+            task_id: ti.task_id,
+            state: ti.state.into(),
+            try_number: ti.try_number,
+            started_at: ti.started_at,
+            ended_at: ti.ended_at,
+            last_error: ti.last_error,
+            log_path: ti.log_path.map(|p| p.to_string_lossy().into_owned()),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct TaskRunList {
+    /// In execution order.
+    pub tasks: Vec<TaskRun>,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct GridCell {
+    pub state: TaskState,
+    pub try_number: u32,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct GridRun {
+    pub run: Run,
+    /// By task id.
+    pub tasks: BTreeMap<String, GridCell>,
+}
+
+/// Recent runs of a DAG by task, for the grid view.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct Grid {
+    /// Task ids in execution order (the grid's rows).
+    pub tasks: Vec<String>,
+    /// Newest first (the grid's columns).
+    pub runs: Vec<GridRun>,
+}
+
+/// First event of a stream opened without a cursor: where "now" is.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct Hello {
+    pub cursor: String,
+}
+
+/// One entry of the change feed (`GET /api/v1/events`). The SSE event
+/// name is `type`, and the SSE id is `cursor` (send it back as
+/// `Last-Event-ID` to resume).
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct ChangeEvent {
+    pub cursor: String,
+    pub at: DateTime<Utc>,
+    #[serde(flatten)]
+    pub change: ChangeData,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ChangeData {
+    RunCreated {
+        run_id: String,
+        dag: String,
+        state: RunState,
+    },
+    RunState {
+        run_id: String,
+        dag: String,
+        state: RunState,
+    },
+    TaskState {
+        run_id: String,
+        dag: String,
+        task_id: String,
+        state: TaskState,
+        try_number: u32,
+    },
+    /// Registered for the first time, or with a new definition.
+    DagRegistered {
+        dag: String,
+        dag_hash: String,
+    },
+    DagPaused {
+        dag: String,
+        paused: bool,
+    },
+    /// A command for the scheduler driving the run.
+    Command {
+        run_id: String,
+        dag: String,
+        id: u64,
+    },
+}
+
+impl ChangeData {
+    /// `None` for kinds this API version doesn't know.
+    pub(crate) fn of(kind: sewers_core::ChangeKind) -> Option<Self> {
+        use sewers_core::ChangeKind as K;
+        Some(match kind {
+            K::RunCreated { run_id, dag, state } => Self::RunCreated {
+                run_id,
+                dag,
+                state: state.into(),
+            },
+            K::RunState { run_id, dag, state } => Self::RunState {
+                run_id,
+                dag,
+                state: state.into(),
+            },
+            K::TaskState {
+                run_id,
+                dag,
+                task_id,
+                state,
+                try_number,
+            } => Self::TaskState {
+                run_id,
+                dag,
+                task_id,
+                state: state.into(),
+                try_number,
+            },
+            K::DagRegistered { dag, dag_hash } => Self::DagRegistered { dag, dag_hash },
+            K::DagPaused { dag, paused } => Self::DagPaused { dag, paused },
+            K::Command { run_id, dag, id } => Self::Command { run_id, dag, id },
+            _ => return None,
+        })
+    }
+
+    /// The SSE event name.
+    pub(crate) fn name(&self) -> &'static str {
+        match self {
+            Self::RunCreated { .. } => "run_created",
+            Self::RunState { .. } => "run_state",
+            Self::TaskState { .. } => "task_state",
+            Self::DagRegistered { .. } => "dag_registered",
+            Self::DagPaused { .. } => "dag_paused",
+            Self::Command { .. } => "command",
+        }
+    }
+}

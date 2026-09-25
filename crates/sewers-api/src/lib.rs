@@ -1,0 +1,145 @@
+//! The sewers REST API: axum handlers over any [`MetadataStore`], with an
+//! OpenAPI spec generated from the same code (utoipa).
+//!
+//! It only talks to the store, so it can run inside `sewers serve` or as a
+//! separate process next to (or away from) the schedulers.
+//!
+//! ```ignore
+//! let app = sewers_api::router(store, ApiConfig::new(Auth::Token(token)));
+//! axum::serve(listener, app).await?;
+//! ```
+
+mod auth;
+pub mod dto;
+mod error;
+mod events;
+mod routes;
+mod store;
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::http::header;
+use axum::response::IntoResponse;
+use axum::routing::get;
+use sewers_core::MetadataStore;
+use utoipa::openapi::security::{ApiKey, ApiKeyValue, HttpAuthScheme, HttpBuilder, SecurityScheme};
+use utoipa::{Modify, OpenApi};
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
+use utoipa_scalar::{Scalar, Servable};
+
+pub use auth::{Action, AllowAll, Auth, Authorizer, Principal, Resource};
+pub use error::{ApiError, Problem};
+
+use crate::auth::AuthState;
+use crate::routes::AppState;
+
+/// How the API authenticates and authorises callers.
+pub struct ApiConfig {
+    pub auth: Auth,
+    pub authorizer: Arc<dyn Authorizer>,
+    /// Mark session cookies `Secure` (HTTPS only). On by default; turn off
+    /// only for plain-HTTP setups other than localhost.
+    pub secure_cookies: bool,
+}
+
+impl ApiConfig {
+    pub fn new(auth: Auth) -> Self {
+        Self {
+            auth,
+            authorizer: Arc::new(AllowAll),
+            secure_cookies: true,
+        }
+    }
+}
+
+#[derive(OpenApi)]
+#[openapi(
+    info(title = "sewers", description = "Event-driven DAG scheduler: DAGs, runs and tasks."),
+    modifiers(&SecuritySchemes),
+    security(("token" = []), ("session" = [])),
+    tags(
+        (name = "meta", description = "Health and documentation"),
+        (name = "auth", description = "Browser sessions"),
+        (name = "dags", description = "Registered DAGs"),
+        (name = "runs", description = "Runs and their task instances"),
+        (name = "events", description = "Live changes (Server-Sent Events)"),
+    )
+)]
+struct ApiDoc;
+
+struct SecuritySchemes;
+
+impl Modify for SecuritySchemes {
+    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
+        let components = openapi.components.get_or_insert_with(Default::default);
+        components.add_security_scheme(
+            "token",
+            SecurityScheme::Http(HttpBuilder::new().scheme(HttpAuthScheme::Bearer).build()),
+        );
+        components.add_security_scheme(
+            "session",
+            SecurityScheme::ApiKey(ApiKey::Cookie(ApiKeyValue::new(auth::SESSION_COOKIE))),
+        );
+    }
+}
+
+/// Routes that need no credentials, and those that do.
+fn api_routes() -> (OpenApiRouter<AppState>, OpenApiRouter<AppState>) {
+    let public = OpenApiRouter::with_openapi(ApiDoc::openapi())
+        .routes(routes!(routes::health))
+        .routes(routes!(routes::login));
+    let protected = OpenApiRouter::new()
+        .routes(routes!(routes::logout))
+        .routes(routes!(routes::list_dags))
+        .routes(routes!(routes::get_dag))
+        .routes(routes!(routes::get_graph))
+        .routes(routes!(routes::get_grid))
+        .routes(routes!(routes::list_dag_runs))
+        .routes(routes!(routes::list_runs))
+        .routes(routes!(routes::get_run))
+        .routes(routes!(routes::get_run_tasks))
+        .routes(routes!(events::events));
+    (public, protected)
+}
+
+/// The OpenAPI document.
+pub fn openapi() -> utoipa::openapi::OpenApi {
+    let (public, protected) = api_routes();
+    public.merge(protected).split_for_parts().1
+}
+
+/// The OpenAPI document as pretty-printed JSON (what's committed as
+/// `crates/sewers-api/openapi.json`).
+pub fn openapi_json() -> String {
+    openapi().to_pretty_json().expect("the spec serialises")
+}
+
+/// The API over `store`, under `/api/v1`.
+pub fn router(store: impl MetadataStore, config: ApiConfig) -> Router {
+    let auth = Arc::new(AuthState::new(
+        config.auth,
+        config.authorizer,
+        config.secure_cookies,
+    ));
+    let state = AppState {
+        store: Arc::new(store),
+        auth: auth.clone(),
+    };
+    let (public, protected) = api_routes();
+    let protected = protected.layer(axum::middleware::from_fn_with_state(
+        auth,
+        auth::authenticate,
+    ));
+    let (routes, spec) = public.merge(protected).split_for_parts();
+    let spec_json = openapi_json();
+    routes
+        .route(
+            "/api/v1/openapi.json",
+            get(move || async move { ([(header::CONTENT_TYPE, "application/json")], spec_json) }),
+        )
+        .merge(Scalar::with_url("/api/v1/docs", spec))
+        .fallback(|| async { ApiError::not_found("no such endpoint").into_response() })
+        .with_state(state)
+}

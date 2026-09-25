@@ -337,7 +337,24 @@ async fn two_serve_processes_share_a_schedule() {
             .unwrap()
     };
     let (a, b) = (spawn(), spawn());
-    tokio::time::sleep(Duration::from_millis(3500)).await;
+    // Wait for three ticks' runs to succeed rather than a fixed time: under load the
+    // processes can take a while to start.
+    let count = || async {
+        sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+            "SELECT count(*) FROM {schema}.runs WHERE state = 'success'"
+        )))
+        .fetch_one(&admin)
+        .await
+        .unwrap_or(0)
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while count().await < 3 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no third tick within 20s"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     interrupt(&a);
     interrupt(&b);
     assert_eq!(a.wait_with_output().unwrap().status.code(), Some(0));
@@ -349,14 +366,25 @@ async fn two_serve_processes_share_a_schedule() {
     .fetch_all(&admin)
     .await
     .unwrap();
-    assert!(
-        (3..=4).contains(&runs.len()),
-        "one run per tick expected: {runs:?}"
-    );
-    // Tick-derived ids are unique per second, so duplicates would show here.
-    let mut ids: Vec<_> = runs.iter().map(|(id, _)| id.as_str()).collect();
-    ids.dedup();
-    assert_eq!(ids.len(), runs.len());
+    // One run per tick: ids name their tick, so a tick fired by both
+    // processes would be refused as a duplicate rather than run twice, and
+    // consecutive ticks mean neither process skipped any.
+    let mut ticks: Vec<chrono::NaiveDateTime> = runs
+        .iter()
+        .map(|(id, _)| {
+            let tick = id.strip_prefix("tick__").unwrap();
+            chrono::NaiveDateTime::parse_from_str(tick, "%Y%m%dT%H%M%SZ").unwrap()
+        })
+        .collect();
+    ticks.sort();
+    assert!(runs.len() >= 3, "{runs:?}");
+    for pair in ticks.windows(2) {
+        assert_eq!(
+            (pair[1] - pair[0]).num_seconds(),
+            1,
+            "a tick was skipped: {runs:?}"
+        );
+    }
     assert!(
         runs.iter().filter(|(_, s)| s == "success").count() >= 3,
         "{runs:?}"
@@ -379,21 +407,36 @@ fn serve_shuts_down_gracefully_on_sigterm() {
         "name: long\nschedule: \"* * * * * *\"\ntasks:\n  - { id: t, run: { type: empty } }\n  - { id: u, depends_on: [t], run: { type: empty } }\n",
     )
     .unwrap();
-    let child = sewers(dir.path())
+    let mut child = sewers(dir.path())
         .args(["serve", "long.yaml"])
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    std::thread::sleep(Duration::from_millis(1500));
+    // Signal once a run has started, i.e. the daemon is in its main loop
+    // (and listening for signals), however long the binary took to start.
+    // Logs go to stdout.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stdout = child.stdout.take().unwrap();
+    let logs = std::thread::spawn(move || {
+        use std::io::BufRead;
+        for line in std::io::BufReader::new(stdout).lines() {
+            if line.unwrap().contains("run started") {
+                let _ = tx.send(());
+            }
+        }
+    });
+    rx.recv_timeout(Duration::from_secs(20))
+        .expect("serve never started a run");
     // SAFETY: plain syscall on our own child.
     unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
     let out = child.wait_with_output().unwrap();
+    logs.join().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(
         out.status.code(),
         Some(0),
-        "killed by the signal instead of shutting down: {}",
-        String::from_utf8_lossy(&out.stderr)
+        "killed by the signal instead of shutting down: {stderr}"
     );
-    assert!(String::from_utf8_lossy(&out.stderr).contains("shutting down"));
+    assert!(stderr.contains("shutting down"), "{stderr}");
 }

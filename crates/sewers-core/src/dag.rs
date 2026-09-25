@@ -47,11 +47,12 @@ pub struct DagSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// When `sewers serve` creates runs: a cron expression (UTC; 5 fields,
-    /// or 6 with seconds), or `partitions` for a run per time partition,
-    /// created when its window closes. With static partitions, each cron
-    /// tick creates a run per partition.
+    /// or 6 with seconds), `partitions` for a run per time partition,
+    /// created when its window closes, or `{ assets: [...] }` for a run
+    /// when its input assets have new materializations. With static
+    /// partitions, each cron tick creates a run per partition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub schedule: Option<String>,
+    pub schedule: Option<ScheduleSpec>,
     /// Splits the DAG's runs, and the assets its tasks write, into
     /// partitions; each run is for one of them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -72,6 +73,59 @@ pub struct DagSpec {
     #[serde(default)]
     pub defaults: TaskDefaults,
     pub tasks: Vec<TaskSpec>,
+}
+
+/// A DAG's `schedule` as written.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ScheduleSpec {
+    /// A cron expression, or `partitions`.
+    Expr(String),
+    /// Runs when input assets are materialized.
+    Assets(AssetSchedule),
+}
+
+/// `schedule: { assets: [...], mapping: identity | window }`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssetSchedule {
+    /// The input assets; a run needs all of them.
+    pub assets: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub mapping: Mapping,
+}
+
+/// Which input partitions a partition of an asset-triggered DAG needs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mapping {
+    /// The same partition of every input (same partitions definition).
+    #[default]
+    Identity,
+    /// Every input partition whose window lies in this partition's window
+    /// (e.g. hourly inputs of a daily DAG).
+    Window,
+}
+
+impl std::fmt::Display for ScheduleSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Expr(expr) => f.write_str(expr),
+            Self::Assets(s) => {
+                write!(f, "assets: {}", s.assets.join(", "))?;
+                if s.mapping == Mapping::Window {
+                    f.write_str(" (window)")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl From<&str> for ScheduleSpec {
+    fn from(expr: &str) -> Self {
+        Self::Expr(expr.to_owned())
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -190,6 +244,8 @@ pub enum DagError {
     InvalidSchedule { schedule: String, reason: String },
     #[error(transparent)]
     Partitions(PartitionError),
+    #[error("invalid asset `{key}`: {reason}")]
+    InvalidAsset { key: String, reason: String },
     #[error("`catchup` needs `schedule: partitions`")]
     InvalidCatchup,
     #[error(
@@ -251,6 +307,8 @@ enum Schedule {
     Cron(Box<Cron>),
     /// A run per time partition, when its window closes.
     Partitions,
+    /// Runs when input assets are materialized.
+    Assets(AssetSchedule),
 }
 
 /// Whether `key` is a valid asset key: `/`-separated, non-empty parts of
@@ -319,9 +377,13 @@ impl Dag {
             .map(Partitions::new)
             .transpose()
             .map_err(DagError::Partitions)?;
-        let schedule = match spec.schedule.as_deref() {
+        let schedule = match spec.schedule.as_ref().map(|s| match s {
+            ScheduleSpec::Expr(expr) => Ok(expr.as_str()),
+            ScheduleSpec::Assets(a) => Err(a),
+        }) {
             None => Schedule::None,
-            Some("partitions") => {
+            Some(Err(assets)) => Schedule::Assets(assets.clone()),
+            Some(Ok("partitions")) => {
                 if !partitions.as_ref().is_some_and(Partitions::is_time_based) {
                     return Err(DagError::InvalidSchedule {
                         schedule: "partitions".into(),
@@ -330,7 +392,7 @@ impl Dag {
                 }
                 Schedule::Partitions
             }
-            Some(expr) => {
+            Some(Ok(expr)) => {
                 if partitions.as_ref().is_some_and(Partitions::is_time_based) {
                     return Err(DagError::InvalidSchedule {
                         schedule: expr.to_owned(),
@@ -364,6 +426,35 @@ impl Dag {
                         second: task.id.clone(),
                     });
                 }
+            }
+        }
+
+        if let Schedule::Assets(a) = &schedule {
+            let invalid = |reason: String| DagError::InvalidSchedule {
+                schedule: ScheduleSpec::Assets(a.clone()).to_string(),
+                reason,
+            };
+            if a.assets.is_empty() {
+                return Err(invalid("needs at least one asset".into()));
+            }
+            let mut seen = std::collections::HashSet::new();
+            for key in &a.assets {
+                if !is_valid_asset_key(key) {
+                    return Err(invalid(format!("`{key}` is not a valid asset key")));
+                }
+                if !seen.insert(key) {
+                    return Err(invalid(format!("`{key}` is listed twice")));
+                }
+                if spec.tasks.iter().any(|t| t.outputs.contains(key)) {
+                    return Err(invalid(format!(
+                        "`{key}` is also an output of this DAG, so it would trigger itself"
+                    )));
+                }
+            }
+            if a.mapping == Mapping::Window
+                && !partitions.as_ref().is_some_and(Partitions::is_time_based)
+            {
+                return Err(invalid("`mapping: window` needs time partitions".into()));
             }
         }
 
@@ -421,6 +512,15 @@ impl Dag {
         self.partitions.as_ref()
     }
 
+    /// The inputs of a DAG run by asset materializations (`schedule: {
+    /// assets: [...] }`).
+    pub fn asset_schedule(&self) -> Option<&AssetSchedule> {
+        match &self.schedule {
+            Schedule::Assets(a) => Some(a),
+            _ => None,
+        }
+    }
+
     /// Whether runs are created as time partitions close (`schedule:
     /// partitions`).
     pub fn schedules_partitions(&self) -> bool {
@@ -431,7 +531,7 @@ impl Dag {
     /// when the next window closes), or `None` for unscheduled DAGs.
     pub fn next_fire_after(&self, t: DateTime<Utc>) -> Option<DateTime<Utc>> {
         match &self.schedule {
-            Schedule::None => None,
+            Schedule::None | Schedule::Assets(_) => None,
             Schedule::Cron(cron) => cron.find_next_occurrence(&t, false).ok(),
             Schedule::Partitions => self
                 .partitions
@@ -1055,6 +1155,92 @@ tasks:
             }
             other => panic!("expected DuplicateOutput, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_asset_schedules() {
+        let dag = parse(
+            "name: revenue\npartitions: { daily: { start: 2026-01-01 } }\nschedule: { assets: [lake/orders, lake/fx] }\ntasks:\n  - { id: a, outputs: [marts/revenue], run: { type: empty } }\n",
+        )
+        .unwrap();
+        let s = dag.asset_schedule().expect("asset schedule");
+        assert_eq!(s.assets, ["lake/orders", "lake/fx"]);
+        assert_eq!(s.mapping, Mapping::Identity);
+        // Runs come from materializations, not the clock.
+        assert_eq!(dag.next_fire_after(utc("2026-01-01T00:00:00Z")), None);
+        assert!(!dag.schedules_partitions());
+        assert_eq!(
+            dag.spec().schedule.as_ref().unwrap().to_string(),
+            "assets: lake/orders, lake/fx"
+        );
+
+        let hourly_to_daily = parse(
+            "name: daily\npartitions: { daily: { start: 2026-01-01 } }\nschedule: { assets: [raw/events], mapping: window }\ntasks:\n  - { id: a, run: { type: empty } }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            hourly_to_daily.asset_schedule().unwrap().mapping,
+            Mapping::Window
+        );
+        assert_eq!(
+            hourly_to_daily
+                .spec()
+                .schedule
+                .as_ref()
+                .unwrap()
+                .to_string(),
+            "assets: raw/events (window)"
+        );
+
+        // Cron schedules keep their plain string form, and hash.
+        let cron = parse(DIAMOND).unwrap();
+        assert!(cron.asset_schedule().is_none());
+        let json = serde_json::to_string(scheduled("0 3 * * *").unwrap().spec()).unwrap();
+        assert!(json.contains(r#""schedule":"0 3 * * *""#), "{json}");
+        // And asset schedules round-trip.
+        let json = serde_json::to_string(dag.spec()).unwrap();
+        assert_eq!(&serde_json::from_str::<DagSpec>(&json).unwrap(), dag.spec());
+    }
+
+    #[test]
+    fn rejects_bad_asset_schedules() {
+        let with = |partitions: &str, schedule: &str, outputs: &str| {
+            parse(&format!(
+                "name: c\n{partitions}schedule: {schedule}\ntasks:\n  - {{ id: a, outputs: {outputs}, run: {{ type: empty }} }}\n"
+            ))
+        };
+        let daily = "partitions: { daily: { start: 2026-01-01 } }\n";
+        for (partitions, schedule, outputs) in [
+            ("", "{ assets: [] }", "[]"),
+            ("", "{ assets: [Bad Key] }", "[]"),
+            ("", "{ assets: [a, a] }", "[]"),
+            // A DAG can't consume what it writes.
+            ("", "{ assets: [x] }", "[x]"),
+            // Windows need time partitions.
+            ("", "{ assets: [x], mapping: window }", "[]"),
+            (
+                "partitions: { static: [eu] }\n",
+                "{ assets: [x], mapping: window }",
+                "[]",
+            ),
+            // Catch-up is for partition schedules.
+            (&format!("{daily}catchup: true\n"), "{ assets: [x] }", "[]"),
+        ] {
+            assert!(
+                matches!(
+                    with(partitions, schedule, outputs),
+                    Err(DagError::InvalidSchedule { .. } | DagError::InvalidCatchup)
+                ),
+                "{partitions}{schedule} was accepted"
+            );
+        }
+        assert!(
+            serde_yaml_ng::from_str::<DagSpec>(
+                "name: c\nschedule: { assets: [x], mapping: sideways }\ntasks: []\n"
+            )
+            .is_err()
+        );
+        assert!(with(daily, "{ assets: [x], mapping: window }", "[]").is_ok());
     }
 
     #[test]

@@ -11,6 +11,7 @@
 //!
 //! This crate performs no async I/O and does not depend on tokio.
 
+pub mod asset;
 pub mod dag;
 pub mod logs;
 mod memory;
@@ -24,7 +25,10 @@ pub mod trigger;
 #[cfg(any(test, feature = "testing"))]
 pub mod conformance;
 
-pub use dag::{Dag, DagError, DagSpec, RunSpec, TaskDefaults, TaskSpec};
+pub use asset::{AssetDef, ConsumedInput, Definition, check_assets, inputs_hash};
+pub use dag::{
+    AssetSchedule, Dag, DagError, DagSpec, Mapping, RunSpec, ScheduleSpec, TaskDefaults, TaskSpec,
+};
 pub use logs::{AttemptRef, LogError, LogFuture, LogStore, MemoryLogs};
 pub use memory::MemoryStore;
 pub use partition::{Partition, PartitionError, Partitions, PartitionsDef, Window};

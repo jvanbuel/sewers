@@ -161,7 +161,7 @@ impl DagSummary {
         let spec = dag.spec();
         Self {
             description: spec.description.clone(),
-            schedule: spec.schedule.clone(),
+            schedule: spec.schedule.as_ref().map(ToString::to_string),
             task_count: dag.len(),
             next_fire: dag.next_fire_after(Utc::now()),
             latest_run,
@@ -228,7 +228,7 @@ impl DagDetail {
             .collect();
         Self {
             description: spec.description.clone(),
-            schedule: spec.schedule.clone(),
+            schedule: spec.schedule.as_ref().map(ToString::to_string),
             max_active_tasks: spec.max_active_tasks,
             next_fire: dag.next_fire_after(Utc::now()),
             tasks,

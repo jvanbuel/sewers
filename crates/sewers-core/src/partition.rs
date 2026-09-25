@@ -269,6 +269,39 @@ impl Partitions {
         Ok(Self { kind })
     }
 
+    /// The time partition whose window contains `t`.
+    pub fn containing(&self, t: DateTime<Utc>) -> Option<Partition> {
+        if !self.is_time_based() {
+            return None;
+        }
+        self.window_from(self.boundary_at_or_before(t)?)
+    }
+
+    /// The time partitions whose windows exactly fill `window`, in order;
+    /// `None` if they don't line up with its ends (or would start before
+    /// the first partition).
+    pub fn within(&self, window: &Window) -> Option<Vec<Partition>> {
+        // Bounds the work for absurd combinations (seconds within years).
+        const MAX: usize = 100_000;
+        let first = self.containing(window.start)?;
+        if first.window?.start != window.start {
+            return None;
+        }
+        let mut out = vec![first];
+        loop {
+            let last = out.last().expect("not empty");
+            let end = last.window?.end;
+            if end == window.end {
+                return Some(out);
+            }
+            if end > window.end || out.len() >= MAX {
+                return None;
+            }
+            let next = self.next(last)?;
+            out.push(next);
+        }
+    }
+
     /// Every partition, for static partitions (time partitions are
     /// unbounded).
     pub fn all(&self) -> Option<Vec<Partition>> {
@@ -790,5 +823,51 @@ mod tests {
                 "2026-01-02T12:00:00"
             ]
         );
+    }
+
+    #[test]
+    fn finds_the_window_containing_a_time() {
+        let p = daily("2026-01-01");
+        assert_eq!(
+            p.containing(utc("2026-09-23T13:00:00Z")).unwrap().key,
+            "2026-09-23"
+        );
+        assert_eq!(
+            p.containing(utc("2026-09-23T00:00:00Z")).unwrap().key,
+            "2026-09-23"
+        );
+        assert_eq!(p.containing(utc("2025-12-31T23:00:00Z")), None);
+        assert_eq!(
+            statics(&["eu"]).containing(utc("2026-01-01T00:00:00Z")),
+            None
+        );
+    }
+
+    #[test]
+    fn finds_the_windows_that_fill_another() {
+        let hours = hourly("2026-01-01T00");
+        let day = daily("2026-01-01").partition("2026-09-23").unwrap();
+        let within = hours.within(day.window.as_ref().unwrap()).unwrap();
+        assert_eq!(within.len(), 24);
+        assert_eq!(within[0].key, "2026-09-23T00");
+        assert_eq!(within[23].key, "2026-09-23T23");
+        // Six-hourly windows fill a day; daily ones don't fill an hour, and
+        // windows that don't line up don't fill anything.
+        let six = cron("0 */6 * * *", "2026-01-01");
+        assert_eq!(six.within(day.window.as_ref().unwrap()).unwrap().len(), 4);
+        let hour = hours.partition("2026-09-23T05").unwrap();
+        assert_eq!(
+            daily("2026-01-01").within(hour.window.as_ref().unwrap()),
+            None
+        );
+        let odd = cron("0 5 * * *", "2026-01-01");
+        assert_eq!(odd.within(day.window.as_ref().unwrap()), None);
+        // Nor windows before the first partition.
+        let early = daily("2026-01-01").partition("2026-01-01").unwrap();
+        assert_eq!(
+            hourly("2026-01-01T06").within(early.window.as_ref().unwrap()),
+            None
+        );
+        assert_eq!(statics(&["eu"]).within(day.window.as_ref().unwrap()), None);
     }
 }

@@ -14,6 +14,7 @@
 pub mod dag;
 pub mod logs;
 mod memory;
+pub mod partition;
 pub mod runner;
 mod signal;
 pub mod state;
@@ -26,6 +27,7 @@ pub mod conformance;
 pub use dag::{Dag, DagError, DagSpec, RunSpec, TaskDefaults, TaskSpec};
 pub use logs::{AttemptRef, LogError, LogFuture, LogStore, MemoryLogs};
 pub use memory::MemoryStore;
+pub use partition::{Partition, PartitionError, Partitions, PartitionsDef, Window};
 pub use runner::{
     ConfigError, EmptyRunner, RunConfig, RunFuture, RunnerRegistry, TaskContext, TaskOutcome,
     TaskRunner,

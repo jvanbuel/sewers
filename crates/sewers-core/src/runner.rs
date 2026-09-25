@@ -35,6 +35,8 @@ pub struct TaskContext {
     pub timeout: Option<Duration>,
     /// File that receives the attempt's combined stdout and stderr.
     pub log_path: PathBuf,
+    /// The run's partition, for partitioned DAGs.
+    pub partition: Option<crate::partition::Partition>,
 }
 
 impl TaskContext {
@@ -43,18 +45,27 @@ impl TaskContext {
     /// `SEWERS_LOGICAL_TIME` (RFC 3339, UTC) is the same for every attempt of
     /// a run, which is what makes reruns idempotent. `SEWERS_TRY_NUMBER`
     /// increases with every attempt of a task, whichever scheduler starts it,
-    /// so it can fence writes to external systems.
-    pub fn env(&self) -> [(&'static str, String); 4] {
-        [
+    /// so it can fence writes to external systems. Partitioned runs add
+    /// `SEWERS_PARTITION`, and for time partitions `SEWERS_PARTITION_START`
+    /// and `SEWERS_PARTITION_END` (the window `[start, end)`).
+    pub fn env(&self) -> Vec<(&'static str, String)> {
+        let time = |t: &chrono::DateTime<chrono::Utc>| {
+            t.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
+        };
+        let mut env = vec![
             ("SEWERS_RUN_ID", self.run_id.clone()),
             ("SEWERS_TASK_ID", self.task_id.clone()),
             ("SEWERS_TRY_NUMBER", self.try_number.to_string()),
-            (
-                "SEWERS_LOGICAL_TIME",
-                self.logical_time
-                    .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
-            ),
-        ]
+            ("SEWERS_LOGICAL_TIME", time(&self.logical_time)),
+        ];
+        if let Some(p) = &self.partition {
+            env.push(("SEWERS_PARTITION", p.key.clone()));
+            if let Some(w) = &p.window {
+                env.push(("SEWERS_PARTITION_START", time(&w.start)));
+                env.push(("SEWERS_PARTITION_END", time(&w.end)));
+            }
+        }
+        env
     }
 
     /// Creates (truncating) the attempt's log file and its directory.
@@ -240,6 +251,7 @@ mod tests {
             logical_time: "2026-09-24T12:00:00Z".parse().unwrap(),
             timeout: None,
             log_path: PathBuf::from("/nonexistent/t.log"),
+            partition: None,
         }
     }
 
@@ -250,6 +262,33 @@ mod tests {
         assert_eq!(env["SEWERS_TASK_ID"], "t");
         assert_eq!(env["SEWERS_TRY_NUMBER"], "1");
         assert_eq!(env["SEWERS_LOGICAL_TIME"], "2026-09-24T12:00:00Z");
+        assert!(!env.contains_key("SEWERS_PARTITION"));
+    }
+
+    #[test]
+    fn partitioned_tasks_see_their_partition() {
+        use crate::partition::{Partition, Window};
+        let mut ctx = ctx();
+        ctx.partition = Some(Partition {
+            key: "2026-09-23".into(),
+            window: Some(Window {
+                start: "2026-09-23T00:00:00Z".parse().unwrap(),
+                end: "2026-09-24T00:00:00Z".parse().unwrap(),
+            }),
+        });
+        let env: std::collections::HashMap<_, _> = ctx.env().into_iter().collect();
+        assert_eq!(env["SEWERS_PARTITION"], "2026-09-23");
+        assert_eq!(env["SEWERS_PARTITION_START"], "2026-09-23T00:00:00Z");
+        assert_eq!(env["SEWERS_PARTITION_END"], "2026-09-24T00:00:00Z");
+
+        ctx.partition = Some(Partition {
+            key: "eu".into(),
+            window: None,
+        });
+        let env: std::collections::HashMap<_, _> = ctx.env().into_iter().collect();
+        assert_eq!(env["SEWERS_PARTITION"], "eu");
+        assert!(!env.contains_key("SEWERS_PARTITION_START"));
+        assert!(!env.contains_key("SEWERS_PARTITION_END"));
     }
 
     fn spec(yaml: &str) -> DagSpec {

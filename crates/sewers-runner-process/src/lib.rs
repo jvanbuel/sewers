@@ -210,6 +210,7 @@ mod tests {
             logical_time: chrono::Utc::now(),
             timeout,
             log_path: dir.join("t.log"),
+            partition: None,
         }
     }
 

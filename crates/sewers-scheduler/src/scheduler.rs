@@ -707,6 +707,7 @@ impl<S: MetadataStore> RunDriver<S> {
                 .effective_timeout_secs(&self.dag.spec().defaults)
                 .map(Duration::from_secs),
             log_path,
+            partition: None,
         };
         self.running += 1;
         self.to_dispatch.push((pos, ctx));

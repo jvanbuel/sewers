@@ -19,6 +19,7 @@ use petgraph::dot::{Config, Dot};
 use petgraph::graph::{DiGraph, NodeIndex};
 use serde::{Deserialize, Serialize};
 
+use crate::partition::{PartitionError, Partitions, PartitionsDef};
 use crate::runner::{RunConfig, RunnerRegistry};
 use crate::trigger::TriggerRule;
 
@@ -45,9 +46,19 @@ pub struct DagSpec {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// Cron expression (UTC) for `sewers serve`; 5 fields, or 6 with seconds.
+    /// When `sewers serve` creates runs: a cron expression (UTC; 5 fields,
+    /// or 6 with seconds), or `partitions` for a run per time partition,
+    /// created when its window closes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule: Option<String>,
+    /// Splits the DAG's runs, and the assets its tasks write, into
+    /// partitions; each run is for one of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partitions: Option<PartitionsDef>,
+    /// With `schedule: partitions`: also create runs for windows that
+    /// closed while no scheduler was running (back to the first partition).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub catchup: bool,
     /// Upper bound on the number of tasks of a single run executing at once.
     #[serde(default = "default_max_active_tasks")]
     pub max_active_tasks: usize,
@@ -88,6 +99,10 @@ pub struct TaskSpec {
     /// When the task may run given its upstreams' outcomes.
     #[serde(default, skip_serializing_if = "is_default")]
     pub trigger_rule: TriggerRule,
+    /// Assets this task writes (keys like `lake/orders`). When it succeeds,
+    /// each is recorded as materialised for the run's partition.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<String>,
     pub run: RunSpec,
 }
 
@@ -172,6 +187,20 @@ pub enum DagError {
     },
     #[error("invalid schedule `{schedule}`: {reason}")]
     InvalidSchedule { schedule: String, reason: String },
+    #[error(transparent)]
+    Partitions(PartitionError),
+    #[error("`catchup` needs `schedule: partitions`")]
+    InvalidCatchup,
+    #[error(
+        "task `{task}` has an invalid output `{key}`: asset keys are `/`-separated parts of lowercase letters, digits, `_`, `-` and `.`"
+    )]
+    InvalidAssetKey { task: String, key: String },
+    #[error("asset `{asset}` is an output of both `{first}` and `{second}`")]
+    DuplicateOutput {
+        asset: String,
+        first: String,
+        second: String,
+    },
 }
 
 /// A topological order of an acyclic `graph` that, among tasks ready at
@@ -211,7 +240,27 @@ pub struct Dag {
     graph: DiGraph<usize, ()>,
     index: HashMap<String, NodeIndex>,
     topo: Vec<NodeIndex>,
-    cron: Option<Cron>,
+    schedule: Schedule,
+    partitions: Option<Partitions>,
+}
+
+#[derive(Debug, Clone)]
+enum Schedule {
+    None,
+    Cron(Box<Cron>),
+    /// A run per time partition, when its window closes.
+    Partitions,
+}
+
+/// Whether `key` is a valid asset key: `/`-separated, non-empty parts of
+/// lowercase ASCII letters, digits, `_`, `-` and `.`.
+pub fn is_valid_asset_key(key: &str) -> bool {
+    key.split('/').all(|part| {
+        !part.is_empty()
+            && part.chars().all(|c| {
+                c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-' | '.')
+            })
+    })
 }
 
 impl Dag {
@@ -263,16 +312,51 @@ impl Dag {
         if spec.max_active_runs == 0 {
             return Err(DagError::ZeroActiveRuns);
         }
-        let cron = spec
-            .schedule
-            .as_deref()
-            .map(|expr| {
-                expr.parse::<Cron>().map_err(|e| DagError::InvalidSchedule {
+        let partitions = spec
+            .partitions
+            .as_ref()
+            .map(Partitions::new)
+            .transpose()
+            .map_err(DagError::Partitions)?;
+        let schedule = match spec.schedule.as_deref() {
+            None => Schedule::None,
+            Some("partitions") => {
+                if !partitions.as_ref().is_some_and(Partitions::is_time_based) {
+                    return Err(DagError::InvalidSchedule {
+                        schedule: "partitions".into(),
+                        reason: "needs time partitions (`daily`, `hourly` or `cron`)".into(),
+                    });
+                }
+                Schedule::Partitions
+            }
+            Some(expr) => Schedule::Cron(Box::new(expr.parse::<Cron>().map_err(|e| {
+                DagError::InvalidSchedule {
                     schedule: expr.to_owned(),
                     reason: e.to_string(),
-                })
-            })
-            .transpose()?;
+                }
+            })?)),
+        };
+        if spec.catchup && !matches!(schedule, Schedule::Partitions) {
+            return Err(DagError::InvalidCatchup);
+        }
+        let mut producers: HashMap<&str, &str> = HashMap::new();
+        for task in &spec.tasks {
+            for key in &task.outputs {
+                if !is_valid_asset_key(key) {
+                    return Err(DagError::InvalidAssetKey {
+                        task: task.id.clone(),
+                        key: key.clone(),
+                    });
+                }
+                if let Some(first) = producers.insert(key, &task.id) {
+                    return Err(DagError::DuplicateOutput {
+                        asset: key.clone(),
+                        first: first.to_owned(),
+                        second: task.id.clone(),
+                    });
+                }
+            }
+        }
 
         let mut graph = DiGraph::with_capacity(spec.tasks.len(), spec.tasks.len());
         let mut index = HashMap::with_capacity(spec.tasks.len());
@@ -314,7 +398,8 @@ impl Dag {
             graph,
             index,
             topo,
-            cron,
+            schedule,
+            partitions,
         })
     }
 
@@ -322,9 +407,30 @@ impl Dag {
         &self.spec.name
     }
 
-    /// First scheduled time strictly after `t`, or `None` for unscheduled DAGs.
+    /// The DAG's partitions, if it is partitioned.
+    pub fn partitions(&self) -> Option<&Partitions> {
+        self.partitions.as_ref()
+    }
+
+    /// Whether runs are created as time partitions close (`schedule:
+    /// partitions`).
+    pub fn schedules_partitions(&self) -> bool {
+        matches!(self.schedule, Schedule::Partitions)
+    }
+
+    /// First scheduled time strictly after `t` (for `schedule: partitions`,
+    /// when the next window closes), or `None` for unscheduled DAGs.
     pub fn next_fire_after(&self, t: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        self.cron.as_ref()?.find_next_occurrence(&t, false).ok()
+        match &self.schedule {
+            Schedule::None => None,
+            Schedule::Cron(cron) => cron.find_next_occurrence(&t, false).ok(),
+            Schedule::Partitions => self
+                .partitions
+                .as_ref()?
+                .next_to_close_after(t)?
+                .window
+                .map(|w| w.end),
+        }
     }
 
     /// `tasks` and everything downstream of them, in execution order.
@@ -792,6 +898,145 @@ tasks:
                 matches!(scheduled(bad), Err(DagError::InvalidSchedule { .. })),
                 "{bad:?} was accepted"
             );
+        }
+    }
+
+    const PARTITIONED: &str = r#"
+name: orders_daily
+partitions: { daily: { start: 2026-01-01 } }
+schedule: partitions
+catchup: true
+max_active_runs: 4
+tasks:
+  - id: extract
+    run: { type: empty }
+  - id: load
+    depends_on: [extract]
+    outputs: [lake/orders, lake/order_lines]
+    run: { type: empty }
+"#;
+
+    #[test]
+    fn parses_partitions_and_outputs() {
+        let dag = parse(PARTITIONED).unwrap();
+        let spec = dag.spec();
+        assert_eq!(
+            spec.partitions,
+            Some(crate::PartitionsDef::Daily {
+                start: "2026-01-01".into()
+            })
+        );
+        assert!(spec.catchup);
+        assert_eq!(
+            dag.task("load").unwrap().outputs,
+            ["lake/orders", "lake/order_lines"]
+        );
+        assert!(dag.task("extract").unwrap().outputs.is_empty());
+        assert!(dag.schedules_partitions());
+        let partitions = dag.partitions().unwrap();
+        assert_eq!(
+            partitions.partition("2026-09-23").unwrap().key,
+            "2026-09-23"
+        );
+        // Fires when a window closes.
+        assert_eq!(
+            dag.next_fire_after(utc("2026-09-23T10:00:00Z")),
+            Some(utc("2026-09-24T00:00:00Z"))
+        );
+        // Round-trips through the stored (JSON) form.
+        let json = serde_json::to_string(spec).unwrap();
+        assert_eq!(&serde_json::from_str::<DagSpec>(&json).unwrap(), spec);
+    }
+
+    #[test]
+    fn unpartitioned_dags_keep_their_stored_form() {
+        // New fields are left out at their defaults, so snapshots (and
+        // their hashes) of existing DAGs don't change.
+        let dag = parse(DIAMOND).unwrap();
+        let json = serde_json::to_string(dag.spec()).unwrap();
+        for field in ["partitions", "catchup", "outputs"] {
+            assert!(!json.contains(field), "{field} in {json}");
+        }
+        assert!(dag.partitions().is_none());
+        assert!(!dag.schedules_partitions());
+    }
+
+    #[test]
+    fn partitioned_dags_may_also_run_on_a_cron_schedule_or_by_hand() {
+        let dag = parse(
+            "name: p\npartitions: { static: [eu, us] }\ntasks:\n  - { id: a, run: { type: empty } }\n",
+        )
+        .unwrap();
+        assert!(!dag.schedules_partitions());
+        assert_eq!(dag.next_fire_after(utc("2026-01-01T00:00:00Z")), None);
+        let dag = parse(
+            "name: p\npartitions: { static: [eu] }\nschedule: '0 0 * * *'\ntasks:\n  - { id: a, run: { type: empty } }\n",
+        )
+        .unwrap();
+        assert!(dag.next_fire_after(utc("2026-01-01T00:00:00Z")).is_some());
+    }
+
+    #[test]
+    fn rejects_bad_partition_settings() {
+        let with = |extra: &str, outputs: &str| {
+            parse(&format!(
+                "name: p\n{extra}\ntasks:\n  - {{ id: a, outputs: {outputs}, run: {{ type: empty }} }}\n  - {{ id: b, run: {{ type: empty }} }}\n"
+            ))
+        };
+        assert!(matches!(
+            with("partitions: { daily: { start: someday } }", "[]"),
+            Err(DagError::Partitions(_))
+        ));
+        // `schedule: partitions` needs partitions, and windows to close.
+        assert!(matches!(
+            with("schedule: partitions", "[]"),
+            Err(DagError::InvalidSchedule { .. })
+        ));
+        assert!(matches!(
+            with("schedule: partitions\npartitions: { static: [eu] }", "[]"),
+            Err(DagError::InvalidSchedule { .. })
+        ));
+        // Catching up means scheduling missed windows.
+        assert!(matches!(
+            with(
+                "catchup: true\npartitions: { daily: { start: 2026-01-01 } }",
+                "[]"
+            ),
+            Err(DagError::InvalidCatchup)
+        ));
+        for bad in [
+            "[Lake/Orders]",
+            "[lake//orders]",
+            "[/lake]",
+            "[lake/]",
+            "[\"lake orders\"]",
+            "[\"\"]",
+        ] {
+            assert!(
+                matches!(with("", bad), Err(DagError::InvalidAssetKey { .. })),
+                "{bad} was accepted"
+            );
+        }
+        assert!(with("", "[lake/orders.v2, raw_events, a-b/c_d/e.f]").is_ok());
+        assert!(matches!(
+            with("", "[lake/orders, lake/orders]"),
+            Err(DagError::DuplicateOutput { .. })
+        ));
+        let two_producers = parse(
+            "name: p\ntasks:\n  - { id: a, outputs: [x], run: { type: empty } }\n  - { id: b, outputs: [x], run: { type: empty } }\n",
+        );
+        match two_producers {
+            Err(DagError::DuplicateOutput {
+                asset,
+                first,
+                second,
+            }) => {
+                assert_eq!(
+                    (asset.as_str(), first.as_str(), second.as_str()),
+                    ("x", "a", "b")
+                );
+            }
+            other => panic!("expected DuplicateOutput, got {other:?}"),
         }
     }
 

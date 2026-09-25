@@ -56,3 +56,23 @@ jobs:
           cache-to: type=gha,mode=max
       - run: QUICKSTART_NO_BUILD=1 scripts/quickstart-test.sh docker-compose.yml
       - run: QUICKSTART_NO_BUILD=1 scripts/quickstart-test.sh deploy/compose/postgres.yml
+
+  # The web UI: types, unit tests, build, and the generated API client
+  # matching the committed OpenAPI spec.
+  web:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npm run api:types && git diff --exit-code src/lib/api/schema.d.ts
+      - run: npm run check
+      - run: npm test
+      - run: npm run build

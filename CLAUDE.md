@@ -18,6 +18,11 @@ cargo test -p sewers --no-default-features
 ./scripts/check-layering.sh
 ```
 
+The web UI (`web/`, SvelteKit + TypeScript) has its own checks, run from
+`web/`: `npm run check`, `npm test`, `npm run build`. After changing the
+API, regenerate `crates/sewers-api/openapi.json` and then the client types
+with `npm run api:types` (CI fails if they differ).
+
 When changing the Dockerfile, compose files, example DAGs or CLI flags they
 use, also run `scripts/quickstart-test.sh` and
 `scripts/quickstart-test.sh deploy/compose/postgres.yml` (needs Docker; CI

@@ -438,7 +438,12 @@ Everything lives under `/api/v1`. Errors are RFC 9457
 - CSRF: cookie-authenticated mutations must carry an `Origin` header
   matching the served origin. `SameSite=Strict` already blocks the common
   cases.
-- Roles and OIDC are out of scope. The session layer is where they'd plug in.
+- Roles (RBAC) come last, as phase 8, with [casbin-rs](https://github.com/casbin/casbin-rs).
+  Until then every authenticated caller may do everything. To keep that
+  change small, every handler already names the action and resource it
+  needs (e.g. `runs:cancel` on `dag/<name>`), checked by one authorisation
+  layer that allows everything for now; phase 8 swaps that layer for a
+  Casbin enforcer. OIDC is out of scope.
 
 ### Running it
 
@@ -488,6 +493,7 @@ lands on `main`.
 | 5 | **Partitioned assets**: YAML, registration checks, materializations in `commit_batch_fenced`, partitioned runs and environment variables, `schedule: partitions`, catch-up, backfills | conformance (materializations atomic with commits, fenced); scheduler tests for partition windows, backfill throttling; end-to-end test with real processes reading `SEWERS_PARTITION` |
 | 6 | **Asset triggers**: identity and window mappings, staleness, external materializations | scheduler tests: fan-in, hourly→daily, two daemons create each asset run once, pause coalescing |
 | 7 | **Write API and UI actions**, asset pages | handler tests per endpoint; Playwright flows: trigger, clear, cancel, backfill |
+| 8 | **RBAC with casbin-rs**: users and roles in place of the single token, an RBAC model with per-DAG resources (`dag/<name>`, `asset/<key>`), policies stored in the metadata store (Casbin adapter over `MetadataStore`) so every API process enforces the same rules | enforcer unit tests on the model; handler tests per role (viewer, operator, admin); UI hides actions a role can't perform |
 
 Phases 2–4 give a usable UI over today's features before assets land.
 Phase 1 already adds the partition fields, so API types don't change shape

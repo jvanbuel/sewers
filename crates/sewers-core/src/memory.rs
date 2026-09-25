@@ -9,8 +9,9 @@ use crate::dag::DagSpec;
 use crate::signal::ChangeSignal;
 use crate::state::{RunState, TaskState};
 use crate::store::{
-    Change, ChangeCursor, ChangeKind, CommandRecord, DagRecord, Fence, Lease, MetadataStore,
-    NewRun, RunCommand, RunPage, RunQuery, RunRecord, StoreError, TaskInstance, lease_expiry,
+    Change, ChangeCursor, ChangeKind, CommandRecord, DagRecord, Fence, Lease, Materialization,
+    MaterializationQuery, MetadataStore, NewMaterialization, NewRun, RunCommand, RunPage, RunQuery,
+    RunRecord, StoreError, TaskInstance, lease_expiry,
 };
 
 /// Non-durable [`MetadataStore`]; clones share the same data.
@@ -35,6 +36,9 @@ struct Inner {
     last_seq: u64,
     commands: BTreeMap<u64, CommandRecord>,
     last_command: u64,
+    materializations: Vec<Materialization>,
+    /// Asset -> the DAG whose current definition writes it.
+    producers: BTreeMap<String, String>,
 }
 
 impl Inner {
@@ -165,11 +169,12 @@ impl MetadataStore for MemoryStore {
         Ok(self.lock().tasks.get(run_id).cloned().unwrap_or_default())
     }
 
-    async fn commit_batch_fenced(
+    async fn commit_tasks(
         &self,
         run_id: &str,
         fence: Option<&Fence>,
         writes: Vec<(TaskState, TaskInstance)>,
+        materialized: Vec<NewMaterialization>,
     ) -> Result<(), StoreError> {
         let mut db = self.lock();
         if !db.runs.contains_key(run_id) {
@@ -199,7 +204,9 @@ impl MetadataStore for MemoryStore {
                 });
             }
         }
-        let dag = db.runs[run_id].dag_name.clone();
+        let tries = crate::store::check_materializations(&writes, &materialized)?;
+        let run = &db.runs[run_id];
+        let (dag, partition) = (run.dag_name.clone(), run.partition.clone());
         for (_, ti) in writes {
             db.record(ChangeKind::TaskState {
                 run_id: run_id.to_owned(),
@@ -212,6 +219,26 @@ impl MetadataStore for MemoryStore {
                 .get_mut(run_id)
                 .expect("checked above")
                 .insert(ti.task_id.clone(), ti);
+        }
+        let now = Utc::now();
+        for (m, try_number) in materialized.into_iter().zip(tries) {
+            let id = db.materializations.last().map_or(1, |m| m.id + 1);
+            db.record(ChangeKind::Materialized {
+                asset: m.asset.clone(),
+                partition: partition.clone(),
+                dag: dag.clone(),
+                id,
+            });
+            db.materializations.push(Materialization {
+                id,
+                asset: m.asset,
+                partition: partition.clone(),
+                dag: dag.clone(),
+                run_id: run_id.to_owned(),
+                task_id: m.task_id,
+                try_number,
+                at: now,
+            });
         }
         self.publish(db);
         Ok(())
@@ -535,6 +562,19 @@ impl MetadataStore for MemoryStore {
 
     async fn register_dag(&self, dag: &DagSpec, owner: &str) -> Result<DagRecord, StoreError> {
         let mut db = self.lock();
+        let outputs = crate::store::dag_outputs(dag);
+        for asset in &outputs {
+            if let Some(other) = db.producers.get(*asset).filter(|d| **d != dag.name) {
+                return Err(StoreError::AssetProducedElsewhere {
+                    asset: (*asset).to_owned(),
+                    dag: other.clone(),
+                });
+            }
+        }
+        db.producers.retain(|_, d| *d != dag.name);
+        for asset in outputs {
+            db.producers.insert(asset.to_owned(), dag.name.clone());
+        }
         let hash = crate::store::dag_hash(dag);
         db.dags.entry(hash.clone()).or_insert_with(|| dag.clone());
         let now = Utc::now();
@@ -572,6 +612,39 @@ impl MetadataStore for MemoryStore {
         });
         self.publish(db);
         Ok(record)
+    }
+
+    async fn materializations(
+        &self,
+        query: MaterializationQuery,
+    ) -> Result<Vec<Materialization>, StoreError> {
+        if query.limit == 0 {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .lock()
+            .materializations
+            .iter()
+            .rev()
+            .filter(|m| query.matches(m))
+            .take(query.limit)
+            .cloned()
+            .collect())
+    }
+
+    async fn latest_materializations(
+        &self,
+        asset: &str,
+        partitions: &[String],
+    ) -> Result<BTreeMap<String, Materialization>, StoreError> {
+        let db = self.lock();
+        let mut latest = BTreeMap::new();
+        for m in db.materializations.iter().filter(|m| m.asset == asset) {
+            if let Some(p) = m.partition.as_ref().filter(|p| partitions.contains(p)) {
+                latest.insert(p.clone(), m.clone());
+            }
+        }
+        Ok(latest)
     }
 }
 

@@ -1,0 +1,338 @@
+//! Conformance cases for materializations and asset producers.
+
+use std::path::Path;
+use std::time::Duration;
+
+use crate::dag::{Dag, DagSpec};
+use crate::runner::RunnerRegistry;
+use crate::state::TaskState;
+use crate::store::{
+    ChangeKind, MaterializationQuery, MetadataStore, NewMaterialization, NewRun, StoreError,
+};
+
+use super::{LONG, all_changes, kinds, with_state};
+
+/// Runs every asset case, each against a fresh store from `fresh`.
+pub async fn run_all<S, F, Fut>(mut fresh: F)
+where
+    S: MetadataStore,
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = S>,
+{
+    records_materializations_with_successful_commits(fresh().await).await;
+    materializations_need_a_task_succeeding_in_the_batch(fresh().await).await;
+    materializations_are_fenced(fresh().await).await;
+    unpartitioned_runs_materialize_without_a_partition(fresh().await).await;
+    queries_materializations_newest_first(fresh().await).await;
+    finds_the_latest_materialization_per_partition(fresh().await).await;
+    an_asset_has_one_producing_dag(fresh().await).await;
+}
+
+/// DAG `name` with tasks `a` -> `b`, where `b` writes `outputs`, partitioned
+/// daily when `partitioned`.
+pub fn dag_with_outputs(name: &str, partitioned: bool, outputs: &[&str]) -> DagSpec {
+    let partitions = if partitioned {
+        "partitions: { daily: { start: 2026-01-01 } }\n"
+    } else {
+        ""
+    };
+    let yaml = format!(
+        "name: {name}\n{partitions}tasks:\n  - {{ id: a, run: {{ type: empty }} }}\n  - {{ id: b, depends_on: [a], outputs: [{}], run: {{ type: empty }} }}\n",
+        outputs.join(", ")
+    );
+    Dag::from_yaml_str(&yaml, Path::new("/"), &RunnerRegistry::new())
+        .expect("valid DAG")
+        .spec()
+        .clone()
+}
+
+fn made(task: &str, asset: &str) -> NewMaterialization {
+    NewMaterialization {
+        task_id: task.into(),
+        asset: asset.into(),
+    }
+}
+
+/// Creates a run of `dag` for `partition` and moves `b` to success (after
+/// `try_number` attempts), recording it wrote `assets`.
+async fn materialize(
+    store: &impl MetadataStore,
+    dag: &DagSpec,
+    run_id: &str,
+    partition: Option<&str>,
+    assets: &[&str],
+) {
+    let mut new = NewRun::new(run_id, dag);
+    if let Some(p) = partition {
+        new = new.partition(p);
+    }
+    store.create_run_with(new).await.unwrap();
+    store
+        .commit_tasks(
+            run_id,
+            None,
+            vec![(TaskState::Pending, with_state("b", TaskState::Success, 1))],
+            assets.iter().map(|a| made("b", a)).collect(),
+        )
+        .await
+        .unwrap();
+}
+
+async fn records_materializations_with_successful_commits(store: impl MetadataStore) {
+    let dag = dag_with_outputs("orders", true, &["lake/orders", "lake/lines"]);
+    store
+        .create_run_with(NewRun::new("r1", &dag).partition("2026-09-23"))
+        .await
+        .unwrap();
+    let head = store.change_head().await.unwrap();
+    let before = chrono::Utc::now() - chrono::Duration::seconds(1);
+    store
+        .commit_tasks(
+            "r1",
+            None,
+            vec![
+                (TaskState::Pending, with_state("a", TaskState::Success, 1)),
+                (TaskState::Pending, with_state("b", TaskState::Success, 2)),
+            ],
+            vec![made("b", "lake/orders"), made("b", "lake/lines")],
+        )
+        .await
+        .unwrap();
+    let after = chrono::Utc::now() + chrono::Duration::seconds(1);
+
+    let orders = store
+        .materializations(MaterializationQuery::asset("lake/orders"))
+        .await
+        .unwrap();
+    assert_eq!(orders.len(), 1);
+    let m = &orders[0];
+    assert_eq!(m.asset, "lake/orders");
+    assert_eq!(m.partition.as_deref(), Some("2026-09-23"));
+    assert_eq!(m.dag, "orders");
+    assert_eq!(m.run_id, "r1");
+    assert_eq!(m.task_id, "b");
+    assert_eq!(m.try_number, 2);
+    assert!(before <= m.at && m.at <= after, "{}", m.at);
+    let lines = store
+        .materializations(MaterializationQuery::asset("lake/lines"))
+        .await
+        .unwrap();
+    // Ids increase in the order they were recorded.
+    assert!(lines[0].id > m.id);
+
+    // The feed has them after the task changes of the same commit.
+    let changes = kinds(&all_changes(&store, head.as_ref()).await);
+    let materialized: Vec<_> = changes
+        .iter()
+        .filter_map(|k| match k {
+            ChangeKind::Materialized {
+                asset,
+                partition,
+                dag,
+                id,
+            } => Some((asset.as_str(), partition.as_deref(), dag.as_str(), *id)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        materialized,
+        [
+            ("lake/orders", Some("2026-09-23"), "orders", m.id),
+            ("lake/lines", Some("2026-09-23"), "orders", lines[0].id),
+        ]
+    );
+    assert!(matches!(changes[0], ChangeKind::TaskState { .. }));
+    assert!(matches!(changes[1], ChangeKind::TaskState { .. }));
+}
+
+async fn materializations_need_a_task_succeeding_in_the_batch(store: impl MetadataStore) {
+    let dag = dag_with_outputs("orders", true, &["lake/orders"]);
+    store
+        .create_run_with(NewRun::new("r1", &dag).partition("2026-09-23"))
+        .await
+        .unwrap();
+    let head = store.change_head().await.unwrap();
+    let bad = [
+        // `b` isn't written by the batch.
+        (
+            vec![(TaskState::Pending, with_state("a", TaskState::Success, 1))],
+            made("b", "lake/orders"),
+        ),
+        // `b` doesn't succeed.
+        (
+            vec![(TaskState::Pending, with_state("b", TaskState::Failed, 1))],
+            made("b", "lake/orders"),
+        ),
+        // No such task.
+        (
+            vec![(TaskState::Pending, with_state("a", TaskState::Success, 1))],
+            made("nope", "lake/orders"),
+        ),
+    ];
+    for (writes, m) in bad {
+        let err = store
+            .commit_tasks("r1", None, writes, vec![m])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Invalid(_)), "{err}");
+    }
+    // Nothing was written.
+    let tis = store.task_instances("r1").await.unwrap();
+    assert!(tis.values().all(|ti| ti.state == TaskState::Pending));
+    assert!(
+        store
+            .materializations(MaterializationQuery::default().limit(10))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(all_changes(&store, head.as_ref()).await.is_empty());
+}
+
+async fn materializations_are_fenced(store: impl MetadataStore) {
+    let dag = dag_with_outputs("orders", true, &["lake/orders"]);
+    store
+        .create_run_with(NewRun::new("r1", &dag).partition("2026-09-23"))
+        .await
+        .unwrap();
+    let a = store
+        .acquire_lease("r1", "a", Duration::from_millis(1))
+        .await
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    store.acquire_lease("r1", "b", LONG).await.unwrap();
+    let err = store
+        .commit_tasks(
+            "r1",
+            Some(&a.fence()),
+            vec![(TaskState::Pending, with_state("b", TaskState::Success, 1))],
+            vec![made("b", "lake/orders")],
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::StaleLease { .. }), "{err}");
+    assert!(
+        store
+            .materializations(MaterializationQuery::asset("lake/orders"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+async fn unpartitioned_runs_materialize_without_a_partition(store: impl MetadataStore) {
+    let dag = dag_with_outputs("report", false, &["marts/report"]);
+    materialize(&store, &dag, "r1", None, &["marts/report"]).await;
+    let ms = store
+        .materializations(MaterializationQuery::asset("marts/report"))
+        .await
+        .unwrap();
+    assert_eq!(ms.len(), 1);
+    assert_eq!(ms[0].partition, None);
+}
+
+async fn queries_materializations_newest_first(store: impl MetadataStore) {
+    let orders = dag_with_outputs("orders", true, &["lake/orders"]);
+    let fx = dag_with_outputs("fx", true, &["lake/fx"]);
+    materialize(&store, &orders, "o1", Some("2026-09-01"), &["lake/orders"]).await;
+    materialize(&store, &fx, "f1", Some("2026-09-01"), &["lake/fx"]).await;
+    materialize(&store, &orders, "o2", Some("2026-09-02"), &["lake/orders"]).await;
+    materialize(&store, &orders, "o3", Some("2026-09-01"), &["lake/orders"]).await;
+
+    let runs = |ms: Vec<crate::store::Materialization>| {
+        ms.into_iter().map(|m| m.run_id).collect::<Vec<_>>()
+    };
+    let all = store
+        .materializations(MaterializationQuery::default().limit(10))
+        .await
+        .unwrap();
+    assert_eq!(runs(all.clone()), ["o3", "o2", "f1", "o1"]);
+    assert_eq!(
+        runs(
+            store
+                .materializations(MaterializationQuery::asset("lake/orders"))
+                .await
+                .unwrap()
+        ),
+        ["o3", "o2", "o1"]
+    );
+    let mut q = MaterializationQuery::asset("lake/orders");
+    q.partition = Some("2026-09-01".into());
+    assert_eq!(runs(store.materializations(q).await.unwrap()), ["o3", "o1"]);
+
+    // Pages: `before` continues after the last id of the previous page.
+    let mut q = MaterializationQuery::default().limit(2);
+    let first = store.materializations(q.clone()).await.unwrap();
+    assert_eq!(runs(first.clone()), ["o3", "o2"]);
+    q.before = Some(first[1].id);
+    assert_eq!(runs(store.materializations(q).await.unwrap()), ["f1", "o1"]);
+    assert!(
+        store
+            .materializations(MaterializationQuery::default())
+            .await
+            .unwrap()
+            .is_empty(),
+        "limit 0 returns nothing"
+    );
+}
+
+async fn finds_the_latest_materialization_per_partition(store: impl MetadataStore) {
+    let orders = dag_with_outputs("orders", true, &["lake/orders"]);
+    materialize(&store, &orders, "o1", Some("2026-09-01"), &["lake/orders"]).await;
+    materialize(&store, &orders, "o2", Some("2026-09-02"), &["lake/orders"]).await;
+    materialize(&store, &orders, "o3", Some("2026-09-01"), &["lake/orders"]).await;
+    let latest = store
+        .latest_materializations(
+            "lake/orders",
+            &[
+                "2026-09-01".into(),
+                "2026-09-02".into(),
+                "2026-09-03".into(),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        latest
+            .iter()
+            .map(|(p, m)| (p.as_str(), m.run_id.as_str()))
+            .collect::<Vec<_>>(),
+        [("2026-09-01", "o3"), ("2026-09-02", "o2")]
+    );
+    assert!(
+        store
+            .latest_materializations("lake/other", &["2026-09-01".into()])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+async fn an_asset_has_one_producing_dag(store: impl MetadataStore) {
+    let a = dag_with_outputs("a", false, &["lake/x", "lake/y"]);
+    let b = dag_with_outputs("b", false, &["lake/y"]);
+    store.register_dag(&a, "s").await.unwrap();
+    // Re-registering the producer is fine.
+    store.register_dag(&a, "s").await.unwrap();
+
+    let head = store.change_head().await.unwrap();
+    let err = store.register_dag(&b, "s").await.unwrap_err();
+    match err {
+        StoreError::AssetProducedElsewhere { asset, dag } => {
+            assert_eq!((asset.as_str(), dag.as_str()), ("lake/y", "a"));
+        }
+        other => panic!("expected AssetProducedElsewhere, got {other}"),
+    }
+    assert_eq!(store.get_dag("b").await.unwrap(), None);
+    assert!(all_changes(&store, head.as_ref()).await.is_empty());
+
+    // Once `a` no longer writes `lake/y`, `b` may.
+    let a2 = dag_with_outputs("a", false, &["lake/x"]);
+    store.register_dag(&a2, "s").await.unwrap();
+    store.register_dag(&b, "s").await.unwrap();
+    // And now `a` can't take it back.
+    assert!(matches!(
+        store.register_dag(&a, "s").await,
+        Err(StoreError::AssetProducedElsewhere { .. })
+    ));
+}

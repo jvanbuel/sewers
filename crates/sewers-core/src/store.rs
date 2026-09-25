@@ -325,6 +325,16 @@ pub enum ChangeKind {
         dag: String,
         paused: bool,
     },
+    /// A task wrote a partition of an asset (see
+    /// [`MetadataStore::commit_tasks`]).
+    Materialized {
+        asset: String,
+        partition: Option<String>,
+        /// The producing DAG.
+        dag: String,
+        /// The [`Materialization::id`].
+        id: u64,
+    },
     /// A command for the scheduler driving the run (see
     /// [`MetadataStore::push_command`]).
     Command {
@@ -357,6 +367,106 @@ pub struct CommandRecord {
     /// Who asked, for the record (e.g. `api`, a user name).
     pub by: String,
     pub at: DateTime<Utc>,
+}
+
+/// A record that a task wrote one partition of an asset (or the whole
+/// asset, for unpartitioned runs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Materialization {
+    /// Increases with every materialization recorded in the store.
+    pub id: u64,
+    pub asset: String,
+    /// The producing run's partition.
+    pub partition: Option<String>,
+    pub dag: String,
+    pub run_id: String,
+    pub task_id: String,
+    /// The attempt that wrote it.
+    pub try_number: u32,
+    pub at: DateTime<Utc>,
+}
+
+/// An asset a task wrote, to record with the commit that makes the task
+/// succeed (see [`MetadataStore::commit_tasks`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewMaterialization {
+    pub task_id: String,
+    pub asset: String,
+}
+
+/// Which materializations [`MetadataStore::materializations`] returns:
+/// every filter that is set must match. Results are newest first.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaterializationQuery {
+    pub asset: Option<String>,
+    pub partition: Option<String>,
+    /// Only materializations with a smaller id (the last id of the
+    /// previous page).
+    pub before: Option<u64>,
+    /// Page size; `0` returns nothing.
+    pub limit: usize,
+}
+
+impl MaterializationQuery {
+    /// The latest 100 materializations of `asset`.
+    pub fn asset(asset: impl Into<String>) -> Self {
+        Self {
+            asset: Some(asset.into()),
+            limit: 100,
+            ..Self::default()
+        }
+    }
+
+    pub fn limit(mut self, limit: usize) -> Self {
+        self.limit = limit;
+        self
+    }
+
+    /// Whether `m` passes the filters, including `before`.
+    pub fn matches(&self, m: &Materialization) -> bool {
+        self.asset.as_ref().is_none_or(|a| *a == m.asset)
+            && self
+                .partition
+                .as_ref()
+                .is_none_or(|p| m.partition.as_ref() == Some(p))
+            && self.before.is_none_or(|b| m.id < b)
+    }
+}
+
+/// Checks `materialized` against the batch it is committed with: each must
+/// name a task the batch moves to `success`. Returns the attempt number of
+/// each, in order. Shared by the store implementations.
+pub fn check_materializations(
+    writes: &[(TaskState, TaskInstance)],
+    materialized: &[NewMaterialization],
+) -> Result<Vec<u32>, StoreError> {
+    materialized
+        .iter()
+        .map(|m| {
+            writes
+                .iter()
+                .find(|(_, ti)| ti.task_id == m.task_id && ti.state == TaskState::Success)
+                .map(|(_, ti)| ti.try_number)
+                .ok_or_else(|| {
+                    StoreError::Invalid(format!(
+                        "task `{}` can only materialize `{}` in the commit that makes it succeed",
+                        m.task_id, m.asset
+                    ))
+                })
+        })
+        .collect()
+}
+
+/// The assets `dag` writes, each once, sorted.
+pub fn dag_outputs(dag: &DagSpec) -> Vec<&str> {
+    let mut out: Vec<&str> = dag
+        .tasks
+        .iter()
+        .flat_map(|t| t.outputs.iter().map(String::as_str))
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 /// A DAG known to the store: its current definition and operator settings.
@@ -499,6 +609,8 @@ pub enum StoreError {
     RunFinished(String),
     #[error("invalid request: {0}")]
     Invalid(String),
+    #[error("asset `{asset}` is already written by DAG `{dag}`")]
+    AssetProducedElsewhere { asset: String, dag: String },
     #[error("corrupt record: {0}")]
     Corrupt(String),
     /// Backend-specific failure (I/O, connection, ...).
@@ -577,12 +689,29 @@ pub trait MetadataStore: Clone + Send + Sync + 'static {
     /// `fence`, the run's lease must still be the fenced one
     /// ([`StoreError::StaleLease`] otherwise), checked in the same
     /// transaction.
+    ///
+    /// `materialized` records, in the same transaction, the assets tasks
+    /// wrote: each for the run's partition, by the attempt the batch
+    /// finishes, with a [`ChangeKind::Materialized`] after the batch's task
+    /// changes. Each must name a task the batch moves to `success`
+    /// ([`StoreError::Invalid`] otherwise; see [`check_materializations`]).
+    fn commit_tasks(
+        &self,
+        run_id: &str,
+        fence: Option<&Fence>,
+        writes: Vec<(TaskState, TaskInstance)>,
+        materialized: Vec<NewMaterialization>,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// [`MetadataStore::commit_tasks`] without materializations.
     fn commit_batch_fenced(
         &self,
         run_id: &str,
         fence: Option<&Fence>,
         writes: Vec<(TaskState, TaskInstance)>,
-    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        self.commit_tasks(run_id, fence, writes, Vec::new())
+    }
 
     /// Sets a run's state (stamping `ended_at` for terminal states) and
     /// keeps the active-run index in sync; `fence` as for
@@ -724,6 +853,10 @@ pub trait MetadataStore: Clone + Send + Sync + 'static {
     /// Makes `dag` the current definition of its name, storing its snapshot,
     /// and records `owner` as having seen it now. Keeps `paused`;
     /// `registered_at` only moves when the definition changes.
+    ///
+    /// Each asset is written by one DAG: fails with
+    /// [`StoreError::AssetProducedElsewhere`], changing nothing, if another
+    /// registered DAG's current definition has one of `dag`'s outputs.
     fn register_dag(
         &self,
         dag: &DagSpec,
@@ -744,6 +877,22 @@ pub trait MetadataStore: Clone + Send + Sync + 'static {
         name: &str,
         paused: bool,
     ) -> impl Future<Output = Result<DagRecord, StoreError>> + Send;
+
+    // --- Assets ---
+
+    /// Materializations matching `query`, newest first.
+    fn materializations(
+        &self,
+        query: MaterializationQuery,
+    ) -> impl Future<Output = Result<Vec<Materialization>, StoreError>> + Send;
+
+    /// The latest materialization of each of `partitions` of `asset`; those
+    /// never materialized are left out.
+    fn latest_materializations(
+        &self,
+        asset: &str,
+        partitions: &[String],
+    ) -> impl Future<Output = Result<BTreeMap<String, Materialization>, StoreError>> + Send;
 }
 
 #[cfg(test)]

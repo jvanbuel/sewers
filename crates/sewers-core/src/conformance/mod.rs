@@ -11,6 +11,7 @@
 //! Each case gets a fresh, empty store from the (async) factory and panics on
 //! violation.
 
+pub mod assets;
 pub mod logs;
 
 use std::path::Path;
@@ -70,6 +71,7 @@ where
     marks_tasks_of_finished_runs(fresh().await).await;
     queues_commands_for_active_runs(fresh().await).await;
     acknowledging_commands_needs_the_lease(fresh().await).await;
+    assets::run_all(&mut fresh).await;
 }
 
 /// A two-task DAG (`a` -> `b`) of `empty` tasks named `name`.

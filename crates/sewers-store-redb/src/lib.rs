@@ -15,8 +15,9 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sewers_core::{
     Change, ChangeCursor, ChangeKind, ChangeSignal, CommandRecord, DagRecord, DagSpec, Fence,
-    Lease, MetadataStore, NewRun, RunCommand, RunPage, RunQuery, RunRecord, RunState, StoreError,
-    TaskInstance, TaskState, lease_expiry,
+    Lease, Materialization, MaterializationQuery, MetadataStore, NewMaterialization, NewRun,
+    RunCommand, RunPage, RunQuery, RunRecord, RunState, StoreError, TaskInstance, TaskState,
+    check_materializations, dag_outputs, lease_expiry,
 };
 
 /// run_id -> JSON [`RunRecord`]
@@ -42,6 +43,17 @@ const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
 const LAST_COMMAND_ID: &str = "last_command_id";
 /// DAG name -> JSON [`DagRecord`]
 const REGISTRY: TableDefinition<&str, &str> = TableDefinition::new("dag_registry");
+/// id -> JSON [`Materialization`]
+const MATERIALIZATIONS: TableDefinition<u64, &str> = TableDefinition::new("materializations");
+/// (asset, id) -> (): each asset's materializations in order.
+const MATERIALIZATIONS_BY_ASSET: TableDefinition<(&str, u64), ()> =
+    TableDefinition::new("materializations_by_asset");
+/// (asset, partition) -> id of its latest materialization.
+const LATEST_MATERIALIZATION: TableDefinition<(&str, &str), u64> =
+    TableDefinition::new("latest_materialization");
+/// asset -> the DAG whose current definition writes it.
+const PRODUCERS: TableDefinition<&str, &str> = TableDefinition::new("asset_producers");
+const LAST_MATERIALIZATION_ID: &str = "last_materialization_id";
 /// run_id -> JSON [`LeaseRow`]
 const LEASES: TableDefinition<&str, &str> = TableDefinition::new("leases");
 
@@ -134,6 +146,10 @@ impl RedbStore {
         db!(txn.open_table(CHANGES))?;
         db!(txn.open_table(COMMANDS))?;
         db!(txn.open_table(META))?;
+        db!(txn.open_table(MATERIALIZATIONS))?;
+        db!(txn.open_table(MATERIALIZATIONS_BY_ASSET))?;
+        db!(txn.open_table(LATEST_MATERIALIZATION))?;
+        db!(txn.open_table(PRODUCERS))?;
         // Files written before the indexes existed: build them once.
         let (runs, indexed) = (
             db!(db!(txn.open_table(RUNS))?.len())?,
@@ -212,14 +228,15 @@ impl MetadataStore for RedbStore {
         self.blocking(move |db| db.task_instances(&run_id)).await
     }
 
-    async fn commit_batch_fenced(
+    async fn commit_tasks(
         &self,
         run_id: &str,
         fence: Option<&Fence>,
         writes: Vec<(TaskState, TaskInstance)>,
+        materialized: Vec<NewMaterialization>,
     ) -> Result<(), StoreError> {
         let (run_id, fence) = (run_id.to_owned(), fence.cloned());
-        self.blocking(move |db| db.commit_batch(&run_id, fence.as_ref(), &writes))
+        self.blocking(move |db| db.commit_batch(&run_id, fence.as_ref(), &writes, materialized))
             .await
     }
 
@@ -399,6 +416,23 @@ impl MetadataStore for RedbStore {
     async fn set_dag_paused(&self, name: &str, paused: bool) -> Result<DagRecord, StoreError> {
         let name = name.to_owned();
         self.blocking(move |db| db.set_dag_paused(&name, paused))
+            .await
+    }
+
+    async fn materializations(
+        &self,
+        query: MaterializationQuery,
+    ) -> Result<Vec<Materialization>, StoreError> {
+        self.blocking(move |db| db.materializations(&query)).await
+    }
+
+    async fn latest_materializations(
+        &self,
+        asset: &str,
+        partitions: &[String],
+    ) -> Result<BTreeMap<String, Materialization>, StoreError> {
+        let (asset, partitions) = (asset.to_owned(), partitions.to_vec());
+        self.blocking(move |db| db.latest_materializations(&asset, &partitions))
             .await
     }
 }
@@ -628,14 +662,17 @@ impl Inner {
         run_id: &str,
         fence: Option<&Fence>,
         writes: &[(TaskState, TaskInstance)],
+        materialized: Vec<NewMaterialization>,
     ) -> Result<(), StoreError> {
+        let tries = check_materializations(writes, &materialized)?;
         let txn = db!(self.db.begin_write())?;
-        let mut kinds = Vec::with_capacity(writes.len());
+        let mut kinds = Vec::with_capacity(writes.len() + materialized.len());
         {
-            let dag = match db!(db!(txn.open_table(RUNS))?.get(run_id))? {
-                Some(raw) => de::<RunRecord>(raw.value())?.dag_name,
+            let run = match db!(db!(txn.open_table(RUNS))?.get(run_id))? {
+                Some(raw) => de::<RunRecord>(raw.value())?,
                 None => return Err(StoreError::UnknownRun(run_id.to_owned())),
             };
+            let dag = run.dag_name;
             check_fence(&txn, run_id, fence)?;
             let mut tasks = db!(txn.open_table(TASKS))?;
             for (expected, ti) in writes {
@@ -667,8 +704,103 @@ impl Inner {
                     try_number: ti.try_number,
                 });
             }
+            if !materialized.is_empty() {
+                let mut meta = db!(txn.open_table(META))?;
+                let mut all = db!(txn.open_table(MATERIALIZATIONS))?;
+                let mut by_asset = db!(txn.open_table(MATERIALIZATIONS_BY_ASSET))?;
+                let mut latest = db!(txn.open_table(LATEST_MATERIALIZATION))?;
+                let mut id = db!(meta.get(LAST_MATERIALIZATION_ID))?.map_or(0, |v| v.value());
+                let at = Utc::now();
+                for (m, try_number) in materialized.into_iter().zip(tries) {
+                    id += 1;
+                    let record = Materialization {
+                        id,
+                        asset: m.asset,
+                        partition: run.partition.clone(),
+                        dag: dag.clone(),
+                        run_id: run_id.to_owned(),
+                        task_id: m.task_id,
+                        try_number,
+                        at,
+                    };
+                    db!(all.insert(id, ser(&record)?.as_str()))?;
+                    db!(by_asset.insert((record.asset.as_str(), id), ()))?;
+                    if let Some(p) = &record.partition {
+                        db!(latest.insert((record.asset.as_str(), p.as_str()), id))?;
+                    }
+                    kinds.push(ChangeKind::Materialized {
+                        asset: record.asset,
+                        partition: record.partition,
+                        dag: dag.clone(),
+                        id,
+                    });
+                }
+                db!(meta.insert(LAST_MATERIALIZATION_ID, id))?;
+            }
         }
         self.commit_recording(txn, kinds)
+    }
+
+    fn materializations(
+        &self,
+        query: &MaterializationQuery,
+    ) -> Result<Vec<Materialization>, StoreError> {
+        let mut out = Vec::new();
+        if query.limit == 0 {
+            return Ok(out);
+        }
+        let txn = db!(self.db.begin_read())?;
+        let all = db!(txn.open_table(MATERIALIZATIONS))?;
+        let before = query.before.unwrap_or(u64::MAX);
+        let mut take = |raw: &str| -> Result<bool, StoreError> {
+            let m: Materialization = de(raw)?;
+            if query.matches(&m) {
+                out.push(m);
+            }
+            Ok(out.len() < query.limit)
+        };
+        if let Some(asset) = &query.asset {
+            let by_asset = db!(txn.open_table(MATERIALIZATIONS_BY_ASSET))?;
+            for entry in db!(by_asset.range((asset.as_str(), 0)..(asset.as_str(), before)))?.rev() {
+                let (key, _) = db!(entry)?;
+                let id = key.value().1;
+                let raw = db!(all.get(id))?.ok_or_else(|| {
+                    StoreError::Corrupt(format!("materialization {id} is indexed but missing"))
+                })?;
+                if !take(raw.value())? {
+                    break;
+                }
+            }
+        } else {
+            for entry in db!(all.range(..before))?.rev() {
+                let (_, raw) = db!(entry)?;
+                if !take(raw.value())? {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn latest_materializations(
+        &self,
+        asset: &str,
+        partitions: &[String],
+    ) -> Result<BTreeMap<String, Materialization>, StoreError> {
+        let txn = db!(self.db.begin_read())?;
+        let all = db!(txn.open_table(MATERIALIZATIONS))?;
+        let latest = db!(txn.open_table(LATEST_MATERIALIZATION))?;
+        let mut out = BTreeMap::new();
+        for p in partitions {
+            if let Some(id) = db!(latest.get((asset, p.as_str())))? {
+                let id = id.value();
+                let raw = db!(all.get(id))?.ok_or_else(|| {
+                    StoreError::Corrupt(format!("materialization {id} is indexed but missing"))
+                })?;
+                out.insert(p.clone(), de(raw.value())?);
+            }
+        }
+        Ok(out)
     }
 
     fn acquire_lease(
@@ -950,6 +1082,36 @@ impl Inner {
         let now = Utc::now();
         let txn = db!(self.db.begin_write())?;
         let record = {
+            let mut producers = db!(txn.open_table(PRODUCERS))?;
+            let outputs = dag_outputs(dag);
+            for asset in &outputs {
+                if let Some(other) = db!(producers.get(*asset))? {
+                    let other = other.value();
+                    if other != dag.name {
+                        return Err(StoreError::AssetProducedElsewhere {
+                            asset: (*asset).to_owned(),
+                            dag: other.to_owned(),
+                        });
+                    }
+                }
+            }
+            // Assets this DAG's previous definition wrote.
+            let previous = match db!(db!(txn.open_table(REGISTRY))?.get(dag.name.as_str()))? {
+                Some(raw) => Some(de::<DagRecord>(raw.value())?.dag_hash),
+                None => None,
+            };
+            if let Some(hash) = previous {
+                let old = match db!(db!(txn.open_table(DAGS))?.get(hash.as_str()))? {
+                    Some(raw) => de::<DagSpec>(raw.value())?,
+                    None => return Err(StoreError::Corrupt(format!("snapshot {hash} is missing"))),
+                };
+                for asset in dag_outputs(&old) {
+                    db!(producers.remove(asset))?;
+                }
+            }
+            for asset in outputs {
+                db!(producers.insert(asset, dag.name.as_str()))?;
+            }
             let mut dags = db!(txn.open_table(DAGS))?;
             if db!(dags.get(hash.as_str()))?.is_none() {
                 db!(dags.insert(hash.as_str(), ser(dag)?.as_str()))?;

@@ -310,13 +310,16 @@ impl MetadataStore for Stealable {
     ) -> Result<std::collections::BTreeMap<String, TaskInstance>, StoreError> {
         self.inner.task_instances(run_id).await
     }
-    async fn commit_batch_fenced(
+    async fn commit_tasks(
         &self,
         run_id: &str,
         fence: Option<&Fence>,
         writes: Vec<(TaskState, TaskInstance)>,
+        materialized: Vec<sewers_core::NewMaterialization>,
     ) -> Result<(), StoreError> {
-        self.inner.commit_batch_fenced(run_id, fence, writes).await
+        self.inner
+            .commit_tasks(run_id, fence, writes, materialized)
+            .await
     }
     async fn set_run_state_fenced(
         &self,
@@ -427,5 +430,18 @@ impl MetadataStore for Stealable {
     }
     async fn set_dag_paused(&self, name: &str, paused: bool) -> Result<DagRecord, StoreError> {
         self.inner.set_dag_paused(name, paused).await
+    }
+    async fn materializations(
+        &self,
+        query: sewers_core::MaterializationQuery,
+    ) -> Result<Vec<sewers_core::Materialization>, StoreError> {
+        self.inner.materializations(query).await
+    }
+    async fn latest_materializations(
+        &self,
+        asset: &str,
+        partitions: &[String],
+    ) -> Result<std::collections::BTreeMap<String, sewers_core::Materialization>, StoreError> {
+        self.inner.latest_materializations(asset, partitions).await
     }
 }

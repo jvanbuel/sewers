@@ -15,8 +15,9 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sewers_core::{
     Change, ChangeCursor, ChangeKind, CommandRecord, DagRecord, DagSpec, Fence, Lease,
-    MetadataStore, NewRun, RunCommand, RunPage, RunQuery, RunRecord, RunState, RunTrigger,
-    StoreError, TaskInstance, TaskState,
+    Materialization, MaterializationQuery, MetadataStore, NewMaterialization, NewRun, RunCommand,
+    RunPage, RunQuery, RunRecord, RunState, RunTrigger, StoreError, TaskInstance, TaskState,
+    check_materializations, dag_outputs,
 };
 use sqlx::postgres::{PgPoolOptions, PgRow};
 use sqlx::types::Json;
@@ -184,6 +185,24 @@ async fn record(tx: &mut sqlx::PgConnection, kinds: &[ChangeKind]) -> Result<(),
     .await
     .map_err(backend)?;
     Ok(())
+}
+
+const MATERIALIZATION_COLUMNS: &str =
+    "id, asset, partition_key, dag_name, run_id, task_id, try_number, at";
+
+fn materialization_from_row(row: PgRow) -> Result<Materialization, StoreError> {
+    let id: i64 = row.try_get("id").map_err(backend)?;
+    let try_number: i32 = row.try_get("try_number").map_err(backend)?;
+    Ok(Materialization {
+        id: u64::try_from(id).map_err(|e| StoreError::Corrupt(e.to_string()))?,
+        asset: row.try_get("asset").map_err(backend)?,
+        partition: row.try_get("partition_key").map_err(backend)?,
+        dag: row.try_get("dag_name").map_err(backend)?,
+        run_id: row.try_get("run_id").map_err(backend)?,
+        task_id: row.try_get("task_id").map_err(backend)?,
+        try_number: u32::try_from(try_number).map_err(|e| StoreError::Corrupt(e.to_string()))?,
+        at: row.try_get("at").map_err(backend)?,
+    })
 }
 
 fn change_from_row(row: PgRow) -> Result<Change, StoreError> {
@@ -491,23 +510,26 @@ impl MetadataStore for PgStore {
         .collect()
     }
 
-    async fn commit_batch_fenced(
+    async fn commit_tasks(
         &self,
         run_id: &str,
         fence: Option<&Fence>,
         writes: Vec<(TaskState, TaskInstance)>,
+        materialized: Vec<NewMaterialization>,
     ) -> Result<(), StoreError> {
+        let made_tries = check_materializations(&writes, &materialized)?;
         let mut tx = self.pool.begin().await.map_err(backend)?;
         // Locking the run row serialises this write against a concurrent
         // lease takeover, so the fence check holds until commit.
-        let lease: Option<(Option<String>, i64, String)> = sqlx::query_as(
-            "SELECT lease_owner, lease_token, dag_name FROM runs WHERE run_id = $1 FOR UPDATE",
+        let lease: Option<(Option<String>, i64, String, Option<String>)> = sqlx::query_as(
+            "SELECT lease_owner, lease_token, dag_name, partition_key
+             FROM runs WHERE run_id = $1 FOR UPDATE",
         )
         .bind(run_id)
         .fetch_optional(&mut *tx)
         .await
         .map_err(backend)?;
-        let Some((lease_owner, lease_token, dag)) = lease else {
+        let Some((lease_owner, lease_token, dag, partition)) = lease else {
             return Err(StoreError::UnknownRun(run_id.to_owned()));
         };
         check_fence(run_id, fence, lease_owner.as_deref(), lease_token)?;
@@ -599,7 +621,7 @@ impl MetadataStore for PgStore {
                 },
             });
         }
-        let changes: Vec<ChangeKind> = writes
+        let mut changes: Vec<ChangeKind> = writes
             .iter()
             .map(|(_, ti)| ChangeKind::TaskState {
                 run_id: run_id.to_owned(),
@@ -609,6 +631,52 @@ impl MetadataStore for PgStore {
                 try_number: ti.try_number,
             })
             .collect();
+        if !materialized.is_empty() {
+            let assets: Vec<&str> = materialized.iter().map(|m| m.asset.as_str()).collect();
+            let tasks: Vec<&str> = materialized.iter().map(|m| m.task_id.as_str()).collect();
+            let tries = made_tries
+                .iter()
+                .map(|&n| i32::try_from(n).map_err(|e| StoreError::Corrupt(e.to_string())))
+                .collect::<Result<Vec<_>, _>>()?;
+            // Ids come from a sequence, so they increase in insertion order
+            // within this transaction (not necessarily across concurrent
+            // ones; the change feed is what's in commit order).
+            let ids: Vec<(i64, String)> = sqlx::query_as(
+                "INSERT INTO materializations
+                     (asset, partition_key, dag_name, run_id, task_id, try_number, at)
+                 SELECT a, $2, $3, $4, t, n, $5
+                 FROM unnest($1::text[], $6::text[], $7::int4[]) WITH ORDINALITY AS u(a, t, n, i)
+                 ORDER BY i
+                 RETURNING id, asset",
+            )
+            .bind(&assets)
+            .bind(&partition)
+            .bind(&dag)
+            .bind(run_id)
+            .bind(micros(Utc::now()))
+            .bind(&tasks)
+            .bind(&tries)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(backend)?;
+            let mut ids: BTreeMap<String, i64> = ids.into_iter().map(|(id, a)| (a, id)).collect();
+            let mut made = Vec::with_capacity(materialized.len());
+            for m in &materialized {
+                let id = ids.remove(&m.asset).ok_or_else(|| {
+                    StoreError::Invalid(format!("`{}` is materialized twice", m.asset))
+                })?;
+                made.push((id, m.asset.clone()));
+            }
+            made.sort();
+            for (id, asset) in made {
+                changes.push(ChangeKind::Materialized {
+                    asset,
+                    partition: partition.clone(),
+                    dag: dag.clone(),
+                    id: u64::try_from(id).map_err(|e| StoreError::Corrupt(e.to_string()))?,
+                });
+            }
+        }
         record(&mut tx, &changes).await?;
         tx.commit().await.map_err(backend)
     }
@@ -1022,6 +1090,37 @@ impl MetadataStore for PgStore {
         let max_active_runs =
             i32::try_from(dag.max_active_runs).map_err(|e| StoreError::Corrupt(e.to_string()))?;
         let mut tx = self.pool.begin().await.map_err(backend)?;
+        // Claim the outputs: release the ones the previous definition had,
+        // insert the new ones (waiting on a concurrent claim of the same
+        // asset), then look for any another DAG holds.
+        let outputs = dag_outputs(dag);
+        sqlx::query("DELETE FROM asset_producers WHERE dag_name = $1 AND asset <> ALL($2)")
+            .bind(&dag.name)
+            .bind(&outputs)
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
+        sqlx::query(
+            "INSERT INTO asset_producers (asset, dag_name) SELECT a, $1 FROM unnest($2::text[]) AS a
+             ON CONFLICT (asset) DO NOTHING",
+        )
+        .bind(&dag.name)
+        .bind(&outputs)
+        .execute(&mut *tx)
+        .await
+        .map_err(backend)?;
+        let taken: Option<(String, String)> = sqlx::query_as(
+            "SELECT asset, dag_name FROM asset_producers
+             WHERE asset = ANY($2) AND dag_name <> $1 ORDER BY asset COLLATE \"C\" LIMIT 1",
+        )
+        .bind(&dag.name)
+        .bind(&outputs)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(backend)?;
+        if let Some((asset, other)) = taken {
+            return Err(StoreError::AssetProducedElsewhere { asset, dag: other });
+        }
         sqlx::query(
             "INSERT INTO dag_snapshots (hash, spec) VALUES ($1, $2) ON CONFLICT (hash) DO NOTHING",
         )
@@ -1074,6 +1173,58 @@ impl MetadataStore for PgStore {
         .map_err(backend)?
         .map(dag_from_row)
         .transpose()
+    }
+
+    async fn materializations(
+        &self,
+        query: MaterializationQuery,
+    ) -> Result<Vec<Materialization>, StoreError> {
+        if query.limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit = i64::try_from(query.limit).unwrap_or(i64::MAX);
+        let before = query.before.map(|b| i64::try_from(b).unwrap_or(i64::MAX));
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {MATERIALIZATION_COLUMNS} FROM materializations
+             WHERE ($1::text IS NULL OR asset = $1)
+               AND ($2::text IS NULL OR partition_key = $2)
+               AND ($3::int8 IS NULL OR id < $3)
+             ORDER BY id DESC LIMIT $4"
+        )))
+        .bind(&query.asset)
+        .bind(&query.partition)
+        .bind(before)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(backend)?
+        .into_iter()
+        .map(materialization_from_row)
+        .collect()
+    }
+
+    async fn latest_materializations(
+        &self,
+        asset: &str,
+        partitions: &[String],
+    ) -> Result<BTreeMap<String, Materialization>, StoreError> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT DISTINCT ON (partition_key) {MATERIALIZATION_COLUMNS} FROM materializations
+             WHERE asset = $1 AND partition_key = ANY($2)
+             ORDER BY partition_key, id DESC"
+        )))
+        .bind(asset)
+        .bind(partitions)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(backend)?;
+        rows.into_iter()
+            .map(|row| {
+                let m = materialization_from_row(row)?;
+                let key = m.partition.clone().unwrap_or_default();
+                Ok((key, m))
+            })
+            .collect()
     }
 
     async fn list_dags(&self) -> Result<Vec<DagRecord>, StoreError> {

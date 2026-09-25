@@ -323,6 +323,38 @@ async fn concurrent_promoters_never_exceed_max_active_runs() {
 }
 
 #[tokio::test]
+async fn racing_registrations_give_an_asset_one_producer() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let schema = db.schema().await;
+    let mut stores = Vec::new();
+    for _ in 0..4 {
+        stores.push(PgStore::from_pool(db.pool(&schema).await).await.unwrap());
+    }
+    let dags: Vec<_> = (0..4)
+        .map(|i| conformance::assets::dag_with_outputs(&format!("d{i}"), false, &["lake/x"]))
+        .collect();
+    let (a, b, c, d) = tokio::join!(
+        stores[0].register_dag(&dags[0], "s"),
+        stores[1].register_dag(&dags[1], "s"),
+        stores[2].register_dag(&dags[2], "s"),
+        stores[3].register_dag(&dags[3], "s"),
+    );
+    let results = [a, b, c, d];
+    let won = results.iter().filter(|r| r.is_ok()).count();
+    assert_eq!(won, 1, "{results:?}");
+    for r in results.iter().filter_map(|r| r.as_ref().err()) {
+        assert!(
+            matches!(r, StoreError::AssetProducedElsewhere { .. }),
+            "{r}"
+        );
+    }
+    assert_eq!(stores[0].list_dags().await.unwrap().len(), 1);
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn waiters_wake_on_writes_from_other_processes() {
     let Some(db) = TestDb::new().await else {
         return;

@@ -20,6 +20,13 @@
 //! run. A DAG with static partitions on a cron schedule gets a run per
 //! partition at each tick.
 //!
+//! Asset-scheduled DAGs (`schedule: { assets }`) run when their inputs
+//! materialize: each `Materialized` change in the feed is mapped to the
+//! partitions it may make due, which are evaluated (see `crate::assets`).
+//! A paused DAG isn't evaluated; when it's unpaused, and at start, the
+//! daemon reconciles it against materializations newer than what its
+//! runs consumed, so repeated materializations meanwhile make one run.
+//!
 //! Besides its own timers, the daemon follows the store's change feed, so
 //! runs queued by other processes (the API) start at once, as do queued
 //! runs of a DAG whose slot another daemon's run just freed.
@@ -42,7 +49,7 @@ use chrono::{DateTime, Utc};
 use sewers_core::{ChangeKind, Dag, MetadataStore, RunState, StoreError};
 use tokio::task::JoinSet;
 
-use crate::{Scheduler, SchedulerError, scheduled_partition_run_id};
+use crate::{Evaluation, Scheduler, SchedulerError, scheduled_partition_run_id};
 
 type Driven = Result<RunState, SchedulerError>;
 type Nudgers = HashMap<String, tokio::sync::mpsc::UnboundedSender<()>>;
@@ -126,12 +133,25 @@ impl<S: MetadataStore> Daemon<S> {
                 self.queue_closed_partitions(dag, now).await;
             }
         }
+        // Inputs materialized while no daemon ran.
+        let all: BTreeSet<String> = self
+            .dags
+            .iter()
+            .filter(|d| d.asset_schedule().is_some())
+            .map(|d| d.name().to_owned())
+            .collect();
+        let queued = self.trigger_assets(&[], &all).await;
         let mut next_fire: Vec<Option<DateTime<Utc>>> =
             self.dags.iter().map(|d| d.next_fire_after(now)).collect();
 
         // Follow the change feed from now on, to react to work other
         // processes create (queued runs, freed slots, unpausing).
         let mut seen = self.sched.store().change_head().await?;
+
+        for dag in queued {
+            self.promote(&mut drivers, &mut owners, &mut nudgers, &dag)
+                .await;
+        }
 
         tokio::pin!(shutdown);
         loop {
@@ -160,6 +180,8 @@ impl<S: MetadataStore> Daemon<S> {
                         continue;
                     }
                     let mut dags = BTreeSet::new();
+                    let mut materialized = Vec::new();
+                    let mut unpaused = BTreeSet::new();
                     loop {
                         let changes = match self.sched.store().changes_since(seen.as_ref(), 500).await {
                             Ok(changes) => changes,
@@ -176,9 +198,19 @@ impl<S: MetadataStore> Daemon<S> {
                             {
                                 let _ = nudge.send(());
                             }
+                            match &change.kind {
+                                ChangeKind::Materialized { asset, partition, .. } => {
+                                    materialized.push((asset.clone(), partition.clone()));
+                                }
+                                ChangeKind::DagPaused { dag, paused: false } => {
+                                    unpaused.insert(dag.clone());
+                                }
+                                _ => {}
+                            }
                             dags.extend(startable(change.kind));
                         }
                     }
+                    dags.extend(self.trigger_assets(&materialized, &unpaused).await);
                     for dag in dags {
                         self.promote(&mut drivers, &mut owners, &mut nudgers, &dag).await;
                     }
@@ -340,6 +372,88 @@ impl<S: MetadataStore> Daemon<S> {
 
     /// Registers every DAG served; returns the names of those the store
     /// refused because another DAG writes one of their outputs.
+    /// Queues the runs of asset-scheduled DAGs that `materialized` inputs
+    /// (asset, partition) made due, and reconciles those in `reconcile`
+    /// (just unpaused, or at start). Paused DAGs are left alone: they
+    /// reconcile when unpaused, so repeated materializations meanwhile
+    /// make one run. Returns the DAGs with new queued runs; failures are
+    /// logged.
+    async fn trigger_assets(
+        &self,
+        materialized: &[(String, Option<String>)],
+        reconcile: &BTreeSet<String>,
+    ) -> BTreeSet<String> {
+        let mut queued = BTreeSet::new();
+        for dag in &self.dags {
+            let Some(schedule) = dag.asset_schedule() else {
+                continue;
+            };
+            let relevant: Vec<_> = materialized
+                .iter()
+                .filter(|(asset, _)| schedule.assets.contains(asset))
+                .collect();
+            let reconciling = reconcile.contains(dag.name());
+            if relevant.is_empty() && !reconciling {
+                continue;
+            }
+            match self.sched.store().get_dag(dag.name()).await {
+                Ok(Some(record)) if record.paused => continue,
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(dag = %dag.name(), "cannot check whether the DAG is paused: {e}");
+                    continue;
+                }
+            }
+            if reconciling {
+                match self.sched.reconcile_asset_triggers(dag).await {
+                    Ok(runs) => {
+                        for run in &runs {
+                            tracing::info!(dag = %dag.name(), %run, "asset-triggered run queued");
+                        }
+                        if !runs.is_empty() {
+                            queued.insert(dag.name().to_owned());
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(dag = %dag.name(), "cannot reconcile asset triggers: {e}")
+                    }
+                }
+            }
+            let mut partitions = BTreeSet::new();
+            for (asset, partition) in relevant {
+                match self
+                    .sched
+                    .affected_partitions(dag, asset, partition.as_deref())
+                    .await
+                {
+                    Ok(ps) => partitions.extend(ps),
+                    Err(e) => {
+                        tracing::warn!(dag = %dag.name(), %asset, "cannot map a materialization: {e}")
+                    }
+                }
+            }
+            for p in partitions {
+                match self.sched.evaluate_asset_trigger(dag, p.as_deref()).await {
+                    Ok(Evaluation::Queued(run)) => {
+                        tracing::info!(dag = %dag.name(), %run, "asset-triggered run queued");
+                        queued.insert(dag.name().to_owned());
+                    }
+                    Ok(Evaluation::AlreadyQueued(_)) => {}
+                    Ok(Evaluation::Waiting { missing }) => {
+                        tracing::debug!(dag = %dag.name(), partition = ?p, ?missing, "waiting for inputs");
+                    }
+                    Ok(Evaluation::Incompatible(why)) => {
+                        tracing::error!(dag = %dag.name(), partition = ?p, "cannot trigger: {why}");
+                    }
+                    Err(e) => {
+                        tracing::warn!(dag = %dag.name(), partition = ?p, "cannot evaluate asset trigger: {e}")
+                    }
+                }
+            }
+        }
+        queued
+    }
+
     async fn register_dags(&self) -> Result<Vec<String>, SchedulerError> {
         let mut refused = Vec::new();
         for dag in &self.dags {

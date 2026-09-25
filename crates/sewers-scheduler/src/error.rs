@@ -41,4 +41,6 @@ pub enum SchedulerError {
     PartitionRequired(String),
     #[error("DAG `{0}` has no outputs, so no partition can be missing")]
     NoOutputs(String),
+    #[error("DAG `{0}` is not scheduled by assets")]
+    NotAssetScheduled(String),
 }

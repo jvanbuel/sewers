@@ -4,11 +4,13 @@
 //! [`MetadataStore`]: sewers_core::MetadataStore
 //! [`RunnerRegistry`]: sewers_core::RunnerRegistry
 
+mod assets;
 mod daemon;
 mod error;
 mod scheduler;
 mod ship;
 
+pub use assets::{Evaluation, PartitionStatus};
 pub use daemon::Daemon;
 pub use error::SchedulerError;
 pub use scheduler::{

@@ -134,6 +134,7 @@ schedule: "0 3 * * *"        # cron, UTC; 6 fields to include seconds (optional)
 catchup: true                # give every tick a run, even missed ones (default false)
 max_active_tasks: 4          # per-run concurrency limit (default 16)
 max_active_runs: 1           # runs of this DAG executing at once (default 1)
+priority: 0                  # who gets a pool slot first (higher first; default 0)
 defaults:                    # inherited unless a task overrides them
   retries: 1
   retry_delay_secs: 1
@@ -411,6 +412,43 @@ so every API process enforces the same ones; changes made elsewhere apply
 within about a second. With a redb `--db`, run the `user` and `policy`
 commands while `serve` is stopped (or use the API): the file is locked
 by the running process.
+
+### Pools and priorities
+
+`max_active_tasks` and `max_active_runs` limit one DAG. To limit what
+many DAGs share (a warehouse, an API's rate limit, a machine's cores),
+create a **pool** and put tasks in it:
+
+```sh
+sewers pool set warehouse 10 --description "the shared warehouse"
+sewers pool list      # warehouse  10 slots  3 running  12 waiting  the shared warehouse
+```
+
+```yaml
+name: finance_report
+priority: 10                 # ahead of the backfill below in the line
+defaults: { pool: warehouse }
+tasks:
+  - { id: load, run: { type: process, command: [./load.sh] } }
+  - { id: publish, depends_on: [load], pool: api, priority: 20, run: { type: process, command: [./publish.sh] } }
+```
+
+Before a pooled task starts, its scheduler asks the store for a slot. A
+task gets one when the pool has a free slot that no task ahead of it in
+line is owed: the line is ordered by `priority` (the DAG's, or the
+task's own), then by when each task started waiting. Every scheduler on
+the database shares the pools, and a slot freed by any of them wakes the
+tasks waiting for it at once (through the change feed). Tasks of a
+scheduler that died don't hold anyone up while they wait; tasks that were
+*running* keep their slots until their run is taken over, since their
+processes may still be running. A pool of 0 slots holds its tasks back;
+a task whose pool doesn't exist fails, saying so. Tasks without `pool:`
+aren't limited. Admins can also manage pools through the API
+(`/api/v1/pools`), which anyone who may read everything can list.
+
+Priority is strict: while higher-priority work keeps a pool busy, lower
+priority work waits, however long it has waited (see
+`docs/design/pools.md` for why, and what else could be done).
 
 ### Task logs
 

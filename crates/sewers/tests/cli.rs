@@ -771,3 +771,60 @@ fn asset_scheduled_dags_run_when_their_inputs_materialize() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("written by DAG `orders`"));
 }
+
+#[cfg(all(unix, feature = "process"))]
+#[test]
+fn pools_are_managed_from_the_cli_and_limit_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("load.yaml"),
+        "name: load\ntasks:\n  - { id: t, pool: warehouse, run: { type: process, command: [sh, -c, \"true\"] } }\n",
+    )
+    .unwrap();
+    let validated = ok(dir.path(), &["validate", "load.yaml"]);
+    assert!(validated.contains("t  [pool warehouse]"), "{validated}");
+
+    // A task whose pool doesn't exist fails, saying so.
+    let out = sewers(dir.path())
+        .args(["run", "load.yaml"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let status = ok(dir.path(), &["status"]);
+    let run_id = status
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .last()
+        .unwrap()
+        .to_owned();
+    let tasks = ok(dir.path(), &["status", &run_id]);
+    assert!(tasks.contains("pool `warehouse` doesn't exist"), "{tasks}");
+
+    ok(
+        dir.path(),
+        &["pool", "set", "warehouse", "2", "--description", "the DW"],
+    );
+    ok(dir.path(), &["pool", "set", "api", "1"]);
+    let list = ok(dir.path(), &["pool", "list"]);
+    assert!(
+        list.contains("warehouse  2 slots  0 running  0 waiting  the DW"),
+        "{list}"
+    );
+    assert!(list.contains("api  1 slots"), "{list}");
+    ok(dir.path(), &["run", "load.yaml"]);
+
+    ok(dir.path(), &["pool", "delete", "api"]);
+    let again = sewers(dir.path())
+        .args(["pool", "delete", "api"])
+        .output()
+        .unwrap();
+    assert!(!again.status.success());
+    assert!(String::from_utf8_lossy(&again.stderr).contains("no pool `api`"));
+    let bad = sewers(dir.path())
+        .args(["pool", "set", "no spaces", "1"])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+}

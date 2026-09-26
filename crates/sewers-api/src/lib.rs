@@ -16,6 +16,7 @@ pub mod dto;
 mod error;
 mod events;
 mod logs;
+mod pools;
 mod routes;
 mod store;
 #[cfg(feature = "ui")]
@@ -79,6 +80,7 @@ impl ApiConfig {
         (name = "events", description = "Live changes (Server-Sent Events)"),
         (name = "assets", description = "Assets and their materializations"),
         (name = "access", description = "Users and access policies"),
+        (name = "pools", description = "Shared limits on running tasks"),
     )
 )]
 struct ApiDoc;
@@ -134,7 +136,9 @@ fn api_routes() -> (OpenApiRouter<AppState>, OpenApiRouter<AppState>) {
             access::list_policies,
             access::add_policy,
             access::remove_policy
-        ));
+        ))
+        .routes(routes!(pools::list_pools))
+        .routes(routes!(pools::set_pool, pools::delete_pool));
     (public, protected)
 }
 

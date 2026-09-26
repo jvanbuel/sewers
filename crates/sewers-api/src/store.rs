@@ -8,8 +8,8 @@ use std::pin::Pin;
 use sewers_core::ops::{Backfill, OpsError, PartitionStatus};
 use sewers_core::{
     AssetRecord, Change, ChangeCursor, CommandRecord, Dag, DagRecord, DagSpec, Materialization,
-    MaterializationQuery, MetadataStore, PolicyRule, RunCommand, RunPage, RunQuery, RunRecord,
-    StoreError, TaskInstance, TaskState, User,
+    MaterializationQuery, MetadataStore, PolicyRule, Pool, PoolStatus, RunCommand, RunPage,
+    RunQuery, RunRecord, StoreError, TaskInstance, TaskState, User,
 };
 
 pub(crate) type StoreFuture<'a, T> =
@@ -91,6 +91,9 @@ pub(crate) trait DynStore: Send + Sync + 'static {
     fn policy_rules(&self) -> StoreFuture<'_, Vec<PolicyRule>>;
     fn add_policy_rule<'a>(&'a self, rule: &'a PolicyRule) -> StoreFuture<'a, bool>;
     fn remove_policy_rule<'a>(&'a self, rule: &'a PolicyRule) -> StoreFuture<'a, bool>;
+    fn set_pool<'a>(&'a self, pool: &'a Pool) -> StoreFuture<'a, ()>;
+    fn delete_pool<'a>(&'a self, name: &'a str) -> StoreFuture<'a, bool>;
+    fn pools(&self) -> StoreFuture<'_, Vec<PoolStatus>>;
 }
 
 impl<S: MetadataStore> DynStore for S {
@@ -228,5 +231,14 @@ impl<S: MetadataStore> DynStore for S {
     }
     fn remove_policy_rule<'a>(&'a self, rule: &'a PolicyRule) -> StoreFuture<'a, bool> {
         Box::pin(MetadataStore::remove_policy_rule(self, rule))
+    }
+    fn set_pool<'a>(&'a self, pool: &'a Pool) -> StoreFuture<'a, ()> {
+        Box::pin(MetadataStore::set_pool(self, pool))
+    }
+    fn delete_pool<'a>(&'a self, name: &'a str) -> StoreFuture<'a, bool> {
+        Box::pin(MetadataStore::delete_pool(self, name))
+    }
+    fn pools(&self) -> StoreFuture<'_, Vec<PoolStatus>> {
+        Box::pin(MetadataStore::pools(self))
     }
 }

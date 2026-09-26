@@ -128,6 +128,27 @@ enum Command {
         #[command(subcommand)]
         command: PolicyCommand,
     },
+    /// Manage pools: shared limits on how many tasks run at once, across
+    /// every run and scheduler. Tasks join one with `pool:`.
+    Pool {
+        #[command(subcommand)]
+        command: PoolCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum PoolCommand {
+    /// Create a pool, or change its size (0 holds its tasks back).
+    Set {
+        name: String,
+        slots: u32,
+        #[arg(long)]
+        description: Option<String>,
+    },
+    /// List pools with their slots in use and tasks waiting.
+    List,
+    /// Delete a pool. Its running tasks finish; waiting ones fail.
+    Delete { name: String },
 }
 
 #[derive(Subcommand)]
@@ -314,6 +335,15 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             }
             for (i, task) in dag.topological_order().enumerate() {
                 let mut line = format!("{:>3}. {task}", i + 1);
+                let spec = dag.task(task).expect("listed task");
+                if let Some(pool) = spec.effective_pool(&dag.spec().defaults) {
+                    line += &format!("  [pool {pool}");
+                    let priority = spec.effective_priority(dag.spec());
+                    if priority != 0 {
+                        line += &format!(", priority {priority}");
+                    }
+                    line += "]";
+                }
                 let deps: Vec<_> = dag.upstream(task).collect();
                 if !deps.is_empty() {
                     line += &format!("  <- {}", deps.join(", "));
@@ -566,6 +596,44 @@ async fn with_store<S: MetadataStore>(
                     for rule in store.policy_rules().await? {
                         println!("{} {}", rule.ptype, rule.values.join(" "));
                     }
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Pool { command } => {
+            let store = sched.store();
+            match command {
+                PoolCommand::Set {
+                    name,
+                    slots,
+                    description,
+                } => {
+                    store
+                        .set_pool(&sewers::Pool {
+                            name: name.clone(),
+                            slots: *slots,
+                            description: description.clone(),
+                        })
+                        .await?;
+                    println!("pool {name}: {slots} slots");
+                }
+                PoolCommand::List => {
+                    for p in store.pools().await? {
+                        let mut line = format!(
+                            "{}  {} slots  {} running  {} waiting",
+                            p.pool.name, p.pool.slots, p.running, p.waiting
+                        );
+                        if let Some(d) = &p.pool.description {
+                            line += &format!("  {d}");
+                        }
+                        println!("{line}");
+                    }
+                }
+                PoolCommand::Delete { name } => {
+                    if !store.delete_pool(name).await? {
+                        anyhow::bail!("no pool `{name}`");
+                    }
+                    println!("pool {name} deleted");
                 }
             }
             Ok(ExitCode::SUCCESS)

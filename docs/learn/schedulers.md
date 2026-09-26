@@ -231,6 +231,19 @@ several. Now they must not both drive the same run.
   schedulers fired the same tick" harmless: the second insert is a
   duplicate and fails.
 
+### Sharing capacity
+
+When there isn't room for everything, a scheduler has to decide who
+waits. **Pools** are named limits shared across DAGs (Airflow's pools,
+sewers' `pool:`); within a pool, **priority** decides the order. Strict
+priority is simple but can **starve** low-priority work forever, which
+is why cluster schedulers use *aging* or *fair sharing* (each tenant
+gets a share, as in YARN's fair scheduler or Kubernetes' API priority
+and fairness), and sometimes **preemption** (stopping low-priority work
+to make room). Enforcing a limit across several schedulers needs one
+place that decides atomically: sewers claims slots in the store, locking
+the pool's row (`claim_pool_slots`, `docs/design/pools.md`).
+
 ## 8. Where tasks run
 
 - **In-process** (a function call): fastest, no isolation.
@@ -440,12 +453,18 @@ it, "who may press which button" matters as much as scheduling.
 - **Partition**: an independently computed slice of an asset.
 - **Policy**: the rules an authorisation engine evaluates.
 - **Pool**: a named concurrency limit shared across DAGs.
+- **Preemption**: stopping running work to make room for more urgent work.
 - **Principal**: who a request acts as (a user, a service, an admin).
+- **Priority / fair share**: who goes first when capacity is short; strict
+  priority can starve low-priority work, fair sharing gives each tenant a
+  share.
 - **Run / DAG run**: one execution of a DAG.
 - **Sensor**: a task that waits for something external (a file, a
   partition). Event-driven triggers are replacing polling sensors.
 - **SLA / freshness**: how late or how old data may be.
 - **Task instance**: one task in one run.
+- **Starvation**: work that never gets to run because other work always
+  goes first.
 - **Topological order**: an order in which every task comes after its
   dependencies.
 - **Trigger rule**: when a task may run given its upstreams' outcomes.

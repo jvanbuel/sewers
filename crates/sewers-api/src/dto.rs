@@ -816,3 +816,42 @@ impl From<Policy> for sewers_core::PolicyRule {
         }
     }
 }
+
+/// A pool: a shared limit on how many of its tasks run at once.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct PoolInfo {
+    pub name: String,
+    pub slots: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Slots held by tasks granted one.
+    pub running: u32,
+    /// Tasks waiting for a slot.
+    pub waiting: u32,
+}
+
+impl From<sewers_core::PoolStatus> for PoolInfo {
+    fn from(p: sewers_core::PoolStatus) -> Self {
+        Self {
+            name: p.pool.name,
+            slots: p.pool.slots,
+            description: p.pool.description,
+            running: p.running,
+            waiting: p.waiting,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct PoolList {
+    pub pools: Vec<PoolInfo>,
+}
+
+/// A pool's settings, to create or change it.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct PoolSettings {
+    /// Tasks of the pool running at once; 0 holds them all back.
+    pub slots: u32,
+    #[serde(default)]
+    pub description: Option<String>,
+}

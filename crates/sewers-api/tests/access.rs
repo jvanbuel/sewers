@@ -448,3 +448,81 @@ async fn users_see_only_the_assets_they_may_read() {
     let (status, _) = api.get("carol", "/api/v1/assets/lake%2Fteam_b%2Ffx").await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn pools_are_read_by_everyone_and_managed_by_admins() {
+    let api = Api::new().await;
+    let put = |token: &'static str, name: &'static str, body: Value| {
+        let api = &api;
+        async move {
+            api.call(
+                token,
+                Method::PUT,
+                &format!("/api/v1/pools/{name}"),
+                Some(body),
+            )
+            .await
+        }
+    };
+    let (status, pool) = put(
+        ROOT,
+        "warehouse",
+        json!({"slots": 4, "description": "the DW"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{pool}");
+    assert_eq!(
+        pool,
+        json!({"name": "warehouse", "slots": 4, "description": "the DW", "running": 0, "waiting": 0})
+    );
+    // Resizing keeps the pool.
+    assert_eq!(
+        put(ROOT, "warehouse", json!({"slots": 6})).await.0,
+        StatusCode::OK
+    );
+
+    for reader in ["alice", "bob", ROOT] {
+        let (status, list) = api.get(reader, "/api/v1/pools").await;
+        assert_eq!(status, StatusCode::OK, "{reader}: {list}");
+        assert_eq!(names(&list, "pools", "name"), ["warehouse"]);
+        assert_eq!(list["pools"][0]["slots"], 6);
+    }
+    // A role limited to some DAGs doesn't see the shared pools.
+    assert_eq!(
+        api.get("carol", "/api/v1/pools").await.0,
+        StatusCode::FORBIDDEN
+    );
+    // Only admins change them.
+    for user in ["alice", "bob"] {
+        assert_eq!(
+            put(user, "api", json!({"slots": 1})).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            api.call(user, Method::DELETE, "/api/v1/pools/warehouse", None)
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    assert_eq!(
+        put(ROOT, "no%20spaces", json!({"slots": 1})).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert!(
+        put(ROOT, "neg", json!({"slots": -1}))
+            .await
+            .0
+            .is_client_error()
+    );
+
+    let delete = api
+        .call(ROOT, Method::DELETE, "/api/v1/pools/warehouse", None)
+        .await;
+    assert_eq!(delete.0, StatusCode::NO_CONTENT);
+    let again = api
+        .call(ROOT, Method::DELETE, "/api/v1/pools/warehouse", None)
+        .await;
+    assert_eq!(again.0, StatusCode::NOT_FOUND);
+    assert!(api.store.pools().await.unwrap().is_empty());
+}

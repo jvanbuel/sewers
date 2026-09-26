@@ -972,6 +972,136 @@
         }
       }
     },
+    "/api/v1/pools": {
+      "get": {
+        "tags": [
+          "pools"
+        ],
+        "summary": "Pools, by name, with their use.",
+        "operationId": "list_pools",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PoolList"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/pools/{name}": {
+      "put": {
+        "tags": [
+          "pools"
+        ],
+        "summary": "Create a pool, or change its size or description.",
+        "operationId": "set_pool",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "Pool name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PoolSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PoolInfo"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "An invalid name",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "pools"
+        ],
+        "summary": "Delete a pool. Its tasks that hold slots finish; waiting ones fail\nwhen they ask again.",
+        "operationId": "delete_pool",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "Pool name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/runs": {
       "get": {
         "tags": [
@@ -2601,6 +2731,79 @@
           }
         }
       },
+      "PoolInfo": {
+        "type": "object",
+        "description": "A pool: a shared limit on how many of its tasks run at once.",
+        "required": [
+          "name",
+          "slots",
+          "running",
+          "waiting"
+        ],
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "running": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Slots held by tasks granted one.",
+            "minimum": 0
+          },
+          "slots": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "waiting": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Tasks waiting for a slot.",
+            "minimum": 0
+          }
+        }
+      },
+      "PoolList": {
+        "type": "object",
+        "required": [
+          "pools"
+        ],
+        "properties": {
+          "pools": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PoolInfo"
+            }
+          }
+        }
+      },
+      "PoolSettings": {
+        "type": "object",
+        "description": "A pool's settings, to create or change it.",
+        "required": [
+          "slots"
+        ],
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "slots": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Tasks of the pool running at once; 0 holds them all back.",
+            "minimum": 0
+          }
+        }
+      },
       "Problem": {
         "type": "object",
         "description": "An RFC 9457 problem document.",
@@ -2941,6 +3144,10 @@
     {
       "name": "access",
       "description": "Users and access policies"
+    },
+    {
+      "name": "pools",
+      "description": "Shared limits on running tasks"
     }
   ]
 }

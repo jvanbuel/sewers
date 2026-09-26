@@ -5,16 +5,17 @@
 //! applies the event to the task state machine, persists the transition, and
 //! then re-evaluates which tasks became ready.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
 use sewers_core::{
-    AttemptRef, Dag, Fence, LogStore, MetadataStore, NewMaterialization, NewRun, Partition,
-    Readiness, RunCommand, RunRecord, RunState, RunTrigger, RunnerRegistry, StoreError,
-    TaskContext, TaskInstance, TaskOutcome, TaskState, UpstreamCounts,
+    AttemptRef, ChangeCursor, ChangeKind, Dag, Fence, LogStore, MetadataStore, NewMaterialization,
+    NewRun, Partition, Readiness, RunCommand, RunRecord, RunState, RunTrigger, RunnerRegistry,
+    SlotGrant, SlotRequest, StoreError, TaskContext, TaskInstance, TaskOutcome, TaskState,
+    UpstreamCounts,
 };
 use tokio::sync::mpsc;
 
@@ -485,6 +486,11 @@ struct RunDriver<S> {
     candidates: Vec<usize>,
     /// Queued tasks waiting for a slot.
     ready: VecDeque<usize>,
+    /// Queued tasks granted a slot of their pool, not started yet.
+    granted: HashSet<usize>,
+    /// The change feed position before the last pool claim: a slot freed
+    /// after it wakes the run.
+    pool_cursor: Option<ChangeCursor>,
     /// Tasks marked running in the current pass; dispatched after the commit.
     to_dispatch: Vec<(usize, TaskContext)>,
     unfinished: usize,
@@ -549,6 +555,8 @@ impl<S: MetadataStore> RunDriver<S> {
             dirty: HashMap::new(),
             candidates: Vec::new(),
             ready: VecDeque::new(),
+            granted: HashSet::new(),
+            pool_cursor: None,
             to_dispatch: Vec::new(),
             unfinished,
             running: 0,
@@ -604,6 +612,7 @@ impl<S: MetadataStore> RunDriver<S> {
         renew.tick().await; // The first tick is immediate; the lease is fresh.
         loop {
             self.promote()?;
+            self.claim_slots().await?;
             self.start_ready()?;
             self.flush().await?;
             self.dispatch();
@@ -611,10 +620,15 @@ impl<S: MetadataStore> RunDriver<S> {
             if self.unfinished == 0 {
                 return self.finalize().await;
             }
-            if self.running == 0 && self.retries_pending == 0 {
+            let waiting = self.waiting_pools();
+            if self.running == 0 && self.retries_pending == 0 && waiting.is_empty() {
                 // Unreachable for a validated DAG; guards against hanging forever.
                 return Err(SchedulerError::Stalled(self.run_id.clone()));
             }
+            // Tasks waiting for a pool slot follow the change feed, so a
+            // slot freed by any run of any scheduler wakes them.
+            let pool_freed =
+                pool_freed(self.sched.store.clone(), self.pool_cursor, waiting.clone());
 
             // Sleep until something happens, then take everything that has
             // arrived so one commit covers the whole burst.
@@ -632,6 +646,13 @@ impl<S: MetadataStore> RunDriver<S> {
                 nudge = next_nudge(&mut nudges) => match nudge {
                     Some(()) => self.apply_commands().await?,
                     None => nudges = None,
+                },
+                freed = pool_freed, if !waiting.is_empty() => match freed {
+                    Ok(cursor) => self.pool_cursor = cursor,
+                    Err(e) => {
+                        tracing::warn!(run = %self.run_id, "cannot follow the change feed for pool slots: {e}");
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
                 },
             }
         }
@@ -789,17 +810,114 @@ impl<S: MetadataStore> RunDriver<S> {
         Ok(())
     }
 
-    /// Starts queued tasks while concurrency slots are free.
+    /// The task's pool, if it has one.
+    fn pool_of(&self, pos: usize) -> Option<&str> {
+        let spec = self.dag.spec();
+        spec.tasks[pos].effective_pool(&spec.defaults)
+    }
+
+    /// Queued tasks that need a pool slot they don't have yet, in line
+    /// order.
+    fn needing_slots(&self) -> Vec<usize> {
+        let mut seen = HashSet::new();
+        self.ready
+            .iter()
+            .copied()
+            .filter(|&pos| {
+                self.instances[pos].state == TaskState::Queued
+                    && self.pool_of(pos).is_some()
+                    && !self.granted.contains(&pos)
+                    && seen.insert(pos)
+            })
+            .collect()
+    }
+
+    /// The pools tasks of this run are waiting for.
+    fn waiting_pools(&self) -> BTreeSet<String> {
+        self.needing_slots()
+            .into_iter()
+            .filter_map(|pos| self.pool_of(pos).map(str::to_owned))
+            .collect()
+    }
+
+    /// Asks the store for pool slots for queued tasks, as many as the run
+    /// could start now (a slot it can't use would sit idle while other
+    /// runs wait). A task whose pool doesn't exist fails.
+    async fn claim_slots(&mut self) -> Result<(), SchedulerError> {
+        let room = self
+            .dag
+            .spec()
+            .max_active_tasks
+            .saturating_sub(self.running + self.granted.len());
+        let asks: Vec<usize> = self.needing_slots().into_iter().take(room).collect();
+        if asks.is_empty() {
+            return Ok(());
+        }
+        // The store only grants slots to tasks it knows are queued.
+        if asks.iter().any(|pos| self.dirty.contains_key(pos)) {
+            self.flush().await?;
+        }
+        // Read before claiming, so a slot freed after the claim wakes us.
+        self.pool_cursor = self.sched.store.change_head().await?;
+        let spec = self.dag.spec();
+        let requests = asks
+            .iter()
+            .map(|&pos| SlotRequest {
+                task_id: spec.tasks[pos].id.clone(),
+                pool: self.pool_of(pos).expect("only pooled tasks ask").to_owned(),
+                priority: spec.tasks[pos].effective_priority(spec),
+            })
+            .collect();
+        let grants = self
+            .sched
+            .store
+            .claim_pool_slots(&self.run_id, Some(&self.fence), requests)
+            .await
+            .map_err(|e| self.fenced_error(e))?;
+        let now = Utc::now();
+        for pos in asks {
+            match grants.get(self.id(pos)) {
+                Some(SlotGrant::Granted) => {
+                    self.granted.insert(pos);
+                }
+                Some(SlotGrant::NoSuchPool) => {
+                    let reason = format!(
+                        "pool `{}` doesn't exist (create it with `sewers pool set`)",
+                        self.pool_of(pos).unwrap_or_default()
+                    );
+                    tracing::error!(run = %self.run_id, task = %self.id(pos), %reason, "task failed");
+                    self.transition(pos, TaskState::Failed, |ti| {
+                        ti.ended_at = Some(now);
+                        ti.last_error = Some(reason);
+                    })?;
+                }
+                Some(SlotGrant::Waiting) | None => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Starts queued tasks while concurrency slots are free, skipping
+    /// (and keeping in line) pooled tasks without a pool slot.
     fn start_ready(&mut self) -> Result<(), SchedulerError> {
         let max_active = self.dag.spec().max_active_tasks;
+        let mut held_back = Vec::new();
         while self.running < max_active {
             let Some(pos) = self.ready.pop_front() else {
                 break;
             };
             self.stats.tasks_examined += 1;
-            if self.instances[pos].state == TaskState::Queued {
-                self.start(pos)?;
+            if self.instances[pos].state != TaskState::Queued {
+                continue;
             }
+            if self.pool_of(pos).is_some() && !self.granted.remove(&pos) {
+                held_back.push(pos);
+                continue;
+            }
+            self.start(pos)?;
+        }
+        for pos in held_back.into_iter().rev() {
+            self.ready.push_front(pos);
         }
         Ok(())
     }
@@ -986,6 +1104,10 @@ impl<S: MetadataStore> RunDriver<S> {
         self.dirty.entry(pos).or_insert(from);
         ti.state = to;
         update(ti);
+        if to != TaskState::Running {
+            // The commit gives the slot back.
+            self.granted.remove(&pos);
+        }
 
         if to == TaskState::Queued {
             self.ready.push_back(pos);
@@ -998,5 +1120,28 @@ impl<S: MetadataStore> RunDriver<S> {
             }
         }
         Ok(())
+    }
+}
+
+/// Resolves once a change frees a slot of one of `pools` (or changes its
+/// line), with the feed position after it.
+async fn pool_freed<S: MetadataStore>(
+    store: S,
+    mut cursor: Option<ChangeCursor>,
+    pools: BTreeSet<String>,
+) -> Result<Option<ChangeCursor>, StoreError> {
+    loop {
+        store.wait_for_changes(cursor.as_ref()).await?;
+        loop {
+            let changes = store.changes_since(cursor.as_ref(), 500).await?;
+            let Some(last) = changes.last() else { break };
+            cursor = Some(last.cursor);
+            let relevant = changes.iter().any(
+                |c| matches!(&c.kind, ChangeKind::PoolChanged { pool } if pools.contains(pool)),
+            );
+            if relevant {
+                return Ok(cursor);
+            }
+        }
     }
 }

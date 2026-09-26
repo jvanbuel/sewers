@@ -19,6 +19,7 @@
 		<nav>
 			<a href="/">DAGs</a>
 			<a href="/runs">Runs</a>
+			<a href="/assets">Assets</a>
 			<a href="/api/v1/docs" rel="external">API</a>
 		</nav>
 		<button class="link" onclick={logout}>Log out</button>

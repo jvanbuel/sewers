@@ -9,6 +9,9 @@ const bin = process.env.SEWERS_BIN ?? resolve('../target/debug/sewers');
 const port = Number(process.env.E2E_PORT ?? 18090);
 const data = mkdtempSync(join(tmpdir(), 'sewers-e2e-'));
 export const TOKEN = 'e2e-token';
+const dags = ['demo', 'fixable', 'slow', 'orders', 'revenue']
+	.map((d) => `e2e/dags/${d}.yaml`)
+	.join(' ');
 
 export default defineConfig({
 	testDir: 'e2e',
@@ -22,7 +25,7 @@ export default defineConfig({
 			: undefined
 	},
 	webServer: {
-		command: `${bin} serve e2e/dags/demo.yaml --listen 127.0.0.1:${port} --insecure-cookies`,
+		command: `${bin} serve ${dags} --listen 127.0.0.1:${port} --insecure-cookies`,
 		url: `http://127.0.0.1:${port}/api/v1/health`,
 		env: {
 			SEWERS_API_TOKEN: TOKEN,

@@ -2,6 +2,7 @@
 	import { page } from '$app/state';
 	import { api, live } from '$lib/app.svelte';
 	import type { DagDetail, Graph, Grid } from '$lib/api';
+	import DagActions from '$lib/components/DagActions.svelte';
 	import GraphView from '$lib/components/GraphView.svelte';
 	import GridView from '$lib/components/GridView.svelte';
 	import { applyToGrid } from '$lib/live';
@@ -55,7 +56,16 @@
 		{dag.tasks.length} tasks, at most {dag.max_active_runs} active run{dag.max_active_runs === 1
 			? ''
 			: 's'}.
+		{#if dag.partitions}Partitioned {dag.partitions}.{/if}
+		{#if dag.inputs.length}
+			Runs when
+			{#each dag.inputs as key, i (key)}{i ? ', ' : ''}<a href="/assets/{encodeURIComponent(key)}"
+					>{key}</a
+				>{/each}
+			{dag.inputs.length === 1 ? 'is' : 'are'} materialized.
+		{/if}
 	</p>
+	<DagActions {dag} actions={api} onChange={() => load(name)} />
 	<div class="tabs" role="tablist">
 		<button role="tab" aria-selected={tab === 'grid'} onclick={() => (tab = 'grid')}>Grid</button>
 		<button role="tab" aria-selected={tab === 'graph'} onclick={() => (tab = 'graph')}>Graph</button>

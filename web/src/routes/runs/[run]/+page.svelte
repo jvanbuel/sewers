@@ -5,6 +5,8 @@
 	import type { Graph, Run, TaskRun } from '$lib/api';
 	import GraphView from '$lib/components/GraphView.svelte';
 	import LogView from '$lib/components/LogView.svelte';
+	import RunActions from '$lib/components/RunActions.svelte';
+	import TaskActions from '$lib/components/TaskActions.svelte';
 	import StateBadge from '$lib/components/StateBadge.svelte';
 	import TaskList from '$lib/components/TaskList.svelte';
 	import { duration } from '$lib/format';
@@ -50,7 +52,8 @@
 {#if error}
 	<p class="error" role="alert">{error}</p>
 {:else if run}
-	<h1>{run.run_id} <StateBadge state={run.state} /></h1>
+	<h1>{run.run_id} <span class="run-state"><StateBadge state={run.state} /></span></h1>
+	<RunActions {run} cancel={api.cancel} onChange={() => load(runId)} />
 	<p class="small muted">
 		<a href="/dags/{encodeURIComponent(run.dag)}">{run.dag}</a> · for
 		{new Date(run.logical_time).toLocaleString()} · {run.trigger}
@@ -61,6 +64,7 @@
 	<h2>Tasks</h2>
 	<TaskList {tasks} {selected} onSelect={select} />
 	{#if task}
+		<TaskActions {run} {task} actions={api} onChange={() => load(runId)} />
 		<h2>
 			Log of {task.task_id}
 			{#if task.try_number > 1}

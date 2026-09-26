@@ -1,0 +1,5 @@
+name: slow
+description: Takes a minute, to be cancelled.
+tasks:
+  - id: wait
+    run: { type: process, command: [sleep, "60"] }

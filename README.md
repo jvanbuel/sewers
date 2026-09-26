@@ -40,7 +40,9 @@ curl -H "Authorization: Bearer pick-a-secret" localhost:8080/api/v1/runs
 
 Open <http://localhost:8080> and log in with the token: a list of DAGs, a
 grid of recent runs by task that fills in live, the task graph, and each
-attempt's log. Interactive API docs are at
+attempt's log. From there you can pause a DAG, trigger or backfill runs,
+cancel a run, and clear or mark tasks of a finished one; asset pages show
+each partition as missing, materialized or stale. Interactive API docs are at
 <http://localhost:8080/api/v1/docs>. To try
 several schedulers on PostgreSQL with a separate API process (still no
 cloud storage: logs go to a shared volume), use
@@ -337,8 +339,20 @@ controls log verbosity.
 
 The API (OpenAPI 3.1, interactive docs at `/api/v1/docs`, spec at
 `/api/v1/openapi.json` and committed as `crates/sewers-api/openapi.json`)
-reads DAGs, runs and task instances, and streams changes as Server-Sent
-Events at `/api/v1/events`. Serve it next to the scheduler, or on its own:
+reads DAGs, runs, task instances and assets, streams changes as
+Server-Sent Events at `/api/v1/events`, and takes actions:
+
+| Action | Endpoint |
+| --- | --- |
+| Pause / unpause | `PATCH /api/v1/dags/{dag}` `{"paused": true}` |
+| Trigger a run | `POST /api/v1/dags/{dag}/runs` `{"partition": "2026-09-23"}` (queued; a scheduler starts it) |
+| Backfill | `POST /api/v1/dags/{dag}/backfills` `{"from": …, "to": …, "missing_only": true}` |
+| Cancel | `POST /api/v1/runs/{run}/cancel` |
+| Clear a task (and downstream) | `POST /api/v1/runs/{run}/tasks/{task}/clear` `{"downstream": true}` (finished runs) |
+| Mark a task | `POST /api/v1/runs/{run}/tasks/{task}/mark` `{"state": "success"}` (finished runs) |
+| Report an external materialization | `POST /api/v1/assets/{key}/materializations` |
+
+Serve it next to the scheduler, or on its own:
 
 ```sh
 SEWERS_API_TOKEN=… sewers serve dags/*.yaml --listen 127.0.0.1:8080
@@ -447,10 +461,11 @@ to `run()` for each attempt. A store implementation should pass
 ## Not yet implemented
 
 - Catch-up of missed *cron* ticks (partitioned DAGs have `catchup`).
-- Write endpoints in the API and actions in the UI (triggering, pausing,
-  clearing, cancelling, backfilling: the store supports them), and asset
-  pages; see `docs/design/api-assets-ui.md`. Reporting external
-  materializations is the one write endpoint so far.
+- Clearing or marking tasks of a run that is still running (only finished
+  runs, for now), and a record of each backfill (its runs are tagged with
+  its id).
+- Roles: every caller with the token may do everything (phase 8 adds RBAC
+  with casbin-rs; see `docs/design/api-assets-ui.md`).
 - Killing task processes that escape their process group (`setsid`) on a
   *timeout*; on scheduler death the service's control group or container
   covers them (see "No orphaned task processes").

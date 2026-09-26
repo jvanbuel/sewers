@@ -1,0 +1,12 @@
+name: fixable
+description: Fails the first attempt of each run; clearing it succeeds.
+defaults:
+  retry_delay_secs: 0
+tasks:
+  - id: fix
+    run:
+      type: process
+      command: [sh, -c, 'm="${TMPDIR:-/tmp}/sewers-e2e-$SEWERS_RUN_ID"; if [ -f "$m" ]; then echo fixed; else touch "$m"; echo broken; exit 1; fi']
+  - id: after
+    depends_on: [fix]
+    run: { type: process, command: [sh, -c, "echo after"] }

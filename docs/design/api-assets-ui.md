@@ -1,7 +1,7 @@
 # Proposal: REST API, partitioned assets and a web UI
 
-Status: **phases 1–6 implemented** (see the "as implemented" sections at
-the end); phases 7–8 proposed. Written against `main` at `3c94a0a`.
+Status: **phases 1–7 implemented** (see the "as implemented" sections at
+the end); phase 8 proposed. Written against `main` at `3c94a0a`.
 
 Decisions already taken:
 
@@ -686,4 +686,33 @@ daemon) and the CLI/API commit after them. Differences from the proposal:
   write action the authorizer sees.
 - **CLI**: `serve` loads `assets:` files; `assets`, `asset <key>`,
   `materialize <key>`; `validate` handles asset files and asset schedules.
+
+## Phase 7 as implemented
+
+Commits `07b2cae` (shared operations moved to core), `7f58bdf` (write API)
+and the UI commit after them. Differences from the proposal:
+
+- **Shared operations live in `sewers_core::ops`** (backfill, partition
+  status, queuing manual runs), so the API can use them and still depend
+  on core only. The API reaches them through `DynStore`.
+- **Clear and mark need a finished run** (409 otherwise). Clearing tasks of
+  a running run would need a `ClearTasks` command applied by the driver;
+  cancel is the only command so far.
+- **No backfill records** (`GET /backfills/{id}`): a backfill answers with
+  the runs it queued and what it skipped, and its runs carry its id in
+  their trigger.
+- **Triggered runs are queued**, never started by the API: a scheduler
+  picks them up from the change feed, subject to `max_active_runs` and
+  pausing.
+- **Asset partitions default to the 30 partitions up to the current one**
+  (every static partition), at most 1000 per request.
+- **UI**: a `Confirm` component (asks inline, shows the server's refusal)
+  backs every action; the DAG page has pause, trigger (asking for a
+  partition when needed) and backfill; the run page cancel, and clear or
+  mark for the selected task; `/assets` and `/assets/{key}` show producers,
+  consumers, a partition status strip and the materialization history,
+  refreshed from `materialized` events. Lineage graphs are left for later.
+- **Tests**: this time the Playwright flows (trigger then clear, cancel,
+  pause, backfill feeding an asset-triggered DAG) were written before the
+  pages and failed against them first; the components have Vitest tests.
 

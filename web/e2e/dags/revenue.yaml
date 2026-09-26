@@ -1,0 +1,9 @@
+name: revenue
+description: Runs for a day when lake/orders has it.
+partitions: { daily: { start: 2026-01-01 } }
+schedule: { assets: [lake/orders] }
+max_active_runs: 3
+tasks:
+  - id: compute
+    outputs: [marts/revenue]
+    run: { type: process, command: [sh, -c, 'echo "revenue for $SEWERS_PARTITION"'] }

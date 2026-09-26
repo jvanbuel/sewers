@@ -1,188 +1,492 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
-import { describe, expect, it, vi } from 'vitest';
-import { ApiError, type DagSummary, type Grid, type Run, type TaskRun } from '../api';
-import DagList from './DagList.svelte';
-import GraphView from './GraphView.svelte';
-import GridView from './GridView.svelte';
-import LogView from './LogView.svelte';
-import Login from './Login.svelte';
-import TaskList from './TaskList.svelte';
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/svelte";
+import { describe, expect, it, vi } from "vitest";
+import {
+  ApiError,
+  type DagDetail,
+  type DagSummary,
+  type Grid,
+  type Run,
+  type TaskRun,
+} from "../api";
+import DagList from "./DagList.svelte";
+import GraphView from "./GraphView.svelte";
+import GridView from "./GridView.svelte";
+import LogView from "./LogView.svelte";
+import Login from "./Login.svelte";
+import TaskList from "./TaskList.svelte";
+import AssetList from "./AssetList.svelte";
+import Confirm from "./Confirm.svelte";
+import DagActions from "./DagActions.svelte";
+import PartitionStrip from "./PartitionStrip.svelte";
+import RunActions from "./RunActions.svelte";
+import TaskActions from "./TaskActions.svelte";
 
-const run = (id: string, state: Run['state']): Run => ({
-	run_id: id,
-	dag: 'etl',
-	dag_hash: 'h',
-	state,
-	trigger: 'schedule',
-	logical_time: '2026-09-25T03:00:00Z',
-	created_at: '2026-09-25T03:00:00Z',
-	started_at: '2026-09-25T03:00:01Z',
-	ended_at: state === 'running' ? null : '2026-09-25T03:00:42Z'
+const run = (id: string, state: Run["state"]): Run => ({
+  run_id: id,
+  dag: "etl",
+  dag_hash: "h",
+  state,
+  trigger: "schedule",
+  logical_time: "2026-09-25T03:00:00Z",
+  created_at: "2026-09-25T03:00:00Z",
+  started_at: "2026-09-25T03:00:01Z",
+  ended_at: state === "running" ? null : "2026-09-25T03:00:42Z",
 });
 
-describe('Login', () => {
-	it('exchanges the token for a session', async () => {
-		const login = vi.fn(async () => undefined);
-		const onLogin = vi.fn();
-		render(Login, { login, onLogin });
-		await fireEvent.input(screen.getByLabelText(/token/i), { target: { value: 's3cret' } });
-		await fireEvent.click(screen.getByRole('button', { name: /log in/i }));
-		await waitFor(() => expect(onLogin).toHaveBeenCalled());
-		expect(login).toHaveBeenCalledWith('s3cret');
-	});
+describe("Login", () => {
+  it("exchanges the token for a session", async () => {
+    const login = vi.fn(async () => undefined);
+    const onLogin = vi.fn();
+    render(Login, { login, onLogin });
+    await fireEvent.input(screen.getByLabelText(/token/i), {
+      target: { value: "s3cret" },
+    });
+    await fireEvent.click(screen.getByRole("button", { name: /log in/i }));
+    await waitFor(() => expect(onLogin).toHaveBeenCalled());
+    expect(login).toHaveBeenCalledWith("s3cret");
+  });
 
-	it('says when the token is wrong', async () => {
-		const login = vi.fn(async () => {
-			throw new ApiError(401, 'wrong token');
-		});
-		const onLogin = vi.fn();
-		render(Login, { login, onLogin });
-		await fireEvent.input(screen.getByLabelText(/token/i), { target: { value: 'nope' } });
-		await fireEvent.click(screen.getByRole('button', { name: /log in/i }));
-		expect(await screen.findByRole('alert')).toHaveTextContent('wrong token');
-		expect(onLogin).not.toHaveBeenCalled();
-	});
+  it("says when the token is wrong", async () => {
+    const login = vi.fn(async () => {
+      throw new ApiError(401, "wrong token");
+    });
+    const onLogin = vi.fn();
+    render(Login, { login, onLogin });
+    await fireEvent.input(screen.getByLabelText(/token/i), {
+      target: { value: "nope" },
+    });
+    await fireEvent.click(screen.getByRole("button", { name: /log in/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("wrong token");
+    expect(onLogin).not.toHaveBeenCalled();
+  });
 });
 
-describe('DagList', () => {
-	const dags: DagSummary[] = [
-		{
-			name: 'etl',
-			description: 'Nightly load',
-			schedule: '0 3 * * *',
-			paused: false,
-			max_active_runs: 1,
-			task_count: 4,
-			registered_by: 's1',
-			registered_at: '2026-09-25T00:00:00Z',
-			last_seen_at: '2026-09-25T00:00:00Z',
-			next_fire: '2026-09-26T03:00:00Z',
-			latest_run: run('etl__1', 'failed')
-		},
-		{
-			name: 'adhoc',
-			paused: true,
-			max_active_runs: 1,
-			task_count: 1,
-			registered_by: 's1',
-			registered_at: '2026-09-25T00:00:00Z',
-			last_seen_at: '2026-09-25T00:00:00Z'
-		}
-	];
+describe("DagList", () => {
+  const dags: DagSummary[] = [
+    {
+      name: "etl",
+      description: "Nightly load",
+      schedule: "0 3 * * *",
+      paused: false,
+      max_active_runs: 1,
+      task_count: 4,
+      registered_by: "s1",
+      registered_at: "2026-09-25T00:00:00Z",
+      last_seen_at: "2026-09-25T00:00:00Z",
+      next_fire: "2026-09-26T03:00:00Z",
+      latest_run: run("etl__1", "failed"),
+    },
+    {
+      name: "adhoc",
+      paused: true,
+      max_active_runs: 1,
+      task_count: 1,
+      registered_by: "s1",
+      registered_at: "2026-09-25T00:00:00Z",
+      last_seen_at: "2026-09-25T00:00:00Z",
+    },
+  ];
 
-	it('links each DAG and shows its schedule and latest run', () => {
-		render(DagList, { dags });
-		expect(screen.getByRole('link', { name: 'etl' })).toHaveAttribute('href', '/dags/etl');
-		expect(screen.getByText('0 3 * * *')).toBeInTheDocument();
-		expect(screen.getByText('Nightly load')).toBeInTheDocument();
-		expect(screen.getByText('failed')).toBeInTheDocument();
-		expect(screen.getByText('paused')).toBeInTheDocument();
-	});
+  it("links each DAG and shows its schedule and latest run", () => {
+    render(DagList, { dags });
+    expect(screen.getByRole("link", { name: "etl" })).toHaveAttribute(
+      "href",
+      "/dags/etl",
+    );
+    expect(screen.getByText("0 3 * * *")).toBeInTheDocument();
+    expect(screen.getByText("Nightly load")).toBeInTheDocument();
+    expect(screen.getByText("failed")).toBeInTheDocument();
+    expect(screen.getByText("paused")).toBeInTheDocument();
+  });
 
-	it('says when there is nothing yet', () => {
-		render(DagList, { dags: [] });
-		expect(screen.getByText(/no dags/i)).toBeInTheDocument();
-	});
+  it("says when there is nothing yet", () => {
+    render(DagList, { dags: [] });
+    expect(screen.getByText(/no dags/i)).toBeInTheDocument();
+  });
 });
 
-describe('GridView', () => {
-	const grid: Grid = {
-		tasks: ['extract', 'load'],
-		runs: [
-			{
-				run: run('etl__2', 'running'),
-				tasks: {
-					extract: { state: 'success', try_number: 1 },
-					load: { state: 'running', try_number: 2 }
-				}
-			},
-			{
-				run: run('etl__1', 'failed'),
-				tasks: {
-					extract: { state: 'failed', try_number: 3 },
-					load: { state: 'upstream_failed', try_number: 0 }
-				}
-			}
-		]
-	};
+describe("GridView", () => {
+  const grid: Grid = {
+    tasks: ["extract", "load"],
+    runs: [
+      {
+        run: run("etl__2", "running"),
+        tasks: {
+          extract: { state: "success", try_number: 1 },
+          load: { state: "running", try_number: 2 },
+        },
+      },
+      {
+        run: run("etl__1", "failed"),
+        tasks: {
+          extract: { state: "failed", try_number: 3 },
+          load: { state: "upstream_failed", try_number: 0 },
+        },
+      },
+    ],
+  };
 
-	it('shows tasks by run, each cell linking to its run', () => {
-		render(GridView, { grid });
-		const rows = screen.getAllByRole('row');
-		expect(rows[1]).toHaveTextContent('extract');
-		expect(rows[2]).toHaveTextContent('load');
-		const cell = screen.getByTitle('load in etl__2: running (attempt 2)');
-		expect(cell.closest('a')).toHaveAttribute('href', '/runs/etl__2?task=load');
-		expect(screen.getByTitle('load in etl__1: upstream failed')).toBeInTheDocument();
-	});
+  it("shows tasks by run, each cell linking to its run", () => {
+    render(GridView, { grid });
+    const rows = screen.getAllByRole("row");
+    expect(rows[1]).toHaveTextContent("extract");
+    expect(rows[2]).toHaveTextContent("load");
+    const cell = screen.getByTitle("load in etl__2: running (attempt 2)");
+    expect(cell.closest("a")).toHaveAttribute("href", "/runs/etl__2?task=load");
+    expect(
+      screen.getByTitle("load in etl__1: upstream failed"),
+    ).toBeInTheDocument();
+  });
 });
 
-describe('GraphView', () => {
-	it('draws a node per task, coloured by its state', () => {
-		const { container } = render(GraphView, {
-			graph: {
-				nodes: [
-					{ id: 'a', runner: 'process' },
-					{ id: 'b', runner: 'wasm' }
-				],
-				edges: [{ from: 'a', to: 'b' }]
-			},
-			states: { a: 'success', b: 'running' }
-		});
-		const nodes = container.querySelectorAll('[data-task]');
-		expect(nodes).toHaveLength(2);
-		expect(container.querySelector('[data-task="a"]')).toHaveAttribute('data-state', 'success');
-		expect(container.querySelector('[data-task="b"]')).toHaveAttribute('data-state', 'running');
-		expect(container.querySelectorAll('path[data-edge]')).toHaveLength(1);
-	});
+describe("GraphView", () => {
+  it("draws a node per task, coloured by its state", () => {
+    const { container } = render(GraphView, {
+      graph: {
+        nodes: [
+          { id: "a", runner: "process" },
+          { id: "b", runner: "wasm" },
+        ],
+        edges: [{ from: "a", to: "b" }],
+      },
+      states: { a: "success", b: "running" },
+    });
+    const nodes = container.querySelectorAll("[data-task]");
+    expect(nodes).toHaveLength(2);
+    expect(container.querySelector('[data-task="a"]')).toHaveAttribute(
+      "data-state",
+      "success",
+    );
+    expect(container.querySelector('[data-task="b"]')).toHaveAttribute(
+      "data-state",
+      "running",
+    );
+    expect(container.querySelectorAll("path[data-edge]")).toHaveLength(1);
+  });
 });
 
-describe('TaskList', () => {
-	const tasks: TaskRun[] = [
-		{
-			task_id: 'extract',
-			state: 'failed',
-			try_number: 2,
-			started_at: '2026-09-25T03:00:00Z',
-			ended_at: '2026-09-25T03:00:05Z',
-			last_error: 'exit status 1'
-		},
-		{ task_id: 'load', state: 'upstream_failed', try_number: 0 }
-	];
+describe("TaskList", () => {
+  const tasks: TaskRun[] = [
+    {
+      task_id: "extract",
+      state: "failed",
+      try_number: 2,
+      started_at: "2026-09-25T03:00:00Z",
+      ended_at: "2026-09-25T03:00:05Z",
+      last_error: "exit status 1",
+    },
+    { task_id: "load", state: "upstream_failed", try_number: 0 },
+  ];
 
-	it('shows each task with its attempts and error', async () => {
-		const onSelect = vi.fn();
-		render(TaskList, { tasks, selected: null, onSelect });
-		expect(screen.getByText('exit status 1')).toBeInTheDocument();
-		expect(screen.getByText('5s')).toBeInTheDocument();
-		expect(screen.getByText('upstream failed')).toBeInTheDocument();
-		await fireEvent.click(screen.getByRole('button', { name: 'extract' }));
-		expect(onSelect).toHaveBeenCalledWith('extract');
-	});
+  it("shows each task with its attempts and error", async () => {
+    const onSelect = vi.fn();
+    render(TaskList, { tasks, selected: null, onSelect });
+    expect(screen.getByText("exit status 1")).toBeInTheDocument();
+    expect(screen.getByText("5s")).toBeInTheDocument();
+    expect(screen.getByText("upstream failed")).toBeInTheDocument();
+    await fireEvent.click(screen.getByRole("button", { name: "extract" }));
+    expect(onSelect).toHaveBeenCalledWith("extract");
+  });
 });
 
-describe('LogView', () => {
-	it('reads the log piece by piece until it is complete', async () => {
-		const pieces = [
-			{ text: 'one\n', next: 4, complete: false },
-			{ text: '', next: 4, complete: false },
-			{ text: 'two\n', next: 8, complete: true }
-		];
-		const read = vi.fn(async (_offset: number) => pieces.shift()!);
-		render(LogView, { read, pollMs: 5 });
-		await waitFor(() => expect(screen.getByTestId('log')).toHaveTextContent('one two'));
-		expect(await screen.findByText(/end of log/i)).toBeInTheDocument();
-		expect(read.mock.calls.map((c) => c[0])).toEqual([0, 4, 4]);
-		// Complete: no more reads.
-		await new Promise((r) => setTimeout(r, 30));
-		expect(read).toHaveBeenCalledTimes(3);
-	});
+describe("LogView", () => {
+  it("reads the log piece by piece until it is complete", async () => {
+    const pieces = [
+      { text: "one\n", next: 4, complete: false },
+      { text: "", next: 4, complete: false },
+      { text: "two\n", next: 8, complete: true },
+    ];
+    const read = vi.fn(async (_offset: number) => pieces.shift()!);
+    render(LogView, { read, pollMs: 5 });
+    await waitFor(() =>
+      expect(screen.getByTestId("log")).toHaveTextContent("one two"),
+    );
+    expect(await screen.findByText(/end of log/i)).toBeInTheDocument();
+    expect(read.mock.calls.map((c) => c[0])).toEqual([0, 4, 4]);
+    // Complete: no more reads.
+    await new Promise((r) => setTimeout(r, 30));
+    expect(read).toHaveBeenCalledTimes(3);
+  });
 
-	it('shows why a log cannot be read', async () => {
-		const read = vi.fn(async () => {
-			throw new ApiError(501, 'this API has no log store');
-		});
-		render(LogView, { read, pollMs: 5 });
-		expect(await screen.findByRole('alert')).toHaveTextContent('no log store');
-	});
+  it("shows why a log cannot be read", async () => {
+    const read = vi.fn(async () => {
+      throw new ApiError(501, "this API has no log store");
+    });
+    render(LogView, { read, pollMs: 5 });
+    expect(await screen.findByRole("alert")).toHaveTextContent("no log store");
+  });
+});
+
+describe("Confirm", () => {
+  it("acts only once confirmed", async () => {
+    const action = vi.fn(async () => "ok");
+    const onDone = vi.fn();
+    render(Confirm, {
+      label: "Cancel run",
+      prompt: "Cancel run r1?",
+      action,
+      onDone,
+    });
+    await fireEvent.click(screen.getByRole("button", { name: "Cancel run" }));
+    expect(action).not.toHaveBeenCalled();
+    expect(screen.getByText("Cancel run r1?")).toBeInTheDocument();
+    // Backing out does nothing.
+    await fireEvent.click(screen.getByRole("button", { name: /never mind/i }));
+    expect(action).not.toHaveBeenCalled();
+    await fireEvent.click(screen.getByRole("button", { name: "Cancel run" }));
+    await fireEvent.click(screen.getByRole("button", { name: /^yes/i }));
+    await waitFor(() => expect(onDone).toHaveBeenCalledWith("ok"));
+    expect(screen.queryByText("Cancel run r1?")).not.toBeInTheDocument();
+  });
+
+  it("shows why an action was refused", async () => {
+    const action = vi.fn(async () => {
+      throw new ApiError(409, "run `r1` has finished");
+    });
+    render(Confirm, { label: "Cancel run", prompt: "Sure?", action });
+    await fireEvent.click(screen.getByRole("button", { name: "Cancel run" }));
+    await fireEvent.click(screen.getByRole("button", { name: /^yes/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "run `r1` has finished",
+    );
+  });
+});
+
+const detail = (over: Partial<DagDetail> = {}): DagDetail => ({
+  name: "orders",
+  description: null,
+  schedule: null,
+  paused: false,
+  max_active_runs: 1,
+  max_active_tasks: 16,
+  dag_hash: "h",
+  next_fire: null,
+  partitions: null,
+  inputs: [],
+  tasks: [],
+  ...over,
+});
+
+/** Clicks `label`, then confirms. */
+async function confirm(label: RegExp | string) {
+  await fireEvent.click(screen.getByRole("button", { name: label }));
+  await fireEvent.click(screen.getByRole("button", { name: /^yes/i }));
+}
+
+describe("DagActions", () => {
+  const actions = () => ({
+    setPaused: vi.fn(async () => detail({ paused: true })),
+    trigger: vi.fn(async () => run("r9", "queued")),
+    backfill: vi.fn(async () => ({
+      id: "b1",
+      queued: ["r1", "r2"],
+      skipped: [
+        { partition: "2026-09-02", reason: "materialized", run_id: null },
+      ],
+    })),
+  });
+
+  it("pauses and unpauses", async () => {
+    const a = actions();
+    const onChange = vi.fn();
+    render(DagActions, { dag: detail(), actions: a, onChange });
+    await confirm("Pause");
+    await waitFor(() =>
+      expect(a.setPaused).toHaveBeenCalledWith("orders", true),
+    );
+    expect(onChange).toHaveBeenCalled();
+  });
+
+  it("offers to unpause a paused DAG", () => {
+    render(DagActions, { dag: detail({ paused: true }), actions: actions() });
+    expect(screen.getByRole("button", { name: "Unpause" })).toBeInTheDocument();
+  });
+
+  it("triggers unpartitioned runs directly", async () => {
+    const a = actions();
+    render(DagActions, { dag: detail(), actions: a });
+    expect(screen.queryByLabelText(/partition/i)).not.toBeInTheDocument();
+    await confirm("Trigger run");
+    await waitFor(() =>
+      expect(a.trigger).toHaveBeenCalledWith("orders", undefined),
+    );
+    expect(await screen.findByText(/queued run r9/i)).toBeInTheDocument();
+    expect(
+      screen.queryByRole("group", { name: /backfill/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("asks partitioned DAGs for a partition, and backfills them", async () => {
+    const a = actions();
+    render(DagActions, {
+      dag: detail({ partitions: "daily from 2026-01-01" }),
+      actions: a,
+    });
+    const trigger = screen.getByRole("button", { name: "Trigger run" });
+    expect(trigger).toBeDisabled();
+    await fireEvent.input(screen.getByLabelText("Partition"), {
+      target: { value: "2026-09-23" },
+    });
+    await confirm("Trigger run");
+    await waitFor(() =>
+      expect(a.trigger).toHaveBeenCalledWith("orders", "2026-09-23"),
+    );
+
+    const backfill = screen.getByRole("group", { name: /backfill/i });
+    await fireEvent.input(within(backfill).getByLabelText("From"), {
+      target: { value: "2026-09-01" },
+    });
+    await fireEvent.input(within(backfill).getByLabelText("To"), {
+      target: { value: "2026-09-03" },
+    });
+    await fireEvent.click(within(backfill).getByLabelText(/only missing/i));
+    await confirm("Backfill");
+    await waitFor(() =>
+      expect(a.backfill).toHaveBeenCalledWith("orders", {
+        from: "2026-09-01",
+        to: "2026-09-03",
+        missingOnly: true,
+      }),
+    );
+    expect(await screen.findByText(/queued 2 runs/i)).toHaveTextContent(
+      "2026-09-02 (materialized)",
+    );
+  });
+});
+
+const taskRun = (id: string, state: TaskRun["state"]): TaskRun => ({
+  task_id: id,
+  state,
+  try_number: 1,
+  started_at: null,
+  ended_at: null,
+  last_error: null,
+  log_path: null,
+});
+
+describe("RunActions", () => {
+  it("cancels active runs only", async () => {
+    const cancel = vi.fn(async () => ({ id: 1, run_id: "r1" }));
+    const onChange = vi.fn();
+    const { unmount } = render(RunActions, {
+      run: run("r1", "running"),
+      cancel,
+      onChange,
+    });
+    await confirm("Cancel run");
+    await waitFor(() => expect(cancel).toHaveBeenCalledWith("r1"));
+    expect(onChange).toHaveBeenCalled();
+    unmount();
+    render(RunActions, { run: run("r2", "success"), cancel });
+    expect(
+      screen.queryByRole("button", { name: "Cancel run" }),
+    ).not.toBeInTheDocument();
+  });
+});
+
+describe("TaskActions", () => {
+  const actions = () => ({
+    clear: vi.fn(async () => run("r1", "queued")),
+    mark: vi.fn(async () => run("r1", "success")),
+  });
+
+  it("clears and marks tasks of finished runs", async () => {
+    const a = actions();
+    render(TaskActions, {
+      run: run("r1", "failed"),
+      task: taskRun("b", "failed"),
+      actions: a,
+    });
+    await confirm("Clear with downstream");
+    await waitFor(() => expect(a.clear).toHaveBeenCalledWith("r1", "b", true));
+    await confirm("Clear");
+    await waitFor(() => expect(a.clear).toHaveBeenCalledWith("r1", "b", false));
+    await confirm("Mark success");
+    await waitFor(() =>
+      expect(a.mark).toHaveBeenCalledWith("r1", "b", "success"),
+    );
+  });
+
+  it("does nothing while the run is active", () => {
+    render(TaskActions, {
+      run: run("r1", "running"),
+      task: taskRun("b", "running"),
+      actions: actions(),
+    });
+    expect(screen.queryByRole("button")).not.toBeInTheDocument();
+    expect(screen.getByText(/once the run has finished/i)).toBeInTheDocument();
+  });
+});
+
+describe("PartitionStrip", () => {
+  it("shows each partition by status", () => {
+    render(PartitionStrip, {
+      partitions: [
+        {
+          key: "2026-09-01",
+          status: "materialized",
+          materialization: 1,
+          changed: [],
+        },
+        {
+          key: "2026-09-02",
+          status: "missing",
+          materialization: null,
+          changed: [],
+        },
+        {
+          key: "2026-09-03",
+          status: "stale",
+          materialization: 3,
+          changed: ["lake/orders"],
+        },
+      ],
+    });
+    const cells = screen.getAllByRole("listitem");
+    expect(cells.map((c) => c.getAttribute("aria-label"))).toEqual([
+      "2026-09-01: materialized",
+      "2026-09-02: missing",
+      "2026-09-03: stale (lake/orders changed)",
+    ]);
+    expect(cells[2]).toHaveClass("stale");
+    expect(
+      screen.getByText("1 materialized, 1 stale, 1 missing"),
+    ).toBeInTheDocument();
+  });
+});
+
+describe("AssetList", () => {
+  it("links assets and their producers", () => {
+    render(AssetList, {
+      assets: [
+        {
+          key: "lake/fx",
+          producer: null,
+          partitions: "daily from 2026-01-01",
+          description: "Rates",
+        },
+        {
+          key: "lake/orders",
+          producer: "orders",
+          partitions: null,
+          description: null,
+        },
+      ],
+    });
+    expect(screen.getByRole("link", { name: "lake/fx" })).toHaveAttribute(
+      "href",
+      "/assets/lake%2Ffx",
+    );
+    expect(screen.getByRole("link", { name: "orders" })).toHaveAttribute(
+      "href",
+      "/dags/orders",
+    );
+    expect(screen.getByText("external")).toBeInTheDocument();
+  });
 });

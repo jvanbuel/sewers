@@ -1,0 +1,8 @@
+name: orders
+description: One partition per day, writing lake/orders.
+partitions: { daily: { start: 2026-01-01 } }
+max_active_runs: 3
+tasks:
+  - id: load
+    outputs: [lake/orders]
+    run: { type: process, command: [sh, -c, 'echo "orders for $SEWERS_PARTITION"'] }

@@ -16,9 +16,9 @@ use serde::de::DeserializeOwned;
 use sewers_core::{
     AssetDef, AssetRecord, Change, ChangeCursor, ChangeKind, CommandRecord, ConsumedInput,
     DagRecord, DagSpec, Fence, Lease, Materialization, MaterializationQuery, MetadataStore,
-    NewMaterialization, NewRun, PartitionsDef, PolicyRule, Producer, RunCommand, RunPage, RunQuery,
-    RunRecord, RunState, RunTrigger, StoreError, TaskInstance, TaskProducer, TaskState, User,
-    check_materializations, dag_outputs,
+    NewMaterialization, NewRun, PartitionsDef, PolicyRule, Pool, PoolStatus, Producer, RunCommand,
+    RunPage, RunQuery, RunRecord, RunState, RunTrigger, SlotGrant, SlotRequest, StoreError,
+    TaskInstance, TaskProducer, TaskState, User, check_materializations, dag_outputs,
 };
 use sqlx::postgres::{PgPoolOptions, PgRow};
 use sqlx::types::Json;
@@ -190,6 +190,82 @@ async fn record(tx: &mut sqlx::PgConnection, kinds: &[ChangeKind]) -> Result<(),
     .await
     .map_err(backend)?;
     Ok(())
+}
+
+/// Releases what tasks of `run_id` give up by being written in these
+/// states (see [`MetadataStore::claim_pool_slots`]): a slot unless still
+/// `queued` or `running`, a place in line unless still `queued`. Returns
+/// a [`ChangeKind::PoolChanged`] per pool affected.
+async fn release_tasks(
+    tx: &mut sqlx::PgConnection,
+    run_id: &str,
+    writes: &[(TaskState, TaskInstance)],
+) -> Result<Vec<ChangeKind>, StoreError> {
+    let not_running: Vec<&str> = writes
+        .iter()
+        .filter(|(_, ti)| !matches!(ti.state, TaskState::Queued | TaskState::Running))
+        .map(|(_, ti)| ti.task_id.as_str())
+        .collect();
+    let not_queued: Vec<&str> = writes
+        .iter()
+        .filter(|(_, ti)| ti.state != TaskState::Queued)
+        .map(|(_, ti)| ti.task_id.as_str())
+        .collect();
+    let mut pools: Vec<String> = sqlx::query_scalar(
+        "DELETE FROM pool_slots WHERE run_id = $1 AND task_id = ANY($2) RETURNING pool",
+    )
+    .bind(run_id)
+    .bind(&not_running)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(backend)?;
+    pools.extend(
+        sqlx::query_scalar::<_, String>(
+            "DELETE FROM pool_waiters WHERE run_id = $1 AND task_id = ANY($2) RETURNING pool",
+        )
+        .bind(run_id)
+        .bind(&not_queued)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(backend)?,
+    );
+    Ok(pool_changes(pools))
+}
+
+/// Releases every slot and place in line of a finished run.
+async fn release_run(
+    tx: &mut sqlx::PgConnection,
+    run_id: &str,
+) -> Result<Vec<ChangeKind>, StoreError> {
+    let mut pools: Vec<String> =
+        sqlx::query_scalar("DELETE FROM pool_slots WHERE run_id = $1 RETURNING pool")
+            .bind(run_id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(backend)?;
+    pools.extend(
+        sqlx::query_scalar::<_, String>(
+            "DELETE FROM pool_waiters WHERE run_id = $1 RETURNING pool",
+        )
+        .bind(run_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(backend)?,
+    );
+    Ok(pool_changes(pools))
+}
+
+fn pool_changes(pools: Vec<String>) -> Vec<ChangeKind> {
+    pools
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .map(|pool| ChangeKind::PoolChanged { pool })
+        .collect()
+}
+
+fn slots_from_db(slots: i32) -> Result<u32, StoreError> {
+    u32::try_from(slots).map_err(|e| StoreError::Corrupt(e.to_string()))
 }
 
 const MATERIALIZATION_COLUMNS: &str =
@@ -668,6 +744,7 @@ impl MetadataStore for PgStore {
                 try_number: ti.try_number,
             })
             .collect();
+        changes.extend(release_tasks(&mut tx, run_id, &writes).await?);
         if !materialized.is_empty() {
             let assets: Vec<&str> = materialized.iter().map(|m| m.asset.as_str()).collect();
             let tasks: Vec<&str> = materialized.iter().map(|m| m.task_id.as_str()).collect();
@@ -747,12 +824,15 @@ impl MetadataStore for PgStore {
         .await
         .map_err(backend)?;
         let run = run_from_row(row)?;
-        let change = ChangeKind::RunState {
+        let mut changes = vec![ChangeKind::RunState {
             run_id: run.run_id.clone(),
             dag: run.dag_name.clone(),
             state,
-        };
-        record(&mut tx, &[change]).await?;
+        }];
+        if state.is_terminal() {
+            changes.extend(release_run(&mut tx, run_id).await?);
+        }
+        record(&mut tx, &changes).await?;
         tx.commit().await.map_err(backend)?;
         Ok(run)
     }
@@ -1378,6 +1458,234 @@ impl MetadataStore for PgStore {
         record(&mut tx, &[change]).await?;
         tx.commit().await.map_err(backend)?;
         Ok(m)
+    }
+
+    async fn set_pool(&self, pool: &Pool) -> Result<(), StoreError> {
+        sewers_core::check_pool_name(&pool.name)?;
+        let slots = i32::try_from(pool.slots)
+            .map_err(|_| StoreError::Invalid(format!("{} slots is too many", pool.slots)))?;
+        let mut tx = self.pool.begin().await.map_err(backend)?;
+        sqlx::query(
+            "INSERT INTO pools (name, slots, description) VALUES ($1, $2, $3)
+             ON CONFLICT (name) DO UPDATE SET slots = $2, description = $3",
+        )
+        .bind(&pool.name)
+        .bind(slots)
+        .bind(&pool.description)
+        .execute(&mut *tx)
+        .await
+        .map_err(backend)?;
+        let change = ChangeKind::PoolChanged {
+            pool: pool.name.clone(),
+        };
+        record(&mut tx, &[change]).await?;
+        tx.commit().await.map_err(backend)
+    }
+
+    async fn delete_pool(&self, name: &str) -> Result<bool, StoreError> {
+        let mut tx = self.pool.begin().await.map_err(backend)?;
+        let deleted = sqlx::query("DELETE FROM pools WHERE name = $1")
+            .bind(name)
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
+        if deleted.rows_affected() == 0 {
+            return Ok(false);
+        }
+        sqlx::query("DELETE FROM pool_waiters WHERE pool = $1")
+            .bind(name)
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
+        let change = ChangeKind::PoolChanged {
+            pool: name.to_owned(),
+        };
+        record(&mut tx, &[change]).await?;
+        tx.commit().await.map_err(backend)?;
+        Ok(true)
+    }
+
+    async fn pools(&self) -> Result<Vec<PoolStatus>, StoreError> {
+        let rows: Vec<(String, i32, Option<String>, i64, i64)> = sqlx::query_as(
+            "SELECT p.name, p.slots, p.description,
+                    (SELECT count(*) FROM pool_slots s WHERE s.pool = p.name),
+                    (SELECT count(*) FROM pool_waiters w JOIN runs r ON r.run_id = w.run_id
+                     WHERE w.pool = p.name AND r.lease_owner IS NOT NULL
+                       AND r.lease_expires_at > now())
+             FROM pools p ORDER BY p.name",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(backend)?;
+        rows.into_iter()
+            .map(|(name, slots, description, running, waiting)| {
+                let count =
+                    |n: i64| u32::try_from(n).map_err(|e| StoreError::Corrupt(e.to_string()));
+                Ok(PoolStatus {
+                    pool: Pool {
+                        name,
+                        slots: slots_from_db(slots)?,
+                        description,
+                    },
+                    running: count(running)?,
+                    waiting: count(waiting)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn claim_pool_slots(
+        &self,
+        run_id: &str,
+        fence: Option<&Fence>,
+        requests: Vec<SlotRequest>,
+    ) -> Result<BTreeMap<String, SlotGrant>, StoreError> {
+        let mut tx = self.pool.begin().await.map_err(backend)?;
+        let lease: Option<(Option<String>, i64)> = sqlx::query_as(
+            "SELECT lease_owner, lease_token FROM runs WHERE run_id = $1 FOR UPDATE",
+        )
+        .bind(run_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(backend)?;
+        let Some((lease_owner, lease_token)) = lease else {
+            return Err(StoreError::UnknownRun(run_id.to_owned()));
+        };
+        check_fence(run_id, fence, lease_owner.as_deref(), lease_token)?;
+        let ids: Vec<&str> = requests.iter().map(|r| r.task_id.as_str()).collect();
+        let states: BTreeMap<String, String> = sqlx::query_as(
+            "SELECT task_id, state FROM task_instances WHERE run_id = $1 AND task_id = ANY($2)",
+        )
+        .bind(run_id)
+        .bind(&ids)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(backend)?
+        .into_iter()
+        .collect();
+        for r in &requests {
+            let Some(state) = states.get(&r.task_id) else {
+                return Err(StoreError::UnknownTask {
+                    run: run_id.to_owned(),
+                    task: r.task_id.clone(),
+                });
+            };
+            let actual: TaskState = parse_enum(state.clone())?;
+            if actual != TaskState::Queued {
+                return Err(StoreError::Conflict {
+                    run: run_id.to_owned(),
+                    task: r.task_id.clone(),
+                    expected: TaskState::Queued,
+                    actual,
+                });
+            }
+        }
+        // Locking the pools serialises claims on them, so two schedulers
+        // can't both take the last slot. In name order, against deadlocks.
+        let mut names: Vec<&str> = requests.iter().map(|r| r.pool.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        let sizes: BTreeMap<String, i32> = sqlx::query_as(
+            "SELECT name, slots FROM pools WHERE name = ANY($1) ORDER BY name FOR UPDATE",
+        )
+        .bind(&names)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(backend)?
+        .into_iter()
+        .collect();
+        let held: Vec<String> = sqlx::query_scalar(
+            "SELECT task_id FROM pool_slots WHERE run_id = $1 AND task_id = ANY($2)",
+        )
+        .bind(run_id)
+        .bind(&ids)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(backend)?;
+
+        let mut grants = BTreeMap::new();
+        let mut asked = std::collections::BTreeSet::new();
+        for r in &requests {
+            if held.contains(&r.task_id) {
+                grants.insert(r.task_id.clone(), SlotGrant::Granted);
+                continue;
+            }
+            if !sizes.contains_key(&r.pool) {
+                sqlx::query("DELETE FROM pool_waiters WHERE run_id = $1 AND task_id = $2")
+                    .bind(run_id)
+                    .bind(&r.task_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(backend)?;
+                grants.insert(r.task_id.clone(), SlotGrant::NoSuchPool);
+                continue;
+            }
+            // A task that asked before keeps its place in line.
+            sqlx::query(
+                "INSERT INTO pool_waiters (run_id, task_id, pool, priority)
+                 VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (run_id, task_id) DO UPDATE
+                 SET priority = EXCLUDED.priority, pool = EXCLUDED.pool,
+                     seq = CASE WHEN pool_waiters.pool = EXCLUDED.pool
+                                THEN pool_waiters.seq ELSE EXCLUDED.seq END",
+            )
+            .bind(run_id)
+            .bind(&r.task_id)
+            .bind(&r.pool)
+            .bind(r.priority)
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
+            grants.insert(r.task_id.clone(), SlotGrant::Waiting);
+            asked.insert(r.pool.clone());
+        }
+        for pool in asked {
+            let used: i64 = sqlx::query_scalar("SELECT count(*) FROM pool_slots WHERE pool = $1")
+                .bind(&pool)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(backend)?;
+            let free = i64::from(sizes[&pool]).saturating_sub(used).max(0);
+            // The first `free` tasks in line, counting only runs whose
+            // scheduler is alive (and this one).
+            let first: Vec<(String, String)> = sqlx::query_as(
+                "SELECT w.run_id, w.task_id FROM pool_waiters w
+                 JOIN runs r ON r.run_id = w.run_id
+                 WHERE w.pool = $1
+                   AND (w.run_id = $2
+                        OR (r.lease_owner IS NOT NULL AND r.lease_expires_at > now()))
+                 ORDER BY w.priority DESC, w.seq
+                 LIMIT $3",
+            )
+            .bind(&pool)
+            .bind(run_id)
+            .bind(free)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(backend)?;
+            for (run, task) in first {
+                if run == run_id && grants.get(&task) == Some(&SlotGrant::Waiting) {
+                    sqlx::query("DELETE FROM pool_waiters WHERE run_id = $1 AND task_id = $2")
+                        .bind(run_id)
+                        .bind(&task)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(backend)?;
+                    sqlx::query(
+                        "INSERT INTO pool_slots (run_id, task_id, pool) VALUES ($1, $2, $3)",
+                    )
+                    .bind(run_id)
+                    .bind(&task)
+                    .bind(&pool)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(backend)?;
+                    grants.insert(task, SlotGrant::Granted);
+                }
+            }
+        }
+        tx.commit().await.map_err(backend)?;
+        Ok(grants)
     }
 
     async fn create_user(&self, user: &User) -> Result<(), StoreError> {

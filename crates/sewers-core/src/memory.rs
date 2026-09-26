@@ -12,8 +12,8 @@ use crate::state::{RunState, TaskState};
 use crate::store::{
     AssetRecord, Change, ChangeCursor, ChangeKind, CommandRecord, DagRecord, Fence, Lease,
     Materialization, MaterializationQuery, MetadataStore, NewMaterialization, NewRun, PolicyRule,
-    Producer, RunCommand, RunPage, RunQuery, RunRecord, StoreError, TaskInstance, TaskProducer,
-    User, lease_expiry,
+    Pool, PoolStatus, Producer, RunCommand, RunPage, RunQuery, RunRecord, SlotGrant, SlotRequest,
+    StoreError, TaskInstance, TaskProducer, User, lease_expiry,
 };
 
 /// Non-durable [`MetadataStore`]; clones share the same data.
@@ -43,6 +43,19 @@ struct Inner {
     assets: BTreeMap<String, AssetRecord>,
     users: BTreeMap<String, User>,
     rules: BTreeSet<PolicyRule>,
+    pools: BTreeMap<String, Pool>,
+    /// (run, task) -> the pool it holds a slot of.
+    slots: BTreeMap<(String, String), String>,
+    /// (run, task) -> its place in a pool's line.
+    waiters: BTreeMap<(String, String), Waiter>,
+    last_waiter: u64,
+}
+
+struct Waiter {
+    pool: String,
+    priority: i32,
+    /// When it joined the line (a sequence number).
+    seq: u64,
 }
 
 impl Inner {
@@ -73,6 +86,57 @@ impl Inner {
             at: Utc::now(),
             kind,
         });
+    }
+
+    /// Whether a waiter of `run_id` keeps its place: its run's scheduler
+    /// holds a live lease, or it is `asking` itself.
+    fn live(&self, run_id: &str, asking: Option<&str>, now: DateTime<Utc>) -> bool {
+        asking == Some(run_id) || self.leases.get(run_id).is_some_and(|l| l.expires_at > now)
+    }
+
+    /// Releases what a task gives up by moving to `state`: its slot unless
+    /// it is still `queued` or `running`, its place in line unless it is
+    /// still `queued`. Returns the pools affected.
+    fn release_task(&mut self, run_id: &str, task_id: &str, state: TaskState) -> Vec<String> {
+        let key = (run_id.to_owned(), task_id.to_owned());
+        let mut pools = Vec::new();
+        if !matches!(state, TaskState::Queued | TaskState::Running)
+            && let Some(pool) = self.slots.remove(&key)
+        {
+            pools.push(pool);
+        }
+        if state != TaskState::Queued
+            && let Some(w) = self.waiters.remove(&key)
+        {
+            pools.push(w.pool);
+        }
+        pools
+    }
+
+    /// Releases every slot and place in line of a finished run.
+    fn release_run(&mut self, run_id: &str) -> BTreeSet<String> {
+        let mut pools = BTreeSet::new();
+        self.slots.retain(|(run, _), pool| {
+            let mine = run == run_id;
+            if mine {
+                pools.insert(pool.clone());
+            }
+            !mine
+        });
+        self.waiters.retain(|(run, _), w| {
+            let mine = run == run_id;
+            if mine {
+                pools.insert(w.pool.clone());
+            }
+            !mine
+        });
+        pools
+    }
+
+    fn pools_changed(&mut self, pools: impl IntoIterator<Item = String>) {
+        for pool in pools.into_iter().collect::<BTreeSet<_>>() {
+            self.record(ChangeKind::PoolChanged { pool });
+        }
     }
 
     fn check_fence(&self, run_id: &str, fence: Option<&Fence>) -> Result<(), StoreError> {
@@ -211,7 +275,9 @@ impl MetadataStore for MemoryStore {
         let tries = crate::store::check_materializations(&writes, &materialized)?;
         let run = &db.runs[run_id];
         let (dag, partition) = (run.dag_name.clone(), run.partition.clone());
+        let mut released = Vec::new();
         for (_, ti) in writes {
+            released.extend(db.release_task(run_id, &ti.task_id, ti.state));
             db.record(ChangeKind::TaskState {
                 run_id: run_id.to_owned(),
                 dag: dag.clone(),
@@ -224,6 +290,7 @@ impl MetadataStore for MemoryStore {
                 .expect("checked above")
                 .insert(ti.task_id.clone(), ti);
         }
+        db.pools_changed(released);
         let now = Utc::now();
         for (m, try_number) in materialized.into_iter().zip(tries) {
             let id = db.materializations.last().map_or(1, |m| m.id + 1);
@@ -270,6 +337,8 @@ impl MetadataStore for MemoryStore {
         let record = run.clone();
         if state.is_terminal() {
             db.active.remove(run_id);
+            let released = db.release_run(run_id);
+            db.pools_changed(released);
         } else {
             db.active.insert(run_id.to_owned());
         }
@@ -735,6 +804,131 @@ impl MetadataStore for MemoryStore {
         });
         self.publish(db);
         Ok(m)
+    }
+
+    async fn set_pool(&self, pool: &Pool) -> Result<(), StoreError> {
+        crate::store::check_pool_name(&pool.name)?;
+        let mut db = self.lock();
+        db.pools.insert(pool.name.clone(), pool.clone());
+        db.record(ChangeKind::PoolChanged {
+            pool: pool.name.clone(),
+        });
+        self.publish(db);
+        Ok(())
+    }
+
+    async fn delete_pool(&self, name: &str) -> Result<bool, StoreError> {
+        let mut db = self.lock();
+        if db.pools.remove(name).is_none() {
+            return Ok(false);
+        }
+        db.waiters.retain(|_, w| w.pool != name);
+        db.record(ChangeKind::PoolChanged {
+            pool: name.to_owned(),
+        });
+        self.publish(db);
+        Ok(true)
+    }
+
+    async fn pools(&self) -> Result<Vec<PoolStatus>, StoreError> {
+        let db = self.lock();
+        let now = Utc::now();
+        Ok(db
+            .pools
+            .values()
+            .map(|pool| PoolStatus {
+                pool: pool.clone(),
+                running: db.slots.values().filter(|p| **p == pool.name).count() as u32,
+                waiting: db
+                    .waiters
+                    .iter()
+                    .filter(|((run, _), w)| w.pool == pool.name && db.live(run, None, now))
+                    .count() as u32,
+            })
+            .collect())
+    }
+
+    async fn claim_pool_slots(
+        &self,
+        run_id: &str,
+        fence: Option<&Fence>,
+        requests: Vec<SlotRequest>,
+    ) -> Result<BTreeMap<String, SlotGrant>, StoreError> {
+        let mut db = self.lock();
+        let tasks = db
+            .tasks
+            .get(run_id)
+            .ok_or_else(|| StoreError::UnknownRun(run_id.to_owned()))?;
+        db.check_fence(run_id, fence)?;
+        for r in &requests {
+            let actual = tasks
+                .get(&r.task_id)
+                .ok_or_else(|| StoreError::UnknownTask {
+                    run: run_id.to_owned(),
+                    task: r.task_id.clone(),
+                })?
+                .state;
+            if actual != TaskState::Queued {
+                return Err(StoreError::Conflict {
+                    run: run_id.to_owned(),
+                    task: r.task_id.clone(),
+                    expected: TaskState::Queued,
+                    actual,
+                });
+            }
+        }
+        let mut grants = BTreeMap::new();
+        let mut asked = BTreeSet::new();
+        for r in requests {
+            let key = (run_id.to_owned(), r.task_id.clone());
+            if db.slots.contains_key(&key) {
+                grants.insert(r.task_id, SlotGrant::Granted);
+                continue;
+            }
+            if !db.pools.contains_key(&r.pool) {
+                db.waiters.remove(&key);
+                grants.insert(r.task_id, SlotGrant::NoSuchPool);
+                continue;
+            }
+            // Keep the place in line of a task that asked before.
+            let seq = match db.waiters.get(&key) {
+                Some(w) if w.pool == r.pool => w.seq,
+                _ => {
+                    db.last_waiter += 1;
+                    db.last_waiter
+                }
+            };
+            db.waiters.insert(
+                key,
+                Waiter {
+                    pool: r.pool.clone(),
+                    priority: r.priority,
+                    seq,
+                },
+            );
+            grants.insert(r.task_id, SlotGrant::Waiting);
+            asked.insert(r.pool);
+        }
+        let now = Utc::now();
+        for pool in asked {
+            let held = db.slots.values().filter(|p| **p == pool).count() as u32;
+            let free = db.pools[&pool].slots.saturating_sub(held) as usize;
+            let mut line: Vec<(i32, u64, (String, String))> = db
+                .waiters
+                .iter()
+                .filter(|((run, _), w)| w.pool == pool && db.live(run, Some(run_id), now))
+                .map(|(key, w)| (-w.priority, w.seq, key.clone()))
+                .collect();
+            line.sort();
+            for (_, _, key) in line.into_iter().take(free) {
+                if key.0 == run_id && grants.get(&key.1) == Some(&SlotGrant::Waiting) {
+                    db.waiters.remove(&key);
+                    db.slots.insert(key.clone(), pool.clone());
+                    grants.insert(key.1, SlotGrant::Granted);
+                }
+            }
+        }
+        Ok(grants)
     }
 
     async fn create_user(&self, user: &User) -> Result<(), StoreError> {

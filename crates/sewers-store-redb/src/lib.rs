@@ -5,7 +5,7 @@
 //! redb is synchronous; each trait method runs its transaction on tokio's
 //! blocking pool, so it must be called from within a tokio runtime.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -16,9 +16,9 @@ use serde::{Deserialize, Serialize};
 use sewers_core::{
     AssetDef, AssetRecord, Change, ChangeCursor, ChangeKind, ChangeSignal, CommandRecord,
     DagRecord, DagSpec, Fence, Lease, Materialization, MaterializationQuery, MetadataStore,
-    NewMaterialization, NewRun, PolicyRule, Producer, RunCommand, RunPage, RunQuery, RunRecord,
-    RunState, StoreError, TaskInstance, TaskProducer, TaskState, User, check_materializations,
-    dag_outputs, lease_expiry,
+    NewMaterialization, NewRun, PolicyRule, Pool, PoolStatus, Producer, RunCommand, RunPage,
+    RunQuery, RunRecord, RunState, SlotGrant, SlotRequest, StoreError, TaskInstance, TaskProducer,
+    TaskState, User, check_materializations, dag_outputs, lease_expiry,
 };
 
 /// run_id -> JSON [`RunRecord`]
@@ -64,6 +64,14 @@ const USERS: TableDefinition<&str, &str> = TableDefinition::new("users");
 const USER_TOKENS: TableDefinition<&str, &str> = TableDefinition::new("user_tokens");
 /// JSON [`PolicyRule`] -> ()
 const POLICY_RULES: TableDefinition<&str, ()> = TableDefinition::new("policy_rules");
+/// pool name -> JSON [`Pool`]
+const POOLS: TableDefinition<&str, &str> = TableDefinition::new("pools");
+/// (run_id, task_id) -> the pool it holds a slot of
+const POOL_SLOTS: TableDefinition<(&str, &str), &str> = TableDefinition::new("pool_slots");
+/// (run_id, task_id) -> JSON [`WaiterRow`]: pools' waiting lines. Small, so
+/// reads scan it.
+const POOL_WAITERS: TableDefinition<(&str, &str), &str> = TableDefinition::new("pool_waiters");
+const LAST_WAITER_SEQ: &str = "last_waiter_seq";
 /// run_id -> JSON [`LeaseRow`]
 const LEASES: TableDefinition<&str, &str> = TableDefinition::new("leases");
 
@@ -77,6 +85,14 @@ struct LeaseRow {
     /// Released rows are kept (for their token) but grant nothing.
     #[serde(default)]
     released: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WaiterRow {
+    pool: String,
+    priority: i32,
+    /// When it joined the line.
+    seq: u64,
 }
 
 macro_rules! db {
@@ -104,6 +120,97 @@ fn index_run(txn: &redb::WriteTransaction, run: &RunRecord) -> Result<(), StoreE
     db!(db!(txn.open_table(RUNS_BY_DAG))?
         .insert((run.dag_name.as_str(), at, run.run_id.as_str()), ()))?;
     Ok(())
+}
+
+/// Whether a waiter of `run_id` keeps its place: its scheduler holds a
+/// live lease, or it is `asking` itself.
+fn lease_live(
+    txn: &redb::WriteTransaction,
+    run_id: &str,
+    asking: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<bool, StoreError> {
+    if asking == Some(run_id) {
+        return Ok(true);
+    }
+    let leases = db!(txn.open_table(LEASES))?;
+    Ok(match db!(leases.get(run_id))? {
+        Some(raw) => {
+            let lease: LeaseRow = de(raw.value())?;
+            !lease.released && lease.expires_at > now
+        }
+        None => false,
+    })
+}
+
+/// Releases what a task gives up by moving to `state` (see
+/// [`MetadataStore::claim_pool_slots`]); returns the pools affected.
+fn release_task(
+    txn: &redb::WriteTransaction,
+    run_id: &str,
+    task_id: &str,
+    state: TaskState,
+) -> Result<Vec<String>, StoreError> {
+    let mut pools = Vec::new();
+    if !matches!(state, TaskState::Queued | TaskState::Running)
+        && let Some(pool) = db!(db!(txn.open_table(POOL_SLOTS))?.remove((run_id, task_id)))?
+    {
+        pools.push(pool.value().to_owned());
+    }
+    if state != TaskState::Queued
+        && let Some(raw) = db!(db!(txn.open_table(POOL_WAITERS))?.remove((run_id, task_id)))?
+    {
+        pools.push(de::<WaiterRow>(raw.value())?.pool);
+    }
+    Ok(pools)
+}
+
+/// Releases every slot and place in line of a finished run.
+fn release_run(txn: &redb::WriteTransaction, run_id: &str) -> Result<Vec<String>, StoreError> {
+    let mut pools = Vec::new();
+    let mut slots = db!(txn.open_table(POOL_SLOTS))?;
+    let held: Vec<(String, String)> = db!(slots.range((run_id, "")..))?
+        .map(|e| {
+            let (k, v) = db!(e)?;
+            Ok((
+                k.value().0.to_owned(),
+                k.value().1.to_owned(),
+                v.value().to_owned(),
+            ))
+        })
+        .take_while(|r: &Result<_, StoreError>| r.as_ref().is_ok_and(|(run, _, _)| run == run_id))
+        .map(|r| r.map(|(_, task, pool)| (task, pool)))
+        .collect::<Result<_, _>>()?;
+    for (task, pool) in held {
+        db!(slots.remove((run_id, task.as_str())))?;
+        pools.push(pool);
+    }
+    let mut waiters = db!(txn.open_table(POOL_WAITERS))?;
+    let waiting: Vec<(String, String)> = db!(waiters.range((run_id, "")..))?
+        .map(|e| {
+            let (k, v) = db!(e)?;
+            Ok((
+                k.value().0.to_owned(),
+                k.value().1.to_owned(),
+                de::<WaiterRow>(v.value())?.pool,
+            ))
+        })
+        .take_while(|r: &Result<_, StoreError>| r.as_ref().is_ok_and(|(run, _, _)| run == run_id))
+        .map(|r| r.map(|(_, task, pool)| (task, pool)))
+        .collect::<Result<_, _>>()?;
+    for (task, pool) in waiting {
+        db!(waiters.remove((run_id, task.as_str())))?;
+        pools.push(pool);
+    }
+    Ok(pools)
+}
+
+fn pool_changes(pools: Vec<String>) -> impl Iterator<Item = ChangeKind> {
+    pools
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|pool| ChangeKind::PoolChanged { pool })
 }
 
 /// Fails unless `fence` matches the run's current, unreleased lease.
@@ -208,6 +315,9 @@ impl RedbStore {
         db!(txn.open_table(USERS))?;
         db!(txn.open_table(USER_TOKENS))?;
         db!(txn.open_table(POLICY_RULES))?;
+        db!(txn.open_table(POOLS))?;
+        db!(txn.open_table(POOL_SLOTS))?;
+        db!(txn.open_table(POOL_WAITERS))?;
         migrate_producers(&txn)?;
         // Files written before the indexes existed: build them once.
         let (runs, indexed) = (
@@ -525,6 +635,32 @@ impl MetadataStore for RedbStore {
             .await
     }
 
+    async fn set_pool(&self, pool: &Pool) -> Result<(), StoreError> {
+        sewers_core::check_pool_name(&pool.name)?;
+        let pool = pool.clone();
+        self.blocking(move |db| db.set_pool(&pool)).await
+    }
+
+    async fn delete_pool(&self, name: &str) -> Result<bool, StoreError> {
+        let name = name.to_owned();
+        self.blocking(move |db| db.delete_pool(&name)).await
+    }
+
+    async fn pools(&self) -> Result<Vec<PoolStatus>, StoreError> {
+        self.blocking(|db| db.pools()).await
+    }
+
+    async fn claim_pool_slots(
+        &self,
+        run_id: &str,
+        fence: Option<&Fence>,
+        requests: Vec<SlotRequest>,
+    ) -> Result<BTreeMap<String, SlotGrant>, StoreError> {
+        let (run_id, fence) = (run_id.to_owned(), fence.cloned());
+        self.blocking(move |db| db.claim_pool_slots(&run_id, fence.as_ref(), requests))
+            .await
+    }
+
     async fn create_user(&self, user: &User) -> Result<(), StoreError> {
         let user = user.clone();
         self.blocking(move |db| db.create_user(&user)).await
@@ -752,12 +888,18 @@ impl Inner {
             }
             record
         };
-        let change = ChangeKind::RunState {
+        let released = if state.is_terminal() {
+            release_run(&txn, run_id)?
+        } else {
+            Vec::new()
+        };
+        let mut changes = vec![ChangeKind::RunState {
             run_id: run_id.to_owned(),
             dag: record.dag_name.clone(),
             state,
-        };
-        self.commit_recording(txn, vec![change])?;
+        }];
+        changes.extend(pool_changes(released));
+        self.commit_recording(txn, changes)?;
         Ok(record)
     }
 
@@ -799,6 +941,7 @@ impl Inner {
             };
             let dag = run.dag_name;
             check_fence(&txn, run_id, fence)?;
+            let mut released = Vec::new();
             let mut tasks = db!(txn.open_table(TASKS))?;
             for (expected, ti) in writes {
                 let key = (run_id, ti.task_id.as_str());
@@ -821,6 +964,7 @@ impl Inner {
                     });
                 }
                 db!(tasks.insert(key, ser(ti)?.as_str()))?;
+                released.extend(release_task(&txn, run_id, &ti.task_id, ti.state)?);
                 kinds.push(ChangeKind::TaskState {
                     run_id: run_id.to_owned(),
                     dag: dag.clone(),
@@ -829,6 +973,8 @@ impl Inner {
                     try_number: ti.try_number,
                 });
             }
+            drop(tasks);
+            kinds.extend(pool_changes(released));
             if !materialized.is_empty() {
                 let mut meta = db!(txn.open_table(META))?;
                 let mut all = db!(txn.open_table(MATERIALIZATIONS))?;
@@ -915,6 +1061,198 @@ impl Inner {
             }
         }
         Ok(out)
+    }
+
+    fn set_pool(&self, pool: &Pool) -> Result<(), StoreError> {
+        let txn = db!(self.db.begin_write())?;
+        db!(db!(txn.open_table(POOLS))?.insert(pool.name.as_str(), ser(pool)?.as_str()))?;
+        let change = ChangeKind::PoolChanged {
+            pool: pool.name.clone(),
+        };
+        self.commit_recording(txn, vec![change])
+    }
+
+    fn delete_pool(&self, name: &str) -> Result<bool, StoreError> {
+        let txn = db!(self.db.begin_write())?;
+        if db!(db!(txn.open_table(POOLS))?.remove(name))?.is_none() {
+            return Ok(false);
+        }
+        {
+            let mut waiters = db!(txn.open_table(POOL_WAITERS))?;
+            let mut gone = Vec::new();
+            for entry in db!(waiters.iter())? {
+                let (k, v) = db!(entry)?;
+                if de::<WaiterRow>(v.value())?.pool == name {
+                    gone.push((k.value().0.to_owned(), k.value().1.to_owned()));
+                }
+            }
+            for (run, task) in gone {
+                db!(waiters.remove((run.as_str(), task.as_str())))?;
+            }
+        }
+        let change = ChangeKind::PoolChanged {
+            pool: name.to_owned(),
+        };
+        self.commit_recording(txn, vec![change])?;
+        Ok(true)
+    }
+
+    fn pools(&self) -> Result<Vec<PoolStatus>, StoreError> {
+        // A write transaction, to share `lease_live`; nothing is written.
+        let txn = db!(self.db.begin_write())?;
+        let now = Utc::now();
+        let mut out = Vec::new();
+        {
+            let mut running: BTreeMap<String, u32> = BTreeMap::new();
+            for entry in db!(db!(txn.open_table(POOL_SLOTS))?.iter())? {
+                *running.entry(db!(entry)?.1.value().to_owned()).or_default() += 1;
+            }
+            let mut waiting: BTreeMap<String, u32> = BTreeMap::new();
+            let rows: Vec<(String, WaiterRow)> = {
+                let waiters = db!(txn.open_table(POOL_WAITERS))?;
+                let mut rows = Vec::new();
+                for entry in db!(waiters.iter())? {
+                    let (k, v) = db!(entry)?;
+                    rows.push((k.value().0.to_owned(), de(v.value())?));
+                }
+                rows
+            };
+            for (run, w) in rows {
+                if lease_live(&txn, &run, None, now)? {
+                    *waiting.entry(w.pool).or_default() += 1;
+                }
+            }
+            for entry in db!(db!(txn.open_table(POOLS))?.iter())? {
+                let pool: Pool = de(db!(entry)?.1.value())?;
+                out.push(PoolStatus {
+                    running: running.get(&pool.name).copied().unwrap_or(0),
+                    waiting: waiting.get(&pool.name).copied().unwrap_or(0),
+                    pool,
+                });
+            }
+        }
+        txn.abort()
+            .map_err(|e| StoreError::backend(redb::Error::from(e)))?;
+        Ok(out)
+    }
+
+    fn claim_pool_slots(
+        &self,
+        run_id: &str,
+        fence: Option<&Fence>,
+        requests: Vec<SlotRequest>,
+    ) -> Result<BTreeMap<String, SlotGrant>, StoreError> {
+        let txn = db!(self.db.begin_write())?;
+        if db!(db!(txn.open_table(RUNS))?.get(run_id))?.is_none() {
+            return Err(StoreError::UnknownRun(run_id.to_owned()));
+        }
+        check_fence(&txn, run_id, fence)?;
+        {
+            let tasks = db!(txn.open_table(TASKS))?;
+            for r in &requests {
+                let actual = match db!(tasks.get((run_id, r.task_id.as_str())))? {
+                    Some(raw) => de::<TaskInstance>(raw.value())?.state,
+                    None => {
+                        return Err(StoreError::UnknownTask {
+                            run: run_id.to_owned(),
+                            task: r.task_id.clone(),
+                        });
+                    }
+                };
+                if actual != TaskState::Queued {
+                    return Err(StoreError::Conflict {
+                        run: run_id.to_owned(),
+                        task: r.task_id.clone(),
+                        expected: TaskState::Queued,
+                        actual,
+                    });
+                }
+            }
+        }
+        let mut grants = BTreeMap::new();
+        let mut asked = BTreeSet::new();
+        {
+            let pools = db!(txn.open_table(POOLS))?;
+            let slots = db!(txn.open_table(POOL_SLOTS))?;
+            let mut waiters = db!(txn.open_table(POOL_WAITERS))?;
+            let mut meta = db!(txn.open_table(META))?;
+            let mut seq = db!(meta.get(LAST_WAITER_SEQ))?.map_or(0, |v| v.value());
+            for r in requests {
+                let key = (run_id, r.task_id.as_str());
+                if db!(slots.get(key))?.is_some() {
+                    grants.insert(r.task_id, SlotGrant::Granted);
+                    continue;
+                }
+                if db!(pools.get(r.pool.as_str()))?.is_none() {
+                    db!(waiters.remove(key))?;
+                    grants.insert(r.task_id, SlotGrant::NoSuchPool);
+                    continue;
+                }
+                let kept = match db!(waiters.get(key))? {
+                    Some(raw) => {
+                        let w: WaiterRow = de(raw.value())?;
+                        (w.pool == r.pool).then_some(w.seq)
+                    }
+                    None => None,
+                };
+                let row = WaiterRow {
+                    pool: r.pool.clone(),
+                    priority: r.priority,
+                    seq: kept.unwrap_or_else(|| {
+                        seq += 1;
+                        seq
+                    }),
+                };
+                db!(waiters.insert(key, ser(&row)?.as_str()))?;
+                grants.insert(r.task_id, SlotGrant::Waiting);
+                asked.insert(r.pool);
+            }
+            db!(meta.insert(LAST_WAITER_SEQ, seq))?;
+        }
+        let now = Utc::now();
+        for pool in asked {
+            let size = match db!(db!(txn.open_table(POOLS))?.get(pool.as_str()))? {
+                Some(raw) => de::<Pool>(raw.value())?.slots,
+                None => 0,
+            };
+            let mut held = 0u32;
+            for entry in db!(db!(txn.open_table(POOL_SLOTS))?.iter())? {
+                if db!(entry)?.1.value() == pool {
+                    held += 1;
+                }
+            }
+            let rows: Vec<(String, String, WaiterRow)> = {
+                let waiters = db!(txn.open_table(POOL_WAITERS))?;
+                let mut rows = Vec::new();
+                for entry in db!(waiters.iter())? {
+                    let (k, v) = db!(entry)?;
+                    let w: WaiterRow = de(v.value())?;
+                    if w.pool == pool {
+                        rows.push((k.value().0.to_owned(), k.value().1.to_owned(), w));
+                    }
+                }
+                rows
+            };
+            let mut line = Vec::new();
+            for (run, task, w) in rows {
+                if lease_live(&txn, &run, Some(run_id), now)? {
+                    line.push((-w.priority, w.seq, run, task));
+                }
+            }
+            line.sort();
+            let free = size.saturating_sub(held) as usize;
+            let mut slots = db!(txn.open_table(POOL_SLOTS))?;
+            let mut waiters = db!(txn.open_table(POOL_WAITERS))?;
+            for (_, _, run, task) in line.into_iter().take(free) {
+                if run == run_id && grants.get(&task) == Some(&SlotGrant::Waiting) {
+                    db!(waiters.remove((run_id, task.as_str())))?;
+                    db!(slots.insert((run_id, task.as_str()), pool.as_str()))?;
+                    grants.insert(task, SlotGrant::Granted);
+                }
+            }
+        }
+        self.commit_recording(txn, Vec::new())?;
+        Ok(grants)
     }
 
     fn create_user(&self, user: &User) -> Result<(), StoreError> {

@@ -359,6 +359,11 @@ pub enum ChangeKind {
     },
     /// Users or access policy rules changed; API processes reload them.
     AccessChanged,
+    /// A pool was created, resized or deleted, or its slots or waiting
+    /// line changed so that a waiting task may now get a slot.
+    PoolChanged {
+        pool: String,
+    },
     /// A command for the scheduler driving the run (see
     /// [`MetadataStore::push_command`]).
     Command {
@@ -615,6 +620,63 @@ pub fn token_hash(token: &str) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+/// A named limit on how many tasks run at once, across every run and
+/// scheduler sharing the store. Tasks opt in with `pool:`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pool {
+    pub name: String,
+    /// Tasks of the pool running at once; `0` holds them all back.
+    pub slots: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// A pool and how it is used right now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolStatus {
+    pub pool: Pool,
+    /// Slots held: tasks granted a slot and not finished yet.
+    pub running: u32,
+    /// Tasks waiting for a slot, of runs whose scheduler is alive.
+    pub waiting: u32,
+}
+
+/// A queued task of a run asking for a slot of its pool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlotRequest {
+    pub task_id: String,
+    pub pool: String,
+    /// Higher goes first; equal priorities go in the order they asked.
+    pub priority: i32,
+}
+
+/// The answer to a [`SlotRequest`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlotGrant {
+    /// The task holds a slot until it stops running.
+    Granted,
+    /// No slot for it yet; it keeps its place in line.
+    Waiting,
+    /// The pool doesn't exist.
+    NoSuchPool,
+}
+
+/// A pool name is letters, digits and `_ . -`.
+pub fn check_pool_name(name: &str) -> Result<(), StoreError> {
+    let valid = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
+    if valid {
+        Ok(())
+    } else {
+        Err(StoreError::Invalid(format!(
+            "invalid pool name `{name}`: use letters, digits and `_ . -`"
+        )))
+    }
 }
 
 /// One line of the access policy, in Casbin's terms: `p` rules are
@@ -1110,6 +1172,40 @@ pub trait MetadataStore: Clone + Send + Sync + 'static {
         partition: Option<&str>,
         by: &str,
     ) -> impl Future<Output = Result<Materialization, StoreError>> + Send;
+
+    // --- Pools ---
+
+    /// Creates or updates a pool (name checked with [`check_pool_name`]),
+    /// with a [`ChangeKind::PoolChanged`].
+    fn set_pool(&self, pool: &Pool) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// Deletes a pool and its waiting line; `false` if there was none.
+    /// Tasks holding its slots keep running; waiting ones are told
+    /// [`SlotGrant::NoSuchPool`] when they ask again.
+    fn delete_pool(&self, name: &str) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Every pool with its use, by name.
+    fn pools(&self) -> impl Future<Output = Result<Vec<PoolStatus>, StoreError>> + Send;
+
+    /// Asks for pool slots for queued tasks of `run_id` (`fence` as for
+    /// [`MetadataStore::commit_batch_fenced`]; each task must be
+    /// `queued`). A task gets a slot when its pool has one free that no
+    /// task ahead of it in line is owed: the line is ordered by priority,
+    /// then by when each task first asked, and only counts tasks of runs
+    /// with a live lease (or of `run_id`). A task that doesn't get one
+    /// joins the line, or keeps its place. Asking again for a task that
+    /// holds a slot is [`SlotGrant::Granted`].
+    ///
+    /// A slot is held until a commit moves the task out of `running`
+    /// (or out of `queued` without starting it), or the run finishes;
+    /// [`MetadataStore::commit_tasks`] then releases it, recording
+    /// [`ChangeKind::PoolChanged`]. Leaving the line records one too.
+    fn claim_pool_slots(
+        &self,
+        run_id: &str,
+        fence: Option<&Fence>,
+        requests: Vec<SlotRequest>,
+    ) -> impl Future<Output = Result<BTreeMap<String, SlotGrant>, StoreError>> + Send;
 
     // --- Access ---
 

@@ -73,6 +73,10 @@ pub struct DagSpec {
     /// written before it existed keep their hash.
     #[serde(default = "default_max_active_runs", skip_serializing_if = "is_one")]
     pub max_active_runs: u32,
+    /// Which tasks get a pool slot first when several wait for one:
+    /// higher goes first (default 0). Tasks can override it.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub priority: i32,
     /// Values inherited by every task that does not override them.
     #[serde(default)]
     pub defaults: TaskDefaults,
@@ -141,6 +145,8 @@ pub struct TaskDefaults {
     pub retry_delay_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -162,6 +168,13 @@ pub struct TaskSpec {
     /// each is recorded as materialised for the run's partition.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outputs: Vec<String>,
+    /// A pool (see `sewers pool`) whose slots limit how many of its tasks
+    /// run at once, across every run and scheduler.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
+    /// Overrides the DAG's `priority` for this task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<i32>,
     pub run: RunSpec,
 }
 
@@ -200,6 +213,16 @@ impl TaskSpec {
 
     pub fn effective_timeout_secs(&self, defaults: &TaskDefaults) -> Option<u64> {
         self.timeout_secs.or(defaults.timeout_secs)
+    }
+
+    /// The task's pool, if it uses one.
+    pub fn effective_pool<'a>(&'a self, defaults: &'a TaskDefaults) -> Option<&'a str> {
+        self.pool.as_deref().or(defaults.pool.as_deref())
+    }
+
+    /// The task's priority in pool lines.
+    pub fn effective_priority(&self, dag: &DagSpec) -> i32 {
+        self.priority.unwrap_or(dag.priority)
     }
 }
 
@@ -250,6 +273,8 @@ pub enum DagError {
     Partitions(PartitionError),
     #[error("invalid asset `{key}`: {reason}")]
     InvalidAsset { key: String, reason: String },
+    #[error("invalid pool name `{0}`: use letters, digits and `_ . -`")]
+    InvalidPool(String),
     #[error("`catchup` needs `schedule: partitions`, or a cron schedule on an unpartitioned DAG")]
     InvalidCatchup,
     #[error(
@@ -374,6 +399,12 @@ impl Dag {
         }
         if spec.max_active_runs == 0 {
             return Err(DagError::ZeroActiveRuns);
+        }
+        let pools = spec.tasks.iter().map(|t| &t.pool);
+        for pool in pools.chain([&spec.defaults.pool]).flatten() {
+            if crate::store::check_pool_name(pool).is_err() {
+                return Err(DagError::InvalidPool(pool.clone()));
+            }
         }
         let partitions = spec
             .partitions
@@ -1022,6 +1053,42 @@ tasks:
             Some(utc("2026-01-01T12:00:10Z"))
         );
         assert_eq!(parse(DIAMOND).unwrap().next_fire_after(Utc::now()), None);
+    }
+
+    #[test]
+    fn tasks_can_use_pools_and_priorities() {
+        let yaml = "name: p\npriority: 5\ndefaults: { pool: warehouse }\ntasks:\n  - { id: a, run: { type: empty } }\n  - { id: b, pool: api, priority: 9, run: { type: empty } }\n";
+        let dag = Dag::from_yaml_str(yaml, Path::new("."), &registry()).unwrap();
+        let spec = dag.spec();
+        let (a, b) = (&spec.tasks[0], &spec.tasks[1]);
+        assert_eq!(a.effective_pool(&spec.defaults), Some("warehouse"));
+        assert_eq!(b.effective_pool(&spec.defaults), Some("api"));
+        assert_eq!(a.effective_priority(spec), 5);
+        assert_eq!(b.effective_priority(spec), 9);
+        let plain = parse(DIAMOND).unwrap();
+        let t = &plain.spec().tasks[0];
+        assert_eq!(t.effective_pool(&plain.spec().defaults), None);
+        assert_eq!(t.effective_priority(plain.spec()), 0);
+        // Pool names are checked where they are written.
+        for bad in ["defaults: { pool: 'no spaces' }\n", ""] {
+            let task_pool = if bad.is_empty() { ", pool: ''" } else { "" };
+            let yaml = format!(
+                "name: p\n{bad}tasks:\n  - {{ id: a{task_pool}, run: {{ type: empty }} }}\n"
+            );
+            assert!(
+                matches!(
+                    Dag::from_yaml_str(&yaml, Path::new("."), &registry()),
+                    Err(DagError::InvalidPool(_))
+                ),
+                "{yaml}"
+            );
+        }
+        // DAGs that don't use them keep their hash.
+        let yaml = serde_json::to_string(plain.spec()).unwrap();
+        assert!(
+            !yaml.contains("pool") && !yaml.contains("priority"),
+            "{yaml}"
+        );
     }
 
     #[test]

@@ -323,6 +323,63 @@ async fn concurrent_promoters_never_exceed_max_active_runs() {
 }
 
 #[tokio::test]
+async fn racing_claims_never_overfill_a_pool() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let schema = db.schema().await;
+    // One store per scheduler process, each claiming for its own runs.
+    let mut stores = Vec::new();
+    for _ in 0..8 {
+        stores.push(PgStore::from_pool(db.pool(&schema).await).await.unwrap());
+    }
+    stores[0]
+        .set_pool(&sewers_core::Pool {
+            name: "p".into(),
+            slots: 3,
+            description: None,
+        })
+        .await
+        .unwrap();
+    let dag = two_task_dag("d");
+    for (i, store) in stores.iter().enumerate() {
+        let run = format!("r{i}");
+        store.create_run(&run, &dag).await.unwrap();
+        store
+            .acquire_lease(&run, &run, std::time::Duration::from_secs(60))
+            .await
+            .unwrap();
+        let mut ti = TaskInstance::new("a");
+        ti.state = TaskState::Queued;
+        store
+            .commit_batch(&run, vec![(TaskState::Pending, ti)])
+            .await
+            .unwrap();
+    }
+    let runs: Vec<String> = (0..stores.len()).map(|i| format!("r{i}")).collect();
+    let claims = stores.iter().zip(&runs).map(|(store, run)| {
+        store.claim_pool_slots(
+            run,
+            None,
+            vec![sewers_core::SlotRequest {
+                task_id: "a".into(),
+                pool: "p".into(),
+                priority: 0,
+            }],
+        )
+    });
+    let granted = futures_util::future::join_all(claims)
+        .await
+        .into_iter()
+        .filter(|g| g.as_ref().unwrap()["a"] == sewers_core::SlotGrant::Granted)
+        .count();
+    assert_eq!(granted, 3);
+    let status = &stores[0].pools().await.unwrap()[0];
+    assert_eq!((status.running, status.waiting), (3, 5));
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn racing_registrations_give_an_asset_one_producer() {
     let Some(db) = TestDb::new().await else {
         return;

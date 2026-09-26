@@ -42,8 +42,9 @@ pub use state::{RunState, TaskState};
 pub use store::{
     AssetRecord, BUILT_IN_ROLES, Change, ChangeCursor, ChangeKind, CommandRecord, DagRecord, Fence,
     Lease, Materialization, MaterializationQuery, MetadataStore, NewMaterialization, NewRun,
-    PolicyRule, Producer, RunCommand, RunCursor, RunPage, RunQuery, RunRecord, RunTrigger,
-    StoreError, TaskInstance, TaskProducer, User, check_materializations, check_user_name,
-    dag_hash, dag_outputs, lease_expiry, token_hash,
+    PolicyRule, Pool, PoolStatus, Producer, RunCommand, RunCursor, RunPage, RunQuery, RunRecord,
+    RunTrigger, SlotGrant, SlotRequest, StoreError, TaskInstance, TaskProducer, User,
+    check_materializations, check_pool_name, check_user_name, dag_hash, dag_outputs, lease_expiry,
+    token_hash,
 };
 pub use trigger::{Readiness, TriggerRule, UpstreamCounts};

@@ -14,6 +14,7 @@
 pub mod access;
 pub mod assets;
 pub mod logs;
+pub mod pools;
 
 use std::path::Path;
 use std::time::Duration;
@@ -74,6 +75,7 @@ where
     acknowledging_commands_needs_the_lease(fresh().await).await;
     assets::run_all(&mut fresh).await;
     access::run_all(&mut fresh).await;
+    pools::run_all(&mut fresh).await;
 }
 
 /// A two-task DAG (`a` -> `b`) of `empty` tasks named `name`.

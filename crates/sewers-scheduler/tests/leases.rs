@@ -490,4 +490,21 @@ impl MetadataStore for Stealable {
     async fn remove_policy_rule(&self, rule: &sewers_core::PolicyRule) -> Result<bool, StoreError> {
         self.inner.remove_policy_rule(rule).await
     }
+    async fn set_pool(&self, pool: &sewers_core::Pool) -> Result<(), StoreError> {
+        self.inner.set_pool(pool).await
+    }
+    async fn delete_pool(&self, name: &str) -> Result<bool, StoreError> {
+        self.inner.delete_pool(name).await
+    }
+    async fn pools(&self) -> Result<Vec<sewers_core::PoolStatus>, StoreError> {
+        self.inner.pools().await
+    }
+    async fn claim_pool_slots(
+        &self,
+        run_id: &str,
+        fence: Option<&Fence>,
+        requests: Vec<sewers_core::SlotRequest>,
+    ) -> Result<std::collections::BTreeMap<String, sewers_core::SlotGrant>, StoreError> {
+        self.inner.claim_pool_slots(run_id, fence, requests).await
+    }
 }

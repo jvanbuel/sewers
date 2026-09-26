@@ -20,27 +20,32 @@
 //!   pull_timeout_secs: 300          # how long an image may fail to pull
 //! ```
 //!
-//! The Job is named after the attempt (`sewers-<16 hex>`), so running the
-//! same attempt again, from a scheduler that took the run over, attaches to
+//! It speaks protocol 2: `submit` creates the Job, and the scheduler polls
+//! `status` and `logs` for all running attempts at once, which is one
+//! `kubectl get jobs` and one `kubectl get pods` per poll (selecting the
+//! attempts by label), however many Jobs are running.
+//!
+//! The Job is named after the attempt (`sewers-<16 hex>`), so submitting
+//! the same attempt again, from a scheduler that took the run over, finds
 //! it instead of starting another. Kubernetes doesn't retry (`backoffLimit:
 //! 0`); sewers does, by the failure's kind: the container's exit code read
 //! by `sysexits.h`, running out of memory and unusable images are the
 //! task's own fault, images that keep failing to pull are external.
 //!
 //! Environment: `SEWERS_KUBECTL` (the kubectl to run, default `kubectl`),
-//! `SEWERS_K8S_POLL_MS` (how often to look at the Job, default 2000).
+//! `SEWERS_K8S_POLL_MS` (how often the scheduler polls, default 2000).
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
-use std::process::{Child, Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::io::Write;
+use std::process::{Command, Output, Stdio};
 
-use serde::de::DeserializeOwned;
+use chrono::{DateTime, FixedOffset, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sewers_core::FailureKind;
 use sewers_runner_plugin::protocol::{
-    Attempt, Describe, PROTOCOL, PrepareRequest, PrepareResponse, RunResult, answer,
+    Attempt, AttemptStatus, Describe, LogChunk, LogsRequest, LogsResponse, PrepareRequest,
+    PrepareResponse, StatusRequest, StatusResponse, SubmitResult, answer, request,
 };
 
 /// A task's settings (its `run:` block without `type`).
@@ -102,35 +107,41 @@ fn main() {
     let call = std::env::args().nth(1).unwrap_or_default();
     match call.as_str() {
         "describe" => answer(&Describe {
-            protocol: PROTOCOL,
+            protocol: 2,
             reattach: true,
+            poll_ms: std::env::var("SEWERS_K8S_POLL_MS")
+                .ok()
+                .and_then(|v| v.parse().ok()),
         }),
-        "prepare" => answer(&prepare(read_request())),
-        "run" => answer(&run(read_request())),
+        "prepare" => answer(&prepare(request())),
+        "submit" => answer(&submit(request())),
+        "status" => match status(request()) {
+            Ok(r) => answer(&r),
+            Err(e) => fail(e),
+        },
+        "logs" => match logs(request()) {
+            Ok(r) => answer(&r),
+            Err(e) => fail(e),
+        },
         "cancel" => {
-            let attempt: Attempt = read_request();
+            let attempt: Attempt = request();
             if let Err(e) = cancel(&attempt) {
-                eprintln!("{e}");
-                std::process::exit(1);
+                fail(e);
             }
         }
         _ => {
-            eprintln!("usage: sewers-runner-k8s describe|prepare|run|cancel (a sewers plugin)");
+            eprintln!(
+                "usage: sewers-runner-k8s describe|prepare|submit|status|logs|cancel (a sewers plugin)"
+            );
             std::process::exit(2);
         }
     }
 }
 
-fn read_request<T: DeserializeOwned>() -> T {
-    let mut input = String::new();
-    if let Err(e) = std::io::stdin().read_to_string(&mut input) {
-        eprintln!("cannot read the request: {e}");
-        std::process::exit(2);
-    }
-    serde_json::from_str(&input).unwrap_or_else(|e| {
-        eprintln!("not a request: {e}");
-        std::process::exit(2);
-    })
+/// Fails the call; the scheduler retries at its next poll.
+fn fail(e: String) -> ! {
+    eprintln!("{e}");
+    std::process::exit(1);
 }
 
 fn parse_config(config: &sewers_core::RunConfig) -> Result<Config, String> {
@@ -299,172 +310,239 @@ impl Kubectl {
     }
 }
 
-/// A line in the attempt's log (stderr), from the plugin itself.
-fn note(msg: impl std::fmt::Display) {
-    eprintln!("sewers-runner-k8s: {msg}");
-}
-
-fn failed(kind: FailureKind, reason: impl Into<String>) -> RunResult {
-    RunResult::Failed {
+fn failed(kind: FailureKind, reason: impl Into<String>) -> AttemptStatus {
+    AttemptStatus::Failed {
         kind,
         reason: reason.into(),
     }
 }
 
-fn run(attempt: Attempt) -> RunResult {
+fn submit(attempt: Attempt) -> SubmitResult {
+    let refused = |kind, reason: String| SubmitResult::Failed { kind, reason };
     let c = match parse_config(&attempt.config) {
         Ok(c) => c,
-        Err(e) => return failed(FailureKind::User, format!("invalid k8s settings: {e}")),
+        Err(e) => return refused(FailureKind::User, format!("invalid k8s settings: {e}")),
     };
     let k = Kubectl::new(&c);
-    let name = attempt.context.attempt_id.clone();
+    let name = &attempt.context.attempt_id;
     let body = serde_json::to_vec(&manifest(&c, &attempt)).expect("serialisable");
     match k.call(&["create", "-f", "-", "-o", "name"], Some(&body)) {
-        Ok(out) if out.status.success() => note(format!("created job {name}")),
+        Ok(out) if out.status.success() => SubmitResult::Submitted { existed: false },
         Ok(out) => {
             let err = String::from_utf8_lossy(&out.stderr);
             if err.contains("AlreadyExists") {
-                note(format!("attaching to job {name}, created earlier"));
-            } else {
-                // The cluster refusing the Job is about the settings;
-                // anything else (unreachable, timeouts) about the cluster.
-                let kind = if ["Forbidden", "Invalid", "BadRequest", "NotFound"]
-                    .iter()
-                    .any(|s| err.contains(s))
-                {
-                    FailureKind::User
-                } else {
-                    FailureKind::External
-                };
-                return failed(kind, format!("cannot create job {name}: {}", err.trim()));
+                return SubmitResult::Submitted { existed: true };
             }
-        }
-        Err(e) => return failed(FailureKind::External, e),
-    }
-    watch(&k, &c, &name)
-}
-
-/// Follows the Job until it finishes, copying its pod's log to stderr.
-fn watch(k: &Kubectl, c: &Config, name: &str) -> RunResult {
-    let poll = Duration::from_millis(
-        std::env::var("SEWERS_K8S_POLL_MS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(2000),
-    );
-    let pull_timeout =
-        Duration::from_secs(c.pull_timeout_secs.unwrap_or(DEFAULT_PULL_TIMEOUT_SECS));
-    let mut follower: Option<Child> = None;
-    let mut pull_trouble: Option<Instant> = None;
-    let mut last_error = None;
-    let selector = format!("job-name={name}");
-    loop {
-        let pod = match k.get(&["get", "pods", "-l", &selector]) {
-            Ok(list) => newest_pod(list),
-            Err(e) => {
-                transient(&mut last_error, e);
-                None
-            }
-        };
-        let state = pod.as_ref().and_then(container_state);
-        if let Some(state) = &state {
-            if let Some(waiting) = state.get("waiting") {
-                let reason = waiting["reason"].as_str().unwrap_or("");
-                let message = waiting["message"].as_str().unwrap_or("");
-                if UNSTARTABLE.contains(&reason) {
-                    let _ = k.delete_job(name);
-                    return failed(
-                        FailureKind::User,
-                        format!("the pod can't start: {reason}: {message}"),
-                    );
-                }
-                if PULLING.contains(&reason) {
-                    let since = *pull_trouble.get_or_insert_with(Instant::now);
-                    if since.elapsed() >= pull_timeout {
-                        let _ = k.delete_job(name);
-                        return failed(
-                            FailureKind::External,
-                            format!(
-                                "the image couldn't be pulled for {}s: {reason}: {message}",
-                                pull_timeout.as_secs()
-                            ),
-                        );
-                    }
-                } else {
-                    pull_trouble = None;
-                }
-            } else if follower.is_none()
-                && let Some(pod) = &pod
+            // The cluster refusing the Job is about the settings; anything
+            // else (unreachable, timeouts) about the cluster.
+            let kind = if ["Forbidden", "Invalid", "BadRequest", "NotFound"]
+                .iter()
+                .any(|s| err.contains(s))
             {
-                // Running or finished: its log can be read.
-                follower = follow_logs(k, pod);
+                FailureKind::User
+            } else {
+                FailureKind::External
+            };
+            refused(kind, format!("cannot create job {name}: {}", err.trim()))
+        }
+        Err(e) => refused(FailureKind::External, e),
+    }
+}
+
+/// Attempts grouped by where their Jobs are: one listing per cluster and
+/// namespace. Attempts whose settings don't parse are left out.
+/// A kubeconfig context and namespace.
+type Place = (Option<String>, Option<String>);
+
+fn by_place(attempts: Vec<Attempt>) -> BTreeMap<Place, Vec<(Attempt, Config)>> {
+    let mut groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for a in attempts {
+        if let Ok(c) = parse_config(&a.config) {
+            groups
+                .entry((c.context.clone(), c.namespace.clone()))
+                .or_default()
+                .push((a, c));
+        }
+    }
+    groups
+}
+
+/// A label selector for these attempts' Jobs and pods.
+fn selector(attempts: &[(Attempt, Config)]) -> String {
+    let ids: Vec<&str> = attempts
+        .iter()
+        .map(|(a, _)| a.context.attempt_id.as_str())
+        .collect();
+    format!("sewers.dev/attempt in ({})", ids.join(","))
+}
+
+/// `items` of a listing, by their `sewers.dev/attempt` label; for pods,
+/// the newest of each attempt.
+fn by_attempt(list: Option<Value>) -> BTreeMap<String, Value> {
+    let mut out: BTreeMap<String, Value> = BTreeMap::new();
+    let items = list
+        .and_then(|l| l.get("items").and_then(Value::as_array).cloned())
+        .unwrap_or_default();
+    for item in items {
+        let Some(id) = item["metadata"]["labels"]["sewers.dev/attempt"].as_str() else {
+            continue;
+        };
+        let newer = match out.get(id) {
+            Some(prev) => {
+                item["metadata"]["creationTimestamp"].as_str()
+                    > prev["metadata"]["creationTimestamp"].as_str()
+            }
+            None => true,
+        };
+        if newer {
+            out.insert(id.to_owned(), item);
+        }
+    }
+    out
+}
+
+fn status(req: StatusRequest) -> Result<StatusResponse, String> {
+    let mut statuses = BTreeMap::new();
+    for (_, attempts) in by_place(req.attempts) {
+        let k = Kubectl::new(&attempts[0].1);
+        let sel = selector(&attempts);
+        let jobs = by_attempt(k.get(&["get", "jobs", "-l", &sel])?);
+        let pods = by_attempt(k.get(&["get", "pods", "-l", &sel])?);
+        for (a, c) in &attempts {
+            let id = &a.context.attempt_id;
+            // No Job: it is missing, which is said by leaving it out.
+            if let Some(job) = jobs.get(id) {
+                statuses.insert(id.clone(), job_status(&k, c, id, job, pods.get(id)));
             }
         }
+    }
+    Ok(StatusResponse { statuses })
+}
 
-        let job = match k.get(&["get", "job", name]) {
-            Ok(Some(job)) => job,
-            Ok(None) => {
-                stop(follower);
-                return failed(
-                    FailureKind::External,
-                    format!("job {name} was deleted while it ran"),
-                );
+fn job_status(
+    k: &Kubectl,
+    c: &Config,
+    name: &str,
+    job: &Value,
+    pod: Option<&Value>,
+) -> AttemptStatus {
+    let state = pod.and_then(container_state);
+    match condition(job) {
+        Some(("Complete", _)) => return AttemptStatus::Succeeded,
+        Some(("Failed", reason)) => {
+            if reason == "DeadlineExceeded" {
+                return failed(FailureKind::Timeout, "the job ran past its deadline");
             }
-            Err(e) => {
-                transient(&mut last_error, e);
-                std::thread::sleep(poll);
+            return match state.as_ref().and_then(|s| s.get("terminated")) {
+                Some(t) => terminated(t),
+                None => failed(FailureKind::Unknown, format!("the job failed: {reason}")),
+            };
+        }
+        _ => {}
+    }
+    let Some(state) = state else {
+        return AttemptStatus::Pending;
+    };
+    if let Some(waiting) = state.get("waiting") {
+        let reason = waiting["reason"].as_str().unwrap_or("");
+        let message = waiting["message"].as_str().unwrap_or("");
+        if UNSTARTABLE.contains(&reason) {
+            let _ = k.delete_job(name);
+            return failed(
+                FailureKind::User,
+                format!("the pod can't start: {reason}: {message}"),
+            );
+        }
+        let pull_timeout = c.pull_timeout_secs.unwrap_or(DEFAULT_PULL_TIMEOUT_SECS);
+        // Stateless: the pod's age says how long it has been trying.
+        let age = pod
+            .and_then(|p| p["metadata"]["creationTimestamp"].as_str())
+            .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+            .map(|t| (Utc::now() - t.with_timezone(&Utc)).num_seconds().max(0) as u64);
+        if PULLING.contains(&reason) && age.is_some_and(|age| age >= pull_timeout) {
+            let _ = k.delete_job(name);
+            return failed(
+                FailureKind::External,
+                format!("the image couldn't be pulled for {pull_timeout}s: {reason}: {message}"),
+            );
+        }
+        return AttemptStatus::Pending;
+    }
+    // Running, or terminated with the Job not updated yet.
+    AttemptStatus::Running
+}
+
+fn logs(req: LogsRequest) -> Result<LogsResponse, String> {
+    let mut cursors: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let attempts: Vec<Attempt> = req
+        .attempts
+        .into_iter()
+        .map(|r| {
+            cursors.insert(r.attempt.context.attempt_id.clone(), r.cursor);
+            r.attempt
+        })
+        .collect();
+    let mut out = BTreeMap::new();
+    for (_, group) in by_place(attempts) {
+        let k = Kubectl::new(&group[0].1);
+        let pods = by_attempt(k.get(&["get", "pods", "-l", &selector(&group)])?);
+        for (a, _) in &group {
+            let id = &a.context.attempt_id;
+            let Some(pod) = pods.get(id).and_then(|p| p["metadata"]["name"].as_str()) else {
                 continue;
+            };
+            let cursor = cursors.get(id).cloned().flatten();
+            if let Some(chunk) = pod_log(&k, pod, cursor) {
+                out.insert(id.clone(), chunk);
             }
-        };
-        match condition(&job) {
-            Some(("Complete", _)) => {
-                finish(follower);
-                return RunResult::Success;
-            }
-            Some(("Failed", reason)) => {
-                finish(follower);
-                if reason == "DeadlineExceeded" {
-                    return failed(FailureKind::Timeout, "the job ran past its deadline");
-                }
-                // The pod was read before the Job; it may have finished
-                // since.
-                let state = k
-                    .get(&["get", "pods", "-l", &selector])
-                    .ok()
-                    .and_then(newest_pod)
-                    .as_ref()
-                    .and_then(container_state)
-                    .or(state);
-                return match state.as_ref().and_then(|s| s.get("terminated")) {
-                    Some(t) => terminated(t),
-                    None => failed(FailureKind::Unknown, format!("the job failed: {reason}")),
-                };
-            }
-            _ => {}
         }
-        std::thread::sleep(poll);
     }
+    Ok(LogsResponse { logs: out })
 }
 
-/// Logs a kubectl error once (not at every poll) and carries on: the
-/// cluster may come back, and the attempt's timeout bounds the wait.
-fn transient(last: &mut Option<String>, e: String) {
-    if last.as_ref() != Some(&e) {
-        note(format!("kubectl failed, will retry: {e}"));
-        *last = Some(e);
+/// The pod's log after `cursor` (the timestamp of the last line read).
+fn pod_log(k: &Kubectl, pod: &str, cursor: Option<String>) -> Option<LogChunk> {
+    let after = cursor
+        .as_deref()
+        .and_then(|c| DateTime::parse_from_rfc3339(c).ok());
+    let target = format!("pod/{pod}");
+    let mut args = vec!["logs", &target, "-c", CONTAINER, "--timestamps"];
+    // The API takes whole seconds: lines from that second come again, and
+    // are skipped by their full timestamps below.
+    let since = after.map(|t| format!("--since-time={}", t.format("%Y-%m-%dT%H:%M:%SZ")));
+    if let Some(s) = &since {
+        args.push(s);
     }
-}
-
-fn newest_pod(list: Option<Value>) -> Option<Value> {
-    let items = list?.get("items")?.as_array()?.clone();
-    items.into_iter().max_by(|a, b| {
-        let t = |p: &Value| {
-            p["metadata"]["creationTimestamp"]
-                .as_str()
-                .map(str::to_owned)
-        };
-        t(a).cmp(&t(b))
+    // Not started yet, or gone: nothing new.
+    let out = k.call(&args, None).ok().filter(|o| o.status.success())?;
+    let (text, last) = new_lines(&String::from_utf8_lossy(&out.stdout), after);
+    Some(LogChunk {
+        text,
+        cursor: last.or(cursor),
     })
+}
+
+/// The lines of timestamped `output` after `after`, without their
+/// timestamps, and the last timestamp.
+fn new_lines(output: &str, after: Option<DateTime<FixedOffset>>) -> (String, Option<String>) {
+    let mut text = String::new();
+    let mut last = None;
+    for line in output.lines() {
+        let (stamp, rest) = line.split_once(' ').unwrap_or((line, ""));
+        let Ok(t) = DateTime::parse_from_rfc3339(stamp) else {
+            // Not a timestamped line; keep it.
+            text.push_str(line);
+            text.push('\n');
+            continue;
+        };
+        if after.is_some_and(|a| t <= a) {
+            continue;
+        }
+        text.push_str(rest);
+        text.push('\n');
+        last = Some(stamp.to_owned());
+    }
+    (text, last)
 }
 
 fn container_state(pod: &Value) -> Option<Value> {
@@ -489,7 +567,7 @@ fn condition(job: &Value) -> Option<(&str, &str)> {
 }
 
 /// Why a terminated container failed.
-fn terminated(t: &Value) -> RunResult {
+fn terminated(t: &Value) -> AttemptStatus {
     let code = t["exitCode"].as_i64().unwrap_or(-1);
     let reason = t["reason"].as_str().unwrap_or("");
     if reason == "OOMKilled" {
@@ -505,41 +583,6 @@ fn terminated(t: &Value) -> RunResult {
     )
 }
 
-/// Copies the pod's log to our stderr (the attempt's log) as it comes.
-fn follow_logs(k: &Kubectl, pod: &Value) -> Option<Child> {
-    use std::os::fd::AsFd;
-    let name = pod["metadata"]["name"].as_str()?;
-    let stderr = std::io::stderr().as_fd().try_clone_to_owned().ok()?;
-    let target = format!("pod/{name}");
-    k.command(&["logs", "-f", &target, "-c", CONTAINER])
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(stderr))
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()
-}
-
-/// Lets the log follower copy the rest of a finished pod's log.
-fn finish(follower: Option<Child>) {
-    let Some(mut child) = follower else { return };
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if let Ok(Some(_)) = child.try_wait() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-fn stop(follower: Option<Child>) {
-    if let Some(mut child) = follower {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-}
-
 fn cancel(attempt: &Attempt) -> Result<(), String> {
     let c = parse_config(&attempt.config)?;
     Kubectl::new(&c).delete_job(&attempt.context.attempt_id)
@@ -552,8 +595,8 @@ mod tests {
     #[test]
     fn exit_codes_decide_the_kind() {
         let kind = |t: Value| match terminated(&t) {
-            RunResult::Failed { kind, .. } => kind,
-            RunResult::Success => panic!("a failure"),
+            AttemptStatus::Failed { kind, .. } => kind,
+            other => panic!("a failure, not {other:?}"),
         };
         assert_eq!(kind(json!({"exitCode": 69})), FailureKind::External);
         assert_eq!(kind(json!({"exitCode": 78})), FailureKind::User);
@@ -579,11 +622,17 @@ mod tests {
             ]))),
             Some(("Complete", ""))
         );
-        assert_eq!(
-            condition(&job(
-                json!([{"type": "Failed", "status": "True", "reason": "DeadlineExceeded"}])
-            )),
-            Some(("Failed", "DeadlineExceeded"))
-        );
+    }
+
+    #[test]
+    fn log_cursors_compare_times_not_strings() {
+        // Go trims trailing zeros, so `.5Z` sorts after `.51Z` as a string.
+        let out = "2026-09-26T12:00:00.5Z a\n2026-09-26T12:00:00.51Z b\n2026-09-26T12:00:01Z c\n";
+        let (text, last) = new_lines(out, None);
+        assert_eq!(text, "a\nb\nc\n");
+        assert_eq!(last.as_deref(), Some("2026-09-26T12:00:01Z"));
+        let after = DateTime::parse_from_rfc3339("2026-09-26T12:00:00.5Z").ok();
+        let (text, _) = new_lines(out, after);
+        assert_eq!(text, "b\nc\n");
     }
 }

@@ -48,6 +48,50 @@ first.
   plugin sets `activeDeadlineSeconds`), which holds even if no scheduler
   is left.
 
+## Protocol 2: the scheduler waits, the plugin answers
+
+In version 1 a plugin's `run` blocks for the whole attempt: a process per
+running attempt, each polling its own Job. That is Airflow's operator
+model, and Airflow's own fix for it (deferrable operators and a separate
+triggerer) shows the shape of the answer: split "start the work" from
+"wait for it". In version 2:
+
+- `submit` starts an attempt and returns; `status`, `logs` and `cancel`
+  answer questions about attempts.
+- **One poll loop per plugin** (`sewers_runner_plugin::remote`) asks
+  `status` about all its running attempts in one call, then `logs` for
+  those that started, in one call, and hands each attempt its news. A
+  waiting attempt costs no process, no thread, and no API calls of its own:
+  the Kubernetes plugin answers `status` with one `kubectl get jobs` and one
+  `kubectl get pods`, selecting every attempt by label (`sewers.dev/attempt
+  in (…)`).
+- **Log cursors** are the plugin's (the Kubernetes and Docker plugins use
+  the last line's timestamp; the API takes whole seconds, so they re-read
+  that second and skip what they had). The scheduler keeps them in memory:
+  after a takeover the new scheduler reads the log from the start once,
+  instead of storing a cursor per poll.
+- **The backend is a trait** (`remote::Backend`: submit, status, logs,
+  cancel), and `RemoteRunner` turns any backend into a `TaskRunner`. A
+  version-2 plugin is one backend; one written in Rust and linked in would
+  be another, with the same waiting, timeouts and reattaching.
+
+Costs: news arrives at the poll interval (2 s by default) instead of at
+once; a push (a Kubernetes watch) would be quicker but must be resumed
+after every restart, which polling gets for free. One `status` call for
+thousands of attempts is a big request; batching by chunks would be the
+next step.
+
+## The Docker plugin
+
+`sewers-runner-docker` runs attempts as containers named after them
+(`docker run --name` fails if it exists, which is the atomic create).
+`status` is one `docker inspect` of every attempt; logs are `docker logs
+--timestamps --since`, stdout and stderr merged by time. Finished containers
+are kept for `SEWERS_DOCKER_KEEP_SECS` (an hour) and swept on the next
+submit. Its tests run against the real daemon (`SEWERS_TEST_DOCKER`),
+including a scheduler dying mid-task and another reattaching to the
+container.
+
 ## The Kubernetes plugin
 
 `sewers-runner-k8s` runs each attempt as a Job named after the attempt.
@@ -55,8 +99,10 @@ first.
 - **Through `kubectl`**, not a client library: kubeconfig contexts,
   in-cluster service accounts and cloud auth plugins (EKS, GKE, AKS) work
   as they do for the people running it, and every call it makes is one
-  they can run themselves. The cost is needing `kubectl` next to it, and
-  polling (every 2 s) instead of a watch.
+  they can run themselves. The cost is needing `kubectl` next to it.
+- **Stateless answers.** Each call is a new process, so nothing is
+  remembered between polls: how long an image has failed to pull is read
+  from the pod's age.
 - **Kubernetes doesn't retry** (`backoffLimit: 0`): sewers does, by kind.
   The container's exit code is read by `sysexits.h` like a process task's;
   `OOMKilled`, invalid images and missing config maps or secrets are the
@@ -72,9 +118,9 @@ first.
 - **Plugins are trusted.** They run with the scheduler's user and
   environment. A Wasm component interface (WIT) would sandbox them, at the
   cost of a much harder plugin to write.
-- **One `kubectl` per poll.** Fine for dozens of concurrent Jobs; for
-  thousands, a client library with a shared watch (an informer) would
-  replace polling.
+- **Two `kubectl` listings per poll**, plus one `kubectl logs` per running
+  pod. Fine for hundreds of concurrent Jobs; for thousands, a client
+  library with a shared watch (an informer) would replace polling.
 - **Executor and operator are one thing.** A plugin is both *what* a task
   does and *where* it runs. Airflow separates them (a `PythonOperator` can
   run on Celery or Kubernetes); here, a Python task on Kubernetes is a
@@ -87,6 +133,10 @@ try; cancelling cancels the remote attempt), `sewers-runner-plugin/tests/
 host.rs` (discovery, prepare, logs, failure kinds, timeouts, detaching, with
 shell-script plugins), `sewers/tests/cli.rs`
 (`plugins_add_task_types_without_rebuilding`),
-`sewers-runner-k8s/tests/fake_cluster.rs` (the plugin against a scripted
-`kubectl`), and `sewers-runner-k8s/tests/cluster.rs` (a real cluster;
-set `SEWERS_TEST_KUBE`, as CI does with kind).
+`sewers-runner-plugin/tests/remote.rs` (protocol 2 against a scripted
+plugin: batching, incremental logs, reattaching, timeouts, disappearing
+work), `sewers-runner-k8s/tests/fake_cluster.rs` (the plugin against a
+scripted `kubectl`), `sewers-runner-k8s/tests/cluster.rs` (a real cluster;
+set `SEWERS_TEST_KUBE`, as CI does with kind), and
+`sewers-runner-docker/tests/docker.rs` (a real Docker daemon; set
+`SEWERS_TEST_DOCKER`).

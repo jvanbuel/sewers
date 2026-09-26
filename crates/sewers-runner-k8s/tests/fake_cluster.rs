@@ -232,8 +232,12 @@ async fn running_an_attempt_again_attaches_to_its_job() {
     assert_eq!(c.plugin.run(&config, &ctx).await, TaskOutcome::Success);
     assert_eq!(c.counter("created"), 1);
     assert_eq!(c.counter("deleted"), 0);
-    assert!(c.log(&ctx).contains("attaching"), "{}", c.log(&ctx));
-    assert!(c.log(&ctx).contains("hello from the pod"));
+    let log = c.log(&ctx);
+    assert!(log.contains("attached"), "{log}");
+    // Read again from the start, each line once.
+    for i in 1..=14 {
+        assert_eq!(log.matches(&format!("tick {i}\n")).count(), 1, "{log}");
+    }
 }
 
 #[tokio::test]
@@ -257,4 +261,75 @@ async fn cancelling_or_timing_out_deletes_the_job() {
     assert!(c.job(&ctx).is_none());
     // Cancelling what's already gone is fine.
     c.plugin.cancel(&config, &ctx).await;
+}
+
+#[tokio::test]
+async fn logs_are_read_as_they_come_each_line_once() {
+    let c = Cluster::new();
+    let ctx = c.ctx(None);
+    let config = c.config(r#"{"image":"fake/slow-ok"}"#);
+    let run = c.plugin.run(&config, &ctx);
+    tokio::pin!(run);
+    let early = tokio::select! {
+        _ = &mut run => panic!("finished early"),
+        _ = tokio::time::sleep(Duration::from_millis(800)) => c.log(&ctx),
+    };
+    assert!(early.contains("tick 1\n"), "{early:?}");
+    assert!(!early.contains("tick 14"), "{early:?}");
+    assert_eq!(run.await, TaskOutcome::Success);
+    let log = c.log(&ctx);
+    let expected: String = (1..=14).map(|i| format!("tick {i}\n")).collect();
+    assert_eq!(log, expected);
+}
+
+#[tokio::test]
+async fn one_listing_per_poll_covers_every_attempt() {
+    let c = Cluster::new();
+    let config = c.config(r#"{"image":"fake/slow-ok"}"#);
+    let ctxs: Vec<TaskContext> = (2..6)
+        .map(|n| {
+            let mut ctx = c.ctx(None);
+            ctx.try_number = n;
+            ctx
+        })
+        .collect();
+    let runs: Vec<_> = ctxs.iter().map(|ctx| c.plugin.run(&config, ctx)).collect();
+    let a = futures_all(runs).await;
+    assert!(a.iter().all(|o| *o == TaskOutcome::Success), "{a:?}");
+    let calls = std::fs::read_to_string(c.kube("calls.log")).unwrap();
+    let listings: Vec<&str> = calls
+        .lines()
+        .filter(|l| l.starts_with("get jobs"))
+        .collect();
+    // ~1.5 s at 50 ms is ~30 polls for all four; per attempt it'd be ~120.
+    assert!(listings.len() < 60, "{} listings", listings.len());
+    assert!(
+        listings
+            .iter()
+            .any(|l| ctxs.iter().all(|ctx| l.contains(&ctx.attempt_id()))),
+        "one selector names them all: {listings:?}"
+    );
+}
+
+/// Polls the futures together, as the scheduler's attempts are.
+async fn futures_all<F: std::future::Future + Unpin>(mut futs: Vec<F>) -> Vec<F::Output> {
+    let mut results: Vec<Option<F::Output>> = futs.iter().map(|_| None).collect();
+    std::future::poll_fn(|cx| {
+        let mut done = true;
+        for (i, f) in futs.iter_mut().enumerate() {
+            if results[i].is_none() {
+                match std::pin::Pin::new(f).poll(cx) {
+                    std::task::Poll::Ready(v) => results[i] = Some(v),
+                    std::task::Poll::Pending => done = false,
+                }
+            }
+        }
+        if done {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+    results.into_iter().map(Option::unwrap).collect()
 }

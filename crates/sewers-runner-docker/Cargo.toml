@@ -1,0 +1,26 @@
+[package]
+name = "sewers-runner-docker"
+description = "A sewers plugin that runs tasks as Docker containers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "sewers-runner-docker"
+path = "src/main.rs"
+
+[dependencies]
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sewers-core = { path = "../sewers-core" }
+sewers-runner-plugin = { path = "../sewers-runner-plugin", default-features = false }
+
+[dev-dependencies]
+sewers-runner-plugin = { path = "../sewers-runner-plugin" }
+sewers-scheduler = { path = "../sewers-scheduler" }
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }

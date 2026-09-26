@@ -1,9 +1,11 @@
-//! The plugin protocol, version 1.
+//! The plugin protocol, versions 1 and 2.
 //!
 //! A plugin is an executable named `sewers-runner-<type>`; tasks use it
 //! with `type: <type>`. The scheduler calls it with one subcommand per
 //! operation, a JSON request on stdin, and reads a JSON answer from the
-//! last line of stdout:
+//! last line of stdout. `describe` says which version it speaks.
+//!
+//! Version 1: the plugin runs each attempt, one process per attempt.
 //!
 //! | Call | Request | Answer |
 //! |---|---|---|
@@ -12,9 +14,22 @@
 //! | `run` | [`Attempt`] | [`RunResult`]; stderr is the attempt's log |
 //! | `cancel` | [`Attempt`] | nothing (exit 0 when stopped) |
 //!
+//! Version 2: the plugin *submits* attempts and answers questions about
+//! them, and the scheduler does the waiting, for all attempts of a plugin
+//! in one loop: each poll is one `status` and one `logs` call, however many
+//! attempts are running.
+//!
+//! | Call | Request | Answer |
+//! |---|---|---|
+//! | `describe` | none | [`Describe`] |
+//! | `prepare` | [`PrepareRequest`] | [`PrepareResponse`] |
+//! | `submit` | [`Attempt`] | [`SubmitResult`] |
+//! | `status` | [`StatusRequest`] | [`StatusResponse`] |
+//! | `logs` | [`LogsRequest`] | [`LogsResponse`] |
+//! | `cancel` | [`Attempt`] | nothing (exit 0 when stopped) |
+//!
 //! `prepare` validates and normalises a task's `run:` settings when its DAG
-//! is loaded. `run` executes one attempt and exits when it has finished.
-//! `cancel` stops an attempt a user cancelled or that timed out.
+//! is loaded. `cancel` stops an attempt a user cancelled or that timed out.
 //!
 //! A plugin that `describe`s itself with `reattach: true` runs attempts
 //! somewhere that outlives the scheduler (a cluster, a batch service). Its
@@ -33,17 +48,24 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sewers_core::{FailureKind, RunConfig, TaskContext, TaskOutcome};
 
-/// The protocol version this crate speaks.
-pub const PROTOCOL: u32 = 1;
+/// The newest protocol version this crate speaks.
+pub const PROTOCOL: u32 = 2;
+
+/// Every version the scheduler can use.
+pub const SUPPORTED: &[u32] = &[1, 2];
 
 /// What a plugin says about itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Describe {
-    /// Must be [`PROTOCOL`].
+    /// One of [`SUPPORTED`].
     pub protocol: u32,
-    /// Whether attempts outlive the scheduler and `run` attaches to them.
+    /// Whether attempts outlive the scheduler and `run` (version 1)
+    /// attaches to them. Version 2 attempts always do.
     #[serde(default)]
     pub reattach: bool,
+    /// How often to poll, in milliseconds (version 2; default 2000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -123,6 +145,87 @@ pub enum RunResult {
     },
 }
 
+/// What `submit` did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum SubmitResult {
+    /// The attempt is running (or queued) remotely. `existed`: it had been
+    /// submitted before (by a scheduler that since went away), and nothing
+    /// new was started.
+    Submitted {
+        #[serde(default)]
+        existed: bool,
+    },
+    /// It can't be submitted, e.g. its settings are refused.
+    Failed {
+        #[serde(default)]
+        kind: FailureKind,
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StatusRequest {
+    pub attempts: Vec<Attempt>,
+}
+
+/// Where each attempt is, by attempt id. An attempt left out is `missing`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusResponse {
+    pub statuses: BTreeMap<String, AttemptStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum AttemptStatus {
+    /// Submitted, not started (queued, scheduling, pulling an image).
+    Pending,
+    Running,
+    Succeeded,
+    Failed {
+        #[serde(default)]
+        kind: FailureKind,
+        reason: String,
+    },
+    /// Nothing by that name: it was deleted outside sewers, or never made.
+    Missing,
+}
+
+impl AttemptStatus {
+    pub fn is_finished(&self) -> bool {
+        matches!(self, Self::Succeeded | Self::Failed { .. } | Self::Missing)
+    }
+}
+
+/// An attempt's log from `cursor` on (from the start without one).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LogRequest {
+    pub attempt: Attempt,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LogsRequest {
+    pub attempts: Vec<LogRequest>,
+}
+
+/// New log text, and the cursor to ask from next time. The cursor is the
+/// plugin's own (an offset, a timestamp); the scheduler only hands it back.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogChunk {
+    #[serde(default)]
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+/// New log text by attempt id; an attempt left out has none yet.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogsResponse {
+    pub logs: BTreeMap<String, LogChunk>,
+}
+
 impl From<RunResult> for TaskOutcome {
     fn from(r: RunResult) -> Self {
         match r {
@@ -130,6 +233,20 @@ impl From<RunResult> for TaskOutcome {
             RunResult::Failed { kind, reason } => TaskOutcome::failed_as(kind, reason),
         }
     }
+}
+
+/// Reads the call's request from stdin, or exits (status 2) saying why.
+pub fn request<T: serde::de::DeserializeOwned>() -> T {
+    use std::io::Read;
+    let mut input = String::new();
+    if let Err(e) = std::io::stdin().read_to_string(&mut input) {
+        eprintln!("cannot read the request: {e}");
+        std::process::exit(2);
+    }
+    serde_json::from_str(&input).unwrap_or_else(|e| {
+        eprintln!("not a request: {e}");
+        std::process::exit(2);
+    })
 }
 
 /// Writes `value` as one line of JSON to stdout: a plugin's answer.

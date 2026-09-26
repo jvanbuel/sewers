@@ -52,8 +52,8 @@ Workspace crates (see `docs/design/crate-split.md`):
 | `crates/sewers-logs` | `LogStore` backends: `LocalLogs` (attempt files) and `ObjectStoreLogs` (object_store; S3/GCS/Azure behind features). Runs `sewers_core::conformance::logs::run_all`. |
 | `crates/sewers-api` | REST API (axum + utoipa) over any `MetadataStore`; depends on core only. `openapi.json` is committed and checked by a test (regenerate with `cargo run -p sewers-api --example openapi > crates/sewers-api/openapi.json`). |
 | `crates/sewers-runner-process`, `crates/sewers-runner-wasm` | Runners; each owns its config schema and `prepare()`. |
-| `crates/sewers-runner-plugin` | The plugin protocol (`protocol`, no tokio) and `PluginRunner`/`discover` (feature `host`). |
-| `crates/sewers-runner-k8s` | A plugin binary running tasks as Kubernetes Jobs via `kubectl`. Must not depend on tokio or the scheduler. |
+| `crates/sewers-runner-plugin` | The plugin protocol (`protocol`, no tokio), and (feature `host`) `PluginRunner`/`discover` and `remote` (the `Backend` trait and `RemoteRunner`, one poll loop per plugin). |
+| `crates/sewers-runner-k8s`, `crates/sewers-runner-docker` | Plugin binaries (protocol 2) running tasks as Kubernetes Jobs via `kubectl`, and as Docker containers via `docker`. Must not depend on tokio or the scheduler. |
 | `crates/sewers` | Facade re-exports, `default_runners()` (the only place runner features are read), and the CLI, which picks `PgStore` for `postgres://` `--db` values (feature `postgres`) and `RedbStore` otherwise. |
 
 Tests:
@@ -81,6 +81,11 @@ Tests:
   (`tests/fake-kubectl.py`, needs python3):
   `crates/sewers-runner-k8s/tests/fake_cluster.rs`, and against a real
   cluster, skipped unless `SEWERS_TEST_KUBE` is set (CI uses kind):
-  `tests/cluster.rs`.
+  `tests/cluster.rs`; protocol 2 against a scripted plugin:
+  `crates/sewers-runner-plugin/tests/remote.rs`; the Docker plugin against
+  the real daemon, skipped unless `SEWERS_TEST_DOCKER` is set (run it
+  locally when touching plugins; `dockerd` works in this sandbox, and if
+  Docker Hub rate-limits, pull `mirror.gcr.io/library/busybox:1.36` and
+  tag it `busybox:1.36`): `crates/sewers-runner-docker/tests/docker.rs`.
 - Real processes, Wasm and redb together: `crates/sewers/tests/end_to_end.rs`;
   the CLI binary: `crates/sewers/tests/cli.rs`.

@@ -57,9 +57,10 @@ jobs:
       - run: QUICKSTART_NO_BUILD=1 scripts/quickstart-test.sh docker-compose.yml
       - run: QUICKSTART_NO_BUILD=1 scripts/quickstart-test.sh deploy/compose/postgres.yml
 
-  # The Kubernetes plugin against a real cluster (kind), with busybox
-  # preloaded so the tests don't wait on a registry.
-  kubernetes:
+  # The plugins against the real thing: Docker on the runner, and a
+  # Kubernetes cluster (kind) with busybox preloaded so the tests don't wait
+  # on a registry.
+  plugins:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -73,6 +74,9 @@ jobs:
       - run: cargo test -p sewers-runner-k8s
         env:
           SEWERS_TEST_KUBE: "1"
+      - run: cargo test -p sewers-runner-docker
+        env:
+          SEWERS_TEST_DOCKER: "1"
 
   # The web UI: types, unit tests, build, and the generated API client
   # matching the committed OpenAPI spec.

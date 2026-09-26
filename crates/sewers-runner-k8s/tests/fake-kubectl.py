@@ -6,14 +6,14 @@ it was created), a log of every call, and counters. What a job's pod does
 is decided by its image, `fake/<behaviour>`:
 
   ok        runs after 0.1 s, exits 0 at 0.3 s, logging a line
-  slow-ok   runs after 0.1 s, exits 0 at 1.5 s
+  slow-ok   runs after 0.1 s, logs `tick N` every 0.1 s, exits 0 at 1.5 s
   exit-N    exits with code N at 0.3 s
   oom       is OOMKilled at 0.3 s
   invalid   waits with InvalidImageName
   pull      waits with ImagePullBackOff forever
   hang      runs until deleted
 """
-import json, os, sys, time
+import datetime, json, os, sys, time
 
 state = os.environ["FAKE_KUBE_DIR"]
 jobs = os.path.join(state, "jobs")
@@ -70,6 +70,36 @@ def pod_state(job):
     return {"terminated": {"exitCode": code, "reason": reason}}, ("Complete" if code == 0 else "Failed")
 
 
+def stamp(t):
+    """RFC 3339 with nanoseconds, trailing zeros trimmed, as Go prints it."""
+    d = datetime.datetime.fromtimestamp(t, datetime.timezone.utc)
+    frac = ("%09d" % (d.microsecond * 1000)).rstrip("0")
+    return d.strftime("%Y-%m-%dT%H:%M:%S") + ("." + frac if frac else "") + "Z"
+
+
+def log_lines(job):
+    """(time, text) of every line the pod has written so far."""
+    b = behaviour(job)
+    created, now = job["created"], time.time()
+    if b == "slow-ok":
+        lines = [(created + 0.1 * i, "tick %d" % i) for i in range(1, 15)]
+    elif b in ("invalid", "pull"):
+        lines = []
+    else:
+        lines = [(created + 0.1, "hello from the pod")]
+    return [(t, text) for t, text in lines if t <= now]
+
+
+def selected(selector):
+    """Jobs matching `sewers.dev/attempt in (a,b)`, or `job-name=x`."""
+    if selector.startswith("job-name="):
+        names = [selector.split("=", 1)[1]]
+    else:
+        inside = selector[selector.index("(") + 1:selector.index(")")]
+        names = [n.strip() for n in inside.split(",")]
+    return [(n, load(n)) for n in names if load(n) is not None]
+
+
 def not_found(name):
     sys.stderr.write('Error from server (NotFound): jobs.batch "%s" not found\n' % name)
     sys.exit(1)
@@ -86,27 +116,29 @@ if cmd == "create":
               open(os.path.join(jobs, name + ".json"), "w"))
     bump("created")
     print("job.batch/" + name)
-elif cmd == "get" and args[1] == "job":
-    name = args[2]
-    job = load(name)
-    if job is None:
-        not_found(name)
-    _, cond = pod_state(job)
-    status = {}
-    if cond == "Complete":
-        status = {"succeeded": 1, "conditions": [{"type": "Complete", "status": "True"}]}
-    elif cond == "Failed":
-        status = {"failed": 1, "conditions": [{"type": "Failed", "status": "True",
-                                              "reason": "BackoffLimitExceeded"}]}
-    print(json.dumps({"metadata": {"name": name}, "status": status}))
-elif cmd == "get" and args[1] == "pods":
-    name = args[args.index("-l") + 1].split("=", 1)[1]
-    job = load(name)
+elif cmd == "get" and args[1] == "jobs":
+    bump("list-jobs")
     items = []
-    if job is not None and time.time() - job["created"] >= 0.05:
+    for name, job in selected(args[args.index("-l") + 1]):
+        _, cond = pod_state(job)
+        status = {}
+        if cond == "Complete":
+            status = {"succeeded": 1, "conditions": [{"type": "Complete", "status": "True"}]}
+        elif cond == "Failed":
+            status = {"failed": 1, "conditions": [{"type": "Failed", "status": "True",
+                                                  "reason": "BackoffLimitExceeded"}]}
+        items.append({"metadata": {"name": name, "labels": {"sewers.dev/attempt": name}},
+                      "status": status})
+    print(json.dumps({"items": items}))
+elif cmd == "get" and args[1] == "pods":
+    items = []
+    for name, job in selected(args[args.index("-l") + 1]):
+        if time.time() - job["created"] < 0.05:
+            continue
         container, _ = pod_state(job)
         items.append({
-            "metadata": {"name": name + "-abcde", "creationTimestamp": "2026-09-26T12:00:00Z"},
+            "metadata": {"name": name + "-abcde", "creationTimestamp": stamp(job["created"]),
+                         "labels": {"job-name": name, "sewers.dev/attempt": name}},
             "status": {"containerStatuses": [{"name": "task", "state": container}]},
         })
     print(json.dumps({"items": items}))
@@ -115,16 +147,14 @@ elif cmd == "logs":
     name = pod.rsplit("-", 1)[0]
     job = load(name)
     if job is None:
+        sys.stderr.write('Error from server (NotFound): pods "%s" not found\n' % pod)
         sys.exit(1)
-    print("hello from the pod", flush=True)
-    while True:
-        job = load(name)
-        if job is None:
-            break
-        container, cond = pod_state(job)
-        if cond is not None:
-            break
-        time.sleep(0.05)
+    since = [a.split("=", 1)[1] for a in args if a.startswith("--since-time=")]
+    for t, text in log_lines(job):
+        # Like the API: whole seconds, so a line from that second comes again.
+        if since and stamp(int(t)) < since[0]:
+            continue
+        print(stamp(t) + " " + text if "--timestamps" in args else text)
 elif cmd == "delete":
     name = args[2]
     path = os.path.join(jobs, name + ".json")

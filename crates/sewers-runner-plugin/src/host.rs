@@ -1,8 +1,10 @@
 //! The scheduler's side of the protocol.
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -14,7 +16,15 @@ use sewers_core::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
-use crate::protocol::{Attempt, Describe, PROTOCOL, PrepareRequest, PrepareResponse, RunResult};
+use crate::protocol::{
+    Attempt, AttemptStatus, Describe, LogChunk, LogRequest, LogsRequest, LogsResponse,
+    PrepareRequest, PrepareResponse, RunResult, SUPPORTED, StatusRequest, StatusResponse,
+    SubmitResult,
+};
+use crate::remote::{Backend, BoxFuture, RemoteRunner};
+
+/// How often version-2 attempts are polled unless the plugin says.
+const DEFAULT_POLL: Duration = Duration::from_secs(2);
 
 /// The file name prefix that makes an executable a plugin.
 const PREFIX: &str = "sewers-runner-";
@@ -35,11 +45,23 @@ pub enum PluginError {
 }
 
 /// Runs tasks of one `type:` with a plugin executable.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PluginRunner {
     kind: String,
     path: PathBuf,
     reattach: bool,
+    /// Version 2: the plugin submits, the scheduler waits.
+    remote: Option<Arc<RemoteRunner<ProcessBackend>>>,
+}
+
+impl std::fmt::Debug for PluginRunner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PluginRunner")
+            .field("kind", &self.kind)
+            .field("path", &self.path)
+            .field("protocol", &if self.remote.is_some() { 2 } else { 1 })
+            .finish()
+    }
 }
 
 impl PluginRunner {
@@ -50,16 +72,27 @@ impl PluginRunner {
             reason,
         };
         let d: Describe = call_sync(path, "describe", None::<&()>).map_err(fail)?;
-        if d.protocol != PROTOCOL {
+        if !SUPPORTED.contains(&d.protocol) {
             return Err(fail(format!(
-                "speaks protocol {}, this scheduler speaks {PROTOCOL}",
+                "speaks protocol {}, this scheduler speaks {SUPPORTED:?}",
                 d.protocol
             )));
         }
+        let remote = (d.protocol >= 2).then(|| {
+            let every = d.poll_ms.map_or(DEFAULT_POLL, Duration::from_millis);
+            Arc::new(RemoteRunner::new(
+                ProcessBackend {
+                    path: path.to_owned(),
+                },
+                every,
+            ))
+        });
         Ok(Self {
             kind: kind.to_owned(),
             path: path.to_owned(),
-            reattach: d.reattach,
+            // Version-2 attempts are remote by design.
+            reattach: d.reattach || remote.is_some(),
+            remote,
         })
     }
 
@@ -288,11 +321,19 @@ impl TaskRunner for PluginRunner {
     }
 
     fn run<'a>(&'a self, config: &'a RunConfig, ctx: &'a TaskContext) -> RunFuture<'a> {
-        Box::pin(self.run_attempt(config, ctx))
+        match &self.remote {
+            Some(remote) => Box::pin(remote.run(config, ctx)),
+            None => Box::pin(self.run_attempt(config, ctx)),
+        }
     }
 
     fn cancel<'a>(&'a self, config: &'a RunConfig, ctx: &'a TaskContext) -> CancelFuture<'a> {
-        Box::pin(self.cancel_attempt(config, ctx))
+        match &self.remote {
+            Some(remote) => {
+                Box::pin(async move { remote.cancel(&Attempt::new(config, ctx)).await })
+            }
+            None => Box::pin(self.cancel_attempt(config, ctx)),
+        }
     }
 }
 
@@ -320,5 +361,108 @@ impl GroupKillGuard {
 impl Drop for GroupKillGuard {
     fn drop(&mut self) {
         self.kill();
+    }
+}
+
+/// A version-2 plugin as a [`Backend`]: each question is one call of the
+/// plugin, for however many attempts it is about.
+pub(crate) struct ProcessBackend {
+    path: PathBuf,
+}
+
+impl ProcessBackend {
+    async fn call<T: DeserializeOwned>(
+        &self,
+        call: &str,
+        request: &impl Serialize,
+    ) -> Result<T, String> {
+        let body = serde_json::to_vec(request).expect("serialisable");
+        let mut cmd = Command::new(&self.path);
+        cmd.arg(call)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("cannot start plugin {}: {e}", self.path.display()))?;
+        let mut group = GroupKillGuard(child.id());
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(&body).await;
+        }
+        let out = child
+            .wait_with_output()
+            .await
+            .map_err(|e| format!("`{call}` failed: {e}"))?;
+        group.disarm();
+        if !out.status.success() {
+            return Err(format!(
+                "`{call}` exited with {}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        last_line(&out.stdout).map_err(|e| format!("`{call}` {e}"))
+    }
+}
+
+impl Backend for ProcessBackend {
+    fn submit<'a>(&'a self, attempt: &'a Attempt) -> BoxFuture<'a, Result<SubmitResult, String>> {
+        Box::pin(self.call("submit", attempt))
+    }
+
+    fn status<'a>(
+        &'a self,
+        attempts: &'a [Attempt],
+    ) -> BoxFuture<'a, Result<BTreeMap<String, AttemptStatus>, String>> {
+        Box::pin(async move {
+            let request = StatusRequest {
+                attempts: attempts.to_vec(),
+            };
+            let r: StatusResponse = self.call("status", &request).await?;
+            Ok(r.statuses)
+        })
+    }
+
+    fn logs<'a>(
+        &'a self,
+        requests: &'a [LogRequest],
+    ) -> BoxFuture<'a, Result<BTreeMap<String, LogChunk>, String>> {
+        Box::pin(async move {
+            let request = LogsRequest {
+                attempts: requests.to_vec(),
+            };
+            let r: LogsResponse = self.call("logs", &request).await?;
+            Ok(r.logs)
+        })
+    }
+
+    fn cancel<'a>(&'a self, attempt: &'a Attempt) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let body = serde_json::to_vec(attempt).expect("serialisable");
+            let mut child = Command::new(&self.path)
+                .arg("cancel")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(|e| format!("cannot start plugin: {e}"))?;
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(&body).await;
+            }
+            let out = child.wait_with_output().await.map_err(|e| e.to_string())?;
+            if out.status.success() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "exited with {}: {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ))
+            }
+        })
     }
 }

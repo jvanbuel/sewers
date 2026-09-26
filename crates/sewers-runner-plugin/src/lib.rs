@@ -7,6 +7,8 @@ pub mod protocol;
 
 #[cfg(feature = "host")]
 mod host;
+#[cfg(feature = "host")]
+pub mod remote;
 
 #[cfg(feature = "host")]
 pub use host::{PluginError, PluginRunner, discover};

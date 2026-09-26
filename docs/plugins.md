@@ -14,11 +14,25 @@ is the plugin's to define. The type name is lower case letters, digits,
 `sewers_runner_plugin::protocol`; `sewers-runner-k8s` is a complete
 plugin built on them.
 
-## The protocol (version 1)
+## Two versions
 
 sewers runs the plugin once per call, with the call as the first
 argument, a JSON request on stdin, and reads a JSON answer from the **last
-line** of stdout.
+line** of stdout. There are two ways to be a plugin:
+
+- **Version 1: the plugin runs the attempt.** `run` does the work and
+  exits when it is done; sewers keeps a `run` process per running attempt.
+  Simplest, and right for work that happens *in* the plugin.
+- **Version 2: the plugin submits, sewers waits.** `submit` starts the work
+  somewhere else and returns; sewers then asks `status` and `logs` about
+  *all* running attempts in one call each, every poll. No process per
+  attempt, reattaching comes for free, and a thousand running Jobs cost two
+  plugin calls per poll. Right for anything remote (`sewers-runner-k8s`,
+  `sewers-runner-docker`).
+
+`describe` and `prepare` are the same in both.
+
+## Version 1
 
 ### `describe`
 
@@ -98,6 +112,69 @@ as `run`; exit 0 once it's stopped (or was already gone). A plugin whose
 work dies with its `run` process (say, a local subprocess) can simply
 exit 0.
 
+## Version 2
+
+`describe` answers `{"protocol": 2, "poll_ms": 2000}` (`poll_ms`: how
+often sewers polls; optional). Version-2 attempts always outlive the
+scheduler, so the rules of [reattaching](#work-that-outlives-the-scheduler-reattach)
+apply: name the work after `attempt_id`, and make `submit` find what is
+already there.
+
+### `submit`
+
+Starts one attempt (same request as version 1's `run`) and returns at
+once:
+
+```json
+{"outcome": "submitted"}
+{"outcome": "submitted", "existed": true}
+{"outcome": "failed", "kind": "user", "reason": "no such image"}
+```
+
+`existed`: work with this attempt's id was already there (a scheduler that
+went away submitted it); nothing new was started, and sewers attaches.
+
+### `status`
+
+Where some attempts are, by attempt id:
+
+```json
+{"attempts": [{"config": {…}, "context": {…}}, …]}
+```
+```json
+{"statuses": {
+  "sewers-9f86d081884c7d65": {"state": "running"},
+  "sewers-2c26b46b68ffc68f": {"state": "failed", "kind": "external", "reason": "exit 75"}
+}}
+```
+
+States: `pending` (submitted, not started), `running`, `succeeded`,
+`failed` (with `kind` and `reason`, as for `run`), and `missing`, which is
+also what an attempt left out of the answer is: nothing by that name, so
+it was deleted outside sewers. A failing call (non-zero exit) is retried
+at the next poll, and noted in the attempts' logs.
+
+### `logs`
+
+New log text since a cursor, for each attempt that has started:
+
+```json
+{"attempts": [{"attempt": {…}, "cursor": "2026-09-26T12:00:03.5Z"}, …]}
+```
+```json
+{"logs": {"sewers-9f86d081884c7d65": {"text": "loaded 30 rows\n", "cursor": "2026-09-26T12:00:04.1Z"}}}
+```
+
+The cursor is the plugin's own (a timestamp, an offset): sewers stores it
+between polls and hands it back, and asks without one the first time
+(after a takeover too, so the log is read again from the start). sewers
+asks for logs *after* `status`, in the same poll, so an attempt's whole log
+is in before it is reported finished.
+
+### `cancel`
+
+As in version 1.
+
 ## Work that outlives the scheduler: `reattach`
 
 If `run` starts work somewhere else (a Kubernetes Job, a batch service,
@@ -116,9 +193,10 @@ with `"reattach": true`, and follow three rules:
    down, or another scheduler took the run over. Only `cancel` stops work.
 
 In return, when a scheduler takes over a run whose task was running, it
-calls `run` again with the *same* `try_number` (and `started_at`), so the
-plugin attaches to the attempt instead of the attempt counting as failed
-and starting over.
+calls `run` (or `submit`) again with the *same* `try_number` (and
+`started_at`), so the plugin attaches to the attempt instead of the
+attempt counting as failed and starting over. Version 2 needs only rule
+2: there is no `run` process to kill.
 
 ## A plugin in a few lines of shell
 

@@ -114,7 +114,8 @@ async fn reattaches_to_and_cancels_jobs_on_a_real_cluster() {
     assert_eq!(plugin.run(&slow, &ctx).await, TaskOutcome::Success);
     assert_eq!(jobs_named(&ctx.attempt_id()), 1);
     let log = std::fs::read_to_string(&ctx.log_path).unwrap();
-    assert!(log.contains("attaching"), "{log}");
+    assert!(log.contains("attached"), "{log}");
+    assert_eq!(log.matches("done").count(), 1, "{log}");
 
     // A timeout deletes the Job.
     let ctx = self::ctx(dir.path(), "hang", Some(Duration::from_secs(10)));

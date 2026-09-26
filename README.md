@@ -180,9 +180,13 @@ directory (`--plugin-dir`, or `SEWERS_PLUGIN_DIR=/a:/b`). It speaks a
 small JSON protocol over stdin and stdout, so it can be written in
 anything, even shell; see [`docs/plugins.md`](docs/plugins.md).
 
-sewers ships one: **`sewers-runner-k8s`** runs each attempt as a
-Kubernetes Job, through `kubectl` (so it uses your kubeconfig context, or
-the pod's service account when sewers runs in the cluster):
+sewers ships two, **`sewers-runner-docker`** (each attempt a container)
+and **`sewers-runner-k8s`** (each attempt a Kubernetes Job, through
+`kubectl`, so it uses your kubeconfig context, or the pod's service
+account when sewers runs in the cluster). Both *submit* work and let
+sewers do the waiting: one poll loop asks about every running attempt at
+once, so a thousand running Jobs cost two plugin calls per poll, not a
+process each.
 
 ```yaml
 tasks:
@@ -198,13 +202,13 @@ tasks:
 ```
 
 ```sh
-cargo build --release -p sewers-runner-k8s
+cargo build --release -p sewers-runner-k8s -p sewers-runner-docker
 sewers --plugin-dir target/release serve dags/
 ```
 
-The Job is named after the attempt, and the plugin creates it or, if it
-already exists, attaches to it. So when a scheduler dies mid-task, the
-Job keeps running, and the scheduler that takes the run over *reattaches*
+The Job (or container) is named after the attempt, and the plugin creates
+it or, if it already exists, attaches to it. So when a scheduler dies
+mid-task, the Job keeps running, and the scheduler that takes the run over *reattaches*
 to it (same attempt, same log) instead of counting it as failed and
 starting a second one. Cancelling the task or running past `timeout_secs`
 deletes the Job. Kubernetes doesn't retry; sewers does, by the kind of
@@ -612,6 +616,7 @@ storage backend or runner (enforced by `scripts/check-layering.sh`).
 | `sewers` | Re-exports, `default_runners()`, and the `sewers` CLI |
 | `sewers-runner-plugin` | The plugin protocol, and the runner that finds and runs plugins |
 | `sewers-runner-k8s` | A plugin (its own binary) running tasks as Kubernetes Jobs |
+| `sewers-runner-docker` | A plugin (its own binary) running tasks as Docker containers |
 | `web/` | The web UI (SvelteKit, TypeScript), embedded into the binary (feature `ui`) |
 
 ### Embedding and extending
@@ -634,9 +639,9 @@ to `run()` for each attempt. A store implementation should pass
 
 ## Not yet implemented
 
-- The container image doesn't include `sewers-runner-k8s` and `kubectl`
-  yet; build it with `cargo build -p sewers-runner-k8s` and point
-  `--plugin-dir` at it.
+- The container image doesn't include the plugins and `kubectl` yet; build
+  them with `cargo build -p sewers-runner-k8s -p sewers-runner-docker` and
+  point `--plugin-dir` at them.
 
 - Clearing or marking tasks of a run that is still running (only finished
   runs, for now), and a record of each backfill (its runs are tagged with

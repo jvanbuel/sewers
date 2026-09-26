@@ -12,8 +12,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use sewers_core::runner::parse_config;
 use sewers_core::{
-    ConfigError, Dag, MemoryStore, MetadataStore, RunConfig, RunFuture, RunnerRegistry,
-    TaskContext, TaskOutcome, TaskRunner, TaskState,
+    ConfigError, Dag, FailureKind, MemoryStore, MetadataStore, RunConfig, RunFuture,
+    RunnerRegistry, TaskContext, TaskOutcome, TaskRunner, TaskState,
 };
 use sewers_scheduler::Scheduler;
 
@@ -23,6 +23,8 @@ use sewers_scheduler::Scheduler;
 struct FakeConfig {
     /// Fail this many attempts before succeeding.
     fail_times: u32,
+    /// What kind of failure those are (default: unknown).
+    fail_as: FailureKind,
     sleep_ms: u64,
     /// Panic instead of returning an outcome (a buggy runner).
     panic: bool,
@@ -133,7 +135,7 @@ impl TaskRunner for FakeRunner {
                 *n
             };
             if attempt <= cfg.fail_times {
-                TaskOutcome::Failed(format!("scripted failure {attempt}"))
+                TaskOutcome::failed_as(cfg.fail_as, format!("scripted failure {attempt}"))
             } else {
                 TaskOutcome::Success
             }

@@ -801,6 +801,8 @@ fn pools_are_managed_from_the_cli_and_limit_runs() {
         .to_owned();
     let tasks = ok(dir.path(), &["status", &run_id]);
     assert!(tasks.contains("pool `warehouse` doesn't exist"), "{tasks}");
+    // The kind of failure is shown: a missing pool is the DAG's fault.
+    assert!(tasks.contains("[user error]"), "{tasks}");
 
     ok(
         dir.path(),

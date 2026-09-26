@@ -85,6 +85,32 @@ impl From<sewers_core::TaskState> for TaskState {
     }
 }
 
+/// What kind of failure a task's last error was: `user` (the task's own
+/// fault; not retried), `external` (something it depends on), `timeout`,
+/// `task` (a bug in it) or `unknown`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureKind {
+    User,
+    External,
+    Timeout,
+    Task,
+    Unknown,
+}
+
+impl From<sewers_core::FailureKind> for FailureKind {
+    fn from(k: sewers_core::FailureKind) -> Self {
+        use sewers_core::FailureKind as K;
+        match k {
+            K::User => Self::User,
+            K::External => Self::External,
+            K::Timeout => Self::Timeout,
+            K::Task => Self::Task,
+            K::Unknown => Self::Unknown,
+        }
+    }
+}
+
 /// Serde name of a unit-like value, e.g. a trigger rule (`all_success`).
 pub(crate) fn serde_name(value: &impl Serialize) -> String {
     match serde_json::to_value(value) {
@@ -325,6 +351,8 @@ pub struct TaskRun {
     pub started_at: Option<DateTime<Utc>>,
     pub ended_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
+    /// What kind of failure `last_error` was.
+    pub failure: Option<FailureKind>,
     /// Where the latest attempt's log is (on the scheduler's host for now).
     pub log_path: Option<String>,
 }
@@ -338,6 +366,7 @@ impl From<TaskInstance> for TaskRun {
             started_at: ti.started_at,
             ended_at: ti.ended_at,
             last_error: ti.last_error,
+            failure: ti.failure.map(Into::into),
             log_path: ti.log_path.map(|p| p.to_string_lossy().into_owned()),
         }
     }

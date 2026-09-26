@@ -8,6 +8,14 @@
 		selected,
 		onSelect
 	}: { tasks: TaskRun[]; selected: string | null; onSelect: (task: string) => void } = $props();
+
+	/** Labels for the kinds of failure worth telling apart. */
+	const kinds: Record<string, string> = {
+		user: 'user error',
+		external: 'external error',
+		timeout: 'timeout',
+		task: 'task error'
+	};
 </script>
 
 <table>
@@ -21,13 +29,20 @@
 				<td><StateBadge state={t.state} /></td>
 				<td>{t.try_number}</td>
 				<td>{duration(t.started_at ?? null, t.ended_at ?? null)}</td>
-				<td class="error small">{t.last_error ?? ''}</td>
+				<td class="error small">
+					{#if t.failure && kinds[t.failure]}<span class="kind">{kinds[t.failure]}</span>{/if}
+					{t.last_error ?? ''}
+				</td>
 			</tr>
 		{/each}
 	</tbody>
 </table>
 
 <style>
+	.kind {
+		font-weight: 600;
+		margin-right: 0.4rem;
+	}
 	tr.selected {
 		background: var(--surface-2);
 	}

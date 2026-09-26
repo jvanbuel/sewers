@@ -17,7 +17,9 @@ use std::process::Stdio;
 
 use serde::{Deserialize, Serialize};
 use sewers_core::runner::{parse_config, resolve_path, to_config};
-use sewers_core::{ConfigError, RunConfig, RunFuture, TaskContext, TaskOutcome, TaskRunner};
+use sewers_core::{
+    ConfigError, FailureKind, RunConfig, RunFuture, TaskContext, TaskOutcome, TaskRunner,
+};
 use tokio::process::Command;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -56,7 +58,7 @@ impl TaskRunner for ProcessRunner {
         Box::pin(async move {
             match parse_config::<ProcessConfig>(config) {
                 Ok(spec) => run_process(&spec, ctx).await,
-                Err(e) => TaskOutcome::Failed(format!("invalid process config: {e}")),
+                Err(e) => TaskOutcome::failed(format!("invalid process config: {e}")),
             }
         })
     }
@@ -67,11 +69,11 @@ impl TaskRunner for ProcessRunner {
 async fn run_process(spec: &ProcessConfig, ctx: &TaskContext) -> TaskOutcome {
     let log = match ctx.create_log_file() {
         Ok(f) => f,
-        Err(e) => return TaskOutcome::Failed(format!("cannot open log file: {e}")),
+        Err(e) => return TaskOutcome::failed(format!("cannot open log file: {e}")),
     };
     let stderr = match log.try_clone() {
         Ok(f) => f,
-        Err(e) => return TaskOutcome::Failed(format!("cannot open log file: {e}")),
+        Err(e) => return TaskOutcome::failed(format!("cannot open log file: {e}")),
     };
 
     let (program, args) = spec
@@ -96,7 +98,16 @@ async fn run_process(spec: &ProcessConfig, ctx: &TaskContext) -> TaskOutcome {
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return TaskOutcome::Failed(format!("failed to spawn `{program}`: {e}")),
+        Err(e) => {
+            // A missing or forbidden program won't appear by retrying.
+            let kind = match e.kind() {
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied => {
+                    FailureKind::User
+                }
+                _ => FailureKind::Unknown,
+            };
+            return TaskOutcome::failed_as(kind, format!("failed to spawn `{program}`: {e}"));
+        }
     };
 
     // Kills the group if this future is dropped (timeout or cancellation)
@@ -109,7 +120,10 @@ async fn run_process(spec: &ProcessConfig, ctx: &TaskContext) -> TaskOutcome {
             Err(_) => {
                 group.kill();
                 let _ = child.kill().await;
-                return TaskOutcome::Failed(format!("timed out after {}s", limit.as_secs_f64()));
+                return TaskOutcome::failed_as(
+                    FailureKind::Timeout,
+                    format!("timed out after {}s", limit.as_secs_f64()),
+                );
             }
         },
         None => child.wait().await,
@@ -120,8 +134,13 @@ async fn run_process(spec: &ProcessConfig, ctx: &TaskContext) -> TaskOutcome {
 
     match status {
         Ok(s) if s.success() => TaskOutcome::Success,
-        Ok(s) => TaskOutcome::Failed(format!("process exited with {s}")),
-        Err(e) => TaskOutcome::Failed(format!("failed to wait for process: {e}")),
+        // Killed by a signal: no code, nothing known.
+        Ok(s) => TaskOutcome::failed_as(
+            s.code()
+                .map_or(FailureKind::Unknown, FailureKind::from_exit_code),
+            format!("process exited with {s}"),
+        ),
+        Err(e) => TaskOutcome::failed(format!("failed to wait for process: {e}")),
     }
 }
 
@@ -197,7 +216,7 @@ mod tests {
             .run(&cfg("command: 3\n"), &ctx(dir.path(), None))
             .await;
         assert!(
-            matches!(out, TaskOutcome::Failed(ref m) if m.contains("invalid")),
+            matches!(out, TaskOutcome::Failed(ref f) if f.reason.contains("invalid")),
             "{out:?}"
         );
     }
@@ -241,7 +260,36 @@ mod tests {
     async fn reports_nonzero_exit() {
         let dir = tempfile::tempdir().unwrap();
         let out = run_process(&sh("exit 3"), &ctx(dir.path(), None)).await;
-        assert!(matches!(out, TaskOutcome::Failed(m) if m.contains('3')));
+        assert!(
+            matches!(out, TaskOutcome::Failed(f) if f.reason.contains('3') && f.kind == FailureKind::Unknown)
+        );
+    }
+
+    #[tokio::test]
+    async fn classifies_failures_by_sysexits_codes() {
+        let dir = tempfile::tempdir().unwrap();
+        for (code, kind) in [
+            (65, FailureKind::User),
+            (75, FailureKind::External),
+            (70, FailureKind::Task),
+        ] {
+            let out = run_process(&sh(&format!("exit {code}")), &ctx(dir.path(), None)).await;
+            assert!(
+                matches!(out, TaskOutcome::Failed(ref f) if f.kind == kind),
+                "exit {code}: {out:?}"
+            );
+        }
+        // A command that doesn't exist won't appear by retrying.
+        let missing = ProcessConfig {
+            command: vec!["/no/such/program".into()],
+            env: Default::default(),
+            cwd: None,
+        };
+        let out = run_process(&missing, &ctx(dir.path(), None)).await;
+        assert!(
+            matches!(out, TaskOutcome::Failed(ref f) if f.kind == FailureKind::User),
+            "{out:?}"
+        );
     }
 
     #[tokio::test]
@@ -257,7 +305,9 @@ mod tests {
             &ctx(dir.path(), Some(Duration::from_millis(200))),
         )
         .await;
-        assert!(matches!(out, TaskOutcome::Failed(m) if m.contains("timed out")));
+        assert!(
+            matches!(out, TaskOutcome::Failed(f) if f.reason.contains("timed out") && f.kind == FailureKind::Timeout)
+        );
         assert!(start.elapsed() < Duration::from_secs(5));
     }
 
@@ -320,7 +370,7 @@ mod tests {
             &ctx(dir.path(), Some(Duration::from_millis(300))),
         )
         .await;
-        assert!(matches!(out, TaskOutcome::Failed(ref m) if m.contains("timed out")));
+        assert!(matches!(out, TaskOutcome::Failed(ref f) if f.reason.contains("timed out")));
         let pid = wait_for_pid_file(&dir.path().join("grandchild.pid")).await;
         assert_dies(pid).await;
     }

@@ -1084,6 +1084,7 @@ async fn finished_run(store: &impl MetadataStore, run_id: &str) {
     let mut b = with_state("b", TaskState::Failed, 1);
     b.ended_at = Some(chrono::Utc::now());
     b.last_error = Some("boom".into());
+    b.failure = Some(crate::runner::FailureKind::External);
     store
         .commit_batch(
             run_id,
@@ -1097,6 +1098,11 @@ async fn finished_run(store: &impl MetadataStore, run_id: &str) {
 async fn clears_tasks_of_finished_runs(store: impl MetadataStore) {
     finished_run(&store, "r1").await;
     let before = store.task_instances("r1").await.unwrap();
+    assert_eq!(
+        before["b"].failure,
+        Some(crate::runner::FailureKind::External),
+        "the failure's kind is stored"
+    );
     let head = store.change_head().await.unwrap();
 
     let run = store.clear_tasks("r1", &["b".to_owned()]).await.unwrap();
@@ -1115,6 +1121,7 @@ async fn clears_tasks_of_finished_runs(store: impl MetadataStore) {
     assert_eq!(b.state, TaskState::Pending);
     assert_eq!(b.try_number, 1, "kept, so the next attempt is number 2");
     assert_eq!((b.ended_at, b.last_error.as_deref()), (None, None));
+    assert_eq!(b.failure, None);
 
     let changes = kinds(&all_changes(&store, head.as_ref()).await);
     assert!(changes.contains(&ChangeKind::RunState {

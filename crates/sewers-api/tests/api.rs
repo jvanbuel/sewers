@@ -140,6 +140,7 @@ async fn finish(store: &MemoryStore, run: &str, state: TaskState) {
             ti.state = state;
             ti.try_number = 1;
             ti.last_error = (state == TaskState::Failed).then(|| "boom".into());
+            ti.failure = (state == TaskState::Failed).then_some(sewers_core::FailureKind::External);
             (TaskState::Pending, ti)
         })
         .collect();
@@ -473,6 +474,7 @@ async fn shows_a_run_and_its_tasks() {
 
     let failed = api.get_ok("/api/v1/runs/r2/tasks").await;
     assert_eq!(failed["tasks"][0]["last_error"], "boom");
+    assert_eq!(failed["tasks"][0]["failure"], "external");
 
     assert_problem(&api.get("/api/v1/runs/nope").await, StatusCode::NOT_FOUND);
     assert_problem(

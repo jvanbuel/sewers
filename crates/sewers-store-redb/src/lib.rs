@@ -1650,6 +1650,7 @@ impl Inner {
                         ti.started_at = None;
                         ti.ended_at = None;
                         ti.last_error = None;
+                        ti.failure = None;
                     }
                 }
                 db!(table.insert((run_id, task.as_str()), ser(&ti)?.as_str()))?;

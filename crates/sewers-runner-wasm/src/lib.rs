@@ -31,7 +31,9 @@ use std::time::Duration;
 use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use sewers_core::runner::{parse_config, resolve_path, to_config};
-use sewers_core::{ConfigError, RunConfig, RunFuture, TaskContext, TaskOutcome, TaskRunner};
+use sewers_core::{
+    ConfigError, FailureKind, RunConfig, RunFuture, TaskContext, TaskOutcome, TaskRunner,
+};
 use sha2::{Digest, Sha256};
 use wasmtime::{
     Cache, CacheConfig, Config, Engine, InstancePre, Linker, Module, Store, StoreLimits,
@@ -256,8 +258,8 @@ impl WasmRunner {
         .await;
         match result {
             Ok(Ok(outcome)) => outcome,
-            Ok(Err(e)) => TaskOutcome::Failed(format!("{e:#}")),
-            Err(join) => TaskOutcome::Failed(format!("wasm task panicked: {join}")),
+            Ok(Err(e)) => TaskOutcome::failed(format!("{e:#}")),
+            Err(join) => TaskOutcome::failed(format!("wasm task panicked: {join}")),
         }
     }
 }
@@ -281,7 +283,7 @@ impl TaskRunner for WasmRunner {
         Box::pin(async move {
             match parse_config::<WasmConfig>(config) {
                 Ok(spec) => self.run_config(&spec, ctx).await,
-                Err(e) => TaskOutcome::Failed(format!("invalid wasm config: {e}")),
+                Err(e) => TaskOutcome::failed(format!("invalid wasm config: {e}")),
             }
         })
     }
@@ -357,18 +359,30 @@ fn execute(
     if let Some(exit) = err.downcast_ref::<I32Exit>() {
         return Ok(match exit.0 {
             0 => TaskOutcome::Success,
-            code => TaskOutcome::Failed(format!("wasm module exited with code {code}")),
+            code => TaskOutcome::failed_as(
+                FailureKind::from_exit_code(code),
+                format!("wasm module exited with code {code}"),
+            ),
         });
     }
-    let reason = match err.downcast_ref::<Trap>() {
-        Some(Trap::OutOfFuel) => format!("fuel exhausted (budget {})", spec.fuel.unwrap_or(0)),
-        Some(Trap::Interrupt) => format!(
-            "timed out after {}s",
-            ctx.timeout.unwrap_or_default().as_secs_f64()
+    let (kind, reason) = match err.downcast_ref::<Trap>() {
+        Some(Trap::OutOfFuel) => (
+            FailureKind::Task,
+            format!("fuel exhausted (budget {})", spec.fuel.unwrap_or(0)),
         ),
-        _ => format!("wasm trap: {:#}", anyhow::Error::from(err)),
+        Some(Trap::Interrupt) => (
+            FailureKind::Timeout,
+            format!(
+                "timed out after {}s",
+                ctx.timeout.unwrap_or_default().as_secs_f64()
+            ),
+        ),
+        _ => (
+            FailureKind::Task,
+            format!("wasm trap: {:#}", anyhow::Error::from(err)),
+        ),
     };
-    Ok(TaskOutcome::Failed(reason))
+    Ok(TaskOutcome::failed_as(kind, reason))
 }
 
 #[cfg(test)]
@@ -497,7 +511,17 @@ mod tests {
             .run_config(&f.spec("exit", EXIT_3), &f.ctx(None))
             .await;
         assert!(
-            matches!(out, TaskOutcome::Failed(ref m) if m.contains("code 3")),
+            matches!(out, TaskOutcome::Failed(ref f) if f.reason.contains("code 3") && f.kind == FailureKind::Unknown),
+            "{out:?}"
+        );
+        // sysexits codes classify the failure.
+        let unavailable = EXIT_3.replace("i32.const 3", "i32.const 69");
+        let out = f
+            .runner
+            .run_config(&f.spec("exit69", &unavailable), &f.ctx(None))
+            .await;
+        assert!(
+            matches!(out, TaskOutcome::Failed(ref f) if f.kind == FailureKind::External),
             "{out:?}"
         );
     }
@@ -509,7 +533,7 @@ mod tests {
         spec.fuel = Some(100_000);
         let out = f.runner.run_config(&spec, &f.ctx(None)).await;
         assert!(
-            matches!(out, TaskOutcome::Failed(ref m) if m.contains("fuel")),
+            matches!(out, TaskOutcome::Failed(ref f) if f.reason.contains("fuel")),
             "{out:?}"
         );
     }
@@ -526,7 +550,7 @@ mod tests {
             )
             .await;
         assert!(
-            matches!(out, TaskOutcome::Failed(ref m) if m.contains("timed out")),
+            matches!(out, TaskOutcome::Failed(ref f) if f.reason.contains("timed out") && f.kind == FailureKind::Timeout),
             "{out:?}"
         );
         assert!(start.elapsed() < Duration::from_secs(5));
@@ -543,7 +567,7 @@ mod tests {
         spec.max_memory_mb = Some(1);
         let out = f.runner.run_config(&spec, &f.ctx(None)).await;
         assert!(
-            matches!(out, TaskOutcome::Failed(ref m) if m.contains("code 7")),
+            matches!(out, TaskOutcome::Failed(ref f) if f.reason.contains("code 7")),
             "{out:?}"
         );
     }
@@ -555,7 +579,7 @@ mod tests {
         spec.module = f.dir.path().join("missing.wasm");
         let out = f.runner.run_config(&spec, &f.ctx(None)).await;
         assert!(
-            matches!(out, TaskOutcome::Failed(ref m) if m.contains("missing.wasm")),
+            matches!(out, TaskOutcome::Failed(ref f) if f.reason.contains("missing.wasm")),
             "{out:?}"
         );
     }

@@ -179,7 +179,15 @@ describe("TaskList", () => {
       try_number: 2,
       started_at: "2026-09-25T03:00:00Z",
       ended_at: "2026-09-25T03:00:05Z",
+      last_error: "exit status 69",
+      failure: "external",
+    },
+    {
+      task_id: "transform",
+      state: "failed",
+      try_number: 1,
       last_error: "exit status 1",
+      failure: "unknown",
     },
     { task_id: "load", state: "upstream_failed", try_number: 0 },
   ];
@@ -187,8 +195,11 @@ describe("TaskList", () => {
   it("shows each task with its attempts and error", async () => {
     const onSelect = vi.fn();
     render(TaskList, { tasks, selected: null, onSelect });
-    expect(screen.getByText("exit status 1")).toBeInTheDocument();
+    expect(screen.getByText("exit status 69")).toBeInTheDocument();
     expect(screen.getByText("5s")).toBeInTheDocument();
+    // Known kinds of failure are labelled; an unknown one isn't.
+    expect(screen.getByText("external error")).toBeInTheDocument();
+    expect(screen.queryByText(/unknown/)).not.toBeInTheDocument();
     expect(screen.getByText("upstream failed")).toBeInTheDocument();
     await fireEvent.click(screen.getByRole("button", { name: "extract" }));
     expect(onSelect).toHaveBeenCalledWith("extract");

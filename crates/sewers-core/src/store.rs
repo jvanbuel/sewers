@@ -201,6 +201,9 @@ pub struct TaskInstance {
     pub started_at: Option<DateTime<Utc>>,
     pub ended_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
+    /// What kind of failure `last_error` was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<crate::runner::FailureKind>,
     pub log_path: Option<PathBuf>,
 }
 
@@ -213,6 +216,7 @@ impl TaskInstance {
             started_at: None,
             ended_at: None,
             last_error: None,
+            failure: None,
             log_path: None,
         }
     }

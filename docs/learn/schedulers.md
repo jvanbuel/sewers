@@ -200,6 +200,16 @@ Things fail: tasks crash, machines die, networks partition. The vocabulary:
   task when the first one would have, instead of all at once
   (`TaskSpec::retry_delay`).
 - **Timeouts** so a hung task doesn't hold a slot forever.
+- **Whose fault was it?** Retrying only helps when the cause is outside
+  the task. Systems classify errors for this: HTTP's 4xx (the client's
+  fault) and 5xx (the server's), Trino's `USER_ERROR`, `EXTERNAL` and
+  `INSUFFICIENT_RESOURCES`, and Unix's `sysexits.h`, which sewers reads
+  from exit codes (`FailureKind`): a `user` error isn't retried at all.
+  Timeouts are the hard case: from outside, "the warehouse was slow" and
+  "the query was too big" look alike. HTTP separates them by *who
+  observed* the timeout (408 vs 504); across many tasks, *correlation*
+  separates them (many unrelated tasks timing out at once points at
+  what they share).
 - **Delivery semantics**:
   - *at-most-once*: never run twice, but maybe not at all (fire and forget);
   - *at-least-once*: always runs, maybe more than once (retry on doubt);

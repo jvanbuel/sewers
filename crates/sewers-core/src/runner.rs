@@ -13,8 +13,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 use crate::dag::{DagError, DagSpec};
 
@@ -80,7 +80,80 @@ impl TaskContext {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TaskOutcome {
     Success,
-    Failed(String),
+    Failed(Failure),
+}
+
+impl TaskOutcome {
+    /// A failure the runner can't classify.
+    pub fn failed(reason: impl Into<String>) -> Self {
+        Self::failed_as(FailureKind::Unknown, reason)
+    }
+
+    pub fn failed_as(kind: FailureKind, reason: impl Into<String>) -> Self {
+        Self::Failed(Failure {
+            kind,
+            reason: reason.into(),
+        })
+    }
+}
+
+/// Why an attempt failed, and what kind of failure it was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub kind: FailureKind,
+    pub reason: String,
+}
+
+/// What kind of failure an attempt had, as far as its runner can tell;
+/// it decides whether the task is retried.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureKind {
+    /// The task itself is wrong (bad input, configuration or usage): it
+    /// would fail the same way again, so it isn't retried.
+    User,
+    /// Something the task depends on failed or is overloaded; retried.
+    External,
+    /// It ran out of time: the task is too slow or what it waits for is,
+    /// which one isn't known. Retried; worth a look.
+    Timeout,
+    /// A bug in the task's own code; retried, in case it is a flake.
+    Task,
+    /// Nothing more is known (e.g. exit code 1); retried.
+    #[default]
+    Unknown,
+}
+
+impl FailureKind {
+    /// Classifies a process's (or Wasm module's) exit code by the
+    /// `sysexits.h` conventions: 64, 65, 66 and 78 (usage, data, no input,
+    /// configuration) are the task's own fault; 69 and 75 (unavailable,
+    /// temporary failure) are something else's; 70 (software) is a bug.
+    pub fn from_exit_code(code: i32) -> Self {
+        match code {
+            64 | 65 | 66 | 78 => Self::User,
+            69 | 75 => Self::External,
+            70 => Self::Task,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// Whether an attempt that failed this way is worth retrying.
+    pub fn is_retryable(self) -> bool {
+        self != Self::User
+    }
+}
+
+impl fmt::Display for FailureKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::User => "user error",
+            Self::External => "external error",
+            Self::Timeout => "timeout",
+            Self::Task => "task error",
+            Self::Unknown => "error",
+        })
+    }
 }
 
 /// A runner rejected a task's config.
@@ -225,6 +298,33 @@ impl RunnerRegistry {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn exit_codes_are_classified_by_sysexits() {
+        use FailureKind::*;
+        for (code, kind) in [
+            (64, User),
+            (65, User),
+            (66, User),
+            (78, User),
+            (69, External),
+            (75, External),
+            (70, Task),
+            (1, Unknown),
+            (2, Unknown),
+            (137, Unknown),
+            (-1, Unknown),
+        ] {
+            assert_eq!(FailureKind::from_exit_code(code), kind, "exit {code}");
+        }
+        assert!(!User.is_retryable());
+        assert!(
+            [External, Timeout, Task, Unknown]
+                .iter()
+                .all(|k| k.is_retryable())
+        );
+        assert_eq!(serde_json::to_string(&External).unwrap(), "\"external\"");
+    }
+
     use super::*;
     use crate::dag::Dag;
 
@@ -239,7 +339,7 @@ mod tests {
             Ok(())
         }
         fn run<'a>(&'a self, _: &'a RunConfig, _: &'a TaskContext) -> RunFuture<'a> {
-            Box::pin(std::future::ready(TaskOutcome::Failed(self.1.into())))
+            Box::pin(std::future::ready(TaskOutcome::failed(self.1)))
         }
     }
 
@@ -314,7 +414,7 @@ mod tests {
         reg.register(Named("x", "second"));
         assert_eq!(reg.kinds(), ["empty", "x", "y"]);
         let out = reg.get("x").unwrap().run(&RunConfig::new(), &ctx()).await;
-        assert_eq!(out, TaskOutcome::Failed("second".into()));
+        assert_eq!(out, TaskOutcome::failed("second"));
     }
 
     #[test]

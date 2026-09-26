@@ -738,6 +738,11 @@ async fn with_store<S: MetadataStore>(
                             ti.state.to_string(),
                             ti.try_number
                         );
+                        if let Some(kind) =
+                            ti.failure.filter(|k| *k != sewers::FailureKind::Unknown)
+                        {
+                            print!("  [{kind}]");
+                        }
                         if let Some(err) = &ti.last_error {
                             print!("  ({err})");
                         }

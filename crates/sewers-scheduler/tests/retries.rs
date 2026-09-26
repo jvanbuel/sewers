@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use common::Env;
-use sewers_core::{MetadataStore, RunState, TaskInstance, TaskState};
+use sewers_core::{FailureKind, MetadataStore, RunState, TaskInstance, TaskState};
 
 /// The gaps between consecutive attempts' starts of `task`.
 fn gaps(env: &Env, task: &str) -> Vec<Duration> {
@@ -92,4 +92,45 @@ async fn overdue_retries_start_at_once_on_restart() {
         waited < Duration::from_millis(500),
         "retried after {waited:?}"
     );
+}
+
+#[tokio::test]
+async fn user_errors_are_not_retried() {
+    // A bad query fails the same way every time: retrying only delays
+    // telling someone.
+    let env = Env::new();
+    let dag = env.dag(
+        "name: typo\ntasks:\n  - { id: t, retries: 3, run: { type: fake, fail_times: 9, fail_as: user } }\n",
+    );
+    let run = env.sched.create_run(&dag).await.unwrap();
+    assert_eq!(env.sched.drive(&run).await.unwrap(), RunState::Failed);
+    assert_eq!(env.probe.start_times().len(), 1, "retried a user error");
+    let ti = &env.store().task_instances(&run).await.unwrap()["t"];
+    assert_eq!(
+        (ti.state, ti.failure),
+        (TaskState::Failed, Some(FailureKind::User))
+    );
+}
+
+#[tokio::test]
+async fn other_failures_are_retried_and_recorded() {
+    let env = Env::new();
+    let dag = env.dag(
+        "name: outage\ntasks:\n  - { id: t, retries: 2, run: { type: fake, fail_times: 9, fail_as: external } }\n",
+    );
+    let run = env.sched.create_run(&dag).await.unwrap();
+    assert_eq!(env.sched.drive(&run).await.unwrap(), RunState::Failed);
+    assert_eq!(env.probe.start_times().len(), 3);
+    let ti = &env.store().task_instances(&run).await.unwrap()["t"];
+    assert_eq!(ti.failure, Some(FailureKind::External));
+
+    // Success clears it, like the error.
+    let env = Env::new();
+    let dag = env.dag(
+        "name: blip\ntasks:\n  - { id: t, retries: 1, run: { type: fake, fail_times: 1, fail_as: external } }\n",
+    );
+    let run = env.sched.create_run(&dag).await.unwrap();
+    assert_eq!(env.sched.drive(&run).await.unwrap(), RunState::Success);
+    let ti = &env.store().task_instances(&run).await.unwrap()["t"];
+    assert_eq!((ti.failure, ti.last_error.as_deref()), (None, None));
 }

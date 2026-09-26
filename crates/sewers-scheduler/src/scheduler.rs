@@ -12,10 +12,10 @@ use std::time::Duration;
 
 use chrono::Utc;
 use sewers_core::{
-    AttemptRef, ChangeCursor, ChangeKind, Dag, Fence, LogStore, MetadataStore, NewMaterialization,
-    NewRun, Partition, Readiness, RunCommand, RunRecord, RunState, RunTrigger, RunnerRegistry,
-    SlotGrant, SlotRequest, StoreError, TaskContext, TaskInstance, TaskOutcome, TaskState,
-    UpstreamCounts,
+    AttemptRef, ChangeCursor, ChangeKind, Dag, Failure, FailureKind, Fence, LogStore,
+    MetadataStore, NewMaterialization, NewRun, Partition, Readiness, RunCommand, RunRecord,
+    RunState, RunTrigger, RunnerRegistry, SlotGrant, SlotRequest, StoreError, TaskContext,
+    TaskInstance, TaskOutcome, TaskState, UpstreamCounts,
 };
 use tokio::sync::mpsc;
 
@@ -584,7 +584,7 @@ impl<S: MetadataStore> RunDriver<S> {
                         "task was running when the scheduler stopped; counting the attempt as failed");
                     self.finish_attempt(
                         pos,
-                        TaskOutcome::Failed("scheduler stopped while the task was running".into()),
+                        TaskOutcome::failed("scheduler stopped while the task was running"),
                     )?;
                 }
                 // The retry timer died with the old process; restart it for
@@ -774,6 +774,8 @@ impl<S: MetadataStore> RunDriver<S> {
         self.transition(pos, TaskState::Failed, |ti| {
             ti.ended_at = Some(now);
             ti.last_error = Some(reason);
+            // Stopped on purpose, not a failure of any kind.
+            ti.failure = None;
         })
     }
 
@@ -897,6 +899,7 @@ impl<S: MetadataStore> RunDriver<S> {
                     self.transition(pos, TaskState::Failed, |ti| {
                         ti.ended_at = Some(now);
                         ti.last_error = Some(reason);
+                        ti.failure = Some(FailureKind::User);
                     })?;
                 }
                 Some(SlotGrant::Waiting) | None => {}
@@ -1010,7 +1013,7 @@ impl<S: MetadataStore> RunDriver<S> {
                     ));
                 let outcome = match (&mut attempt.0).await {
                     Ok(outcome) => outcome,
-                    Err(e) if e.is_panic() => TaskOutcome::Failed(format!(
+                    Err(e) if e.is_panic() => TaskOutcome::failed(format!(
                         "runner panicked: {}",
                         panic_message(e.into_panic())
                     )),
@@ -1041,6 +1044,7 @@ impl<S: MetadataStore> RunDriver<S> {
                 self.transition(pos, TaskState::Success, |ti| {
                     ti.ended_at = Some(now);
                     ti.last_error = None;
+                    ti.failure = None;
                 })?;
                 // Recorded with the commit that makes the task succeed.
                 let spec = &self.dag.spec().tasks[pos];
@@ -1051,21 +1055,27 @@ impl<S: MetadataStore> RunDriver<S> {
                     }));
                 Ok(())
             }
-            TaskOutcome::Failed(reason) if try_number <= max_retries => {
+            // A user error would fail the same way again.
+            TaskOutcome::Failed(Failure { kind, reason })
+                if kind.is_retryable() && try_number <= max_retries =>
+            {
                 tracing::warn!(run = %self.run_id, task = %self.id(pos), try_number, %reason,
-                    retry_in = ?delay, "task failed; will retry");
+                    %kind, retry_in = ?delay, "task failed; will retry");
                 self.transition(pos, TaskState::UpForRetry, |ti| {
                     ti.ended_at = Some(now);
                     ti.last_error = Some(reason);
+                    ti.failure = Some(kind);
                 })?;
                 self.retry_after(pos, delay);
                 Ok(())
             }
-            TaskOutcome::Failed(reason) => {
-                tracing::error!(run = %self.run_id, task = %self.id(pos), try_number, %reason, "task failed");
+            TaskOutcome::Failed(Failure { kind, reason }) => {
+                tracing::error!(run = %self.run_id, task = %self.id(pos), try_number, %reason,
+                    %kind, "task failed");
                 self.transition(pos, TaskState::Failed, |ti| {
                     ti.ended_at = Some(now);
                     ti.last_error = Some(reason);
+                    ti.failure = Some(kind);
                 })
             }
         }

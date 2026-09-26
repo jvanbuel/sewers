@@ -101,6 +101,11 @@ fn task_from_row(row: PgRow) -> Result<TaskInstance, StoreError> {
         started_at: row.try_get("started_at").map_err(backend)?,
         ended_at: row.try_get("ended_at").map_err(backend)?,
         last_error: row.try_get("last_error").map_err(backend)?,
+        failure: row
+            .try_get::<Option<String>, _>("failure")
+            .map_err(backend)?
+            .map(parse_enum)
+            .transpose()?,
         log_path: row
             .try_get::<Option<String>, _>("log_path")
             .map_err(backend)?
@@ -411,7 +416,8 @@ impl PgStore {
             .bind(now),
             None => sqlx::query_as(
                 "UPDATE task_instances
-                 SET state = 'pending', started_at = NULL, ended_at = NULL, last_error = NULL
+                 SET state = 'pending', started_at = NULL, ended_at = NULL, last_error = NULL,
+                     failure = NULL
                  WHERE run_id = $1 AND task_id = ANY($2)
                  RETURNING task_id, state, try_number",
             )
@@ -611,7 +617,7 @@ impl MetadataStore for PgStore {
         run_id: &str,
     ) -> Result<BTreeMap<String, TaskInstance>, StoreError> {
         sqlx::query(
-            "SELECT task_id, state, try_number, started_at, ended_at, last_error, log_path
+            "SELECT task_id, state, try_number, started_at, ended_at, last_error, failure, log_path
              FROM task_instances WHERE run_id = $1",
         )
         .bind(run_id)
@@ -663,6 +669,7 @@ impl MetadataStore for PgStore {
             Vec::with_capacity(n),
             Vec::with_capacity(n),
         );
+        let mut failures: Vec<Option<String>> = Vec::with_capacity(n);
         for (exp, ti) in &writes {
             ids.push(ti.task_id.as_str());
             expected.push(enum_name(exp));
@@ -673,6 +680,7 @@ impl MetadataStore for PgStore {
             started.push(ti.started_at);
             ended.push(ti.ended_at);
             errors.push(ti.last_error.as_deref());
+            failures.push(ti.failure.map(enum_name));
             logs.push(
                 ti.log_path
                     .as_ref()
@@ -686,10 +694,12 @@ impl MetadataStore for PgStore {
         let updated: Vec<String> = sqlx::query_scalar(
             "UPDATE task_instances AS t
              SET state = w.state, try_number = w.try_number, started_at = w.started_at,
-                 ended_at = w.ended_at, last_error = w.last_error, log_path = w.log_path
+                 ended_at = w.ended_at, last_error = w.last_error, log_path = w.log_path,
+                 failure = w.failure
              FROM unnest($2::text[], $3::text[], $4::text[], $5::int4[],
-                         $6::timestamptz[], $7::timestamptz[], $8::text[], $9::text[])
-                  AS w(task_id, expected, state, try_number, started_at, ended_at, last_error, log_path)
+                         $6::timestamptz[], $7::timestamptz[], $8::text[], $9::text[], $10::text[])
+                  AS w(task_id, expected, state, try_number, started_at, ended_at, last_error, log_path,
+                       failure)
              WHERE t.run_id = $1 AND t.task_id = w.task_id AND t.state = w.expected
              RETURNING t.task_id",
         )
@@ -702,6 +712,7 @@ impl MetadataStore for PgStore {
         .bind(&ended)
         .bind(&errors)
         .bind(&logs)
+        .bind(&failures)
         .fetch_all(&mut *tx)
         .await
         .map_err(backend)?;
@@ -951,7 +962,7 @@ impl MetadataStore for PgStore {
         run_ids: &[String],
     ) -> Result<BTreeMap<String, BTreeMap<String, TaskInstance>>, StoreError> {
         let rows = sqlx::query(
-            "SELECT run_id, task_id, state, try_number, started_at, ended_at, last_error, log_path
+            "SELECT run_id, task_id, state, try_number, started_at, ended_at, last_error, failure, log_path
              FROM task_instances WHERE run_id = ANY($1)",
         )
         .bind(run_ids)

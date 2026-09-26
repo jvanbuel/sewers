@@ -34,8 +34,8 @@ pub use logs::{AttemptRef, LogError, LogFuture, LogStore, MemoryLogs};
 pub use memory::MemoryStore;
 pub use partition::{Partition, PartitionError, Partitions, PartitionsDef, Window};
 pub use runner::{
-    ConfigError, EmptyRunner, RunConfig, RunFuture, RunnerRegistry, TaskContext, TaskOutcome,
-    TaskRunner,
+    ConfigError, EmptyRunner, Failure, FailureKind, RunConfig, RunFuture, RunnerRegistry,
+    TaskContext, TaskOutcome, TaskRunner,
 };
 pub use signal::ChangeSignal;
 pub use state::{RunState, TaskState};

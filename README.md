@@ -468,6 +468,25 @@ it as Server-Sent Events until the attempt ends.
 
 ## Deployment and task semantics
 
+### Why a task failed
+
+A failed attempt is classified, and the class decides whether it is
+retried. Tasks report it with their exit code, following `sysexits.h`
+(process and Wasm tasks alike):
+
+| Exit code | Class | Retried? |
+| --- | --- | --- |
+| 64, 65, 66, 78 (usage, data, no input, configuration) | `user`: the task's own fault | no: it would fail the same way again |
+| 69, 75 (unavailable, temporary failure) | `external`: something it depends on | yes |
+| 70 (software) | `task`: a bug in it | yes |
+| killed at `timeout_secs` | `timeout`: too slow, or what it waits for is | yes |
+| anything else (e.g. 1) | `unknown` | yes |
+
+A command that doesn't exist, or a pool that doesn't exist, is a `user`
+error too. The class is recorded with the error (`sewers status <run>`,
+`failure` in the API, and the run page). A wrapper that knows its tool's
+errors can pass them on, e.g. `trino … || case $? in …) exit 69;; esac`.
+
 ### Tasks run at least once
 
 A task can run more than once: after a retry, or when a scheduler dies and

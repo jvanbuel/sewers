@@ -672,6 +672,13 @@ export interface components {
             schedule?: string | null;
             task_count: number;
         };
+        /**
+         * @description What kind of failure a task's last error was: `user` (the task's own
+         *     fault; not retried), `external` (something it depends on), `timeout`,
+         *     `task` (a bug in it) or `unknown`.
+         * @enum {string}
+         */
+        FailureKind: "user" | "external" | "timeout" | "task" | "unknown";
         Graph: {
             edges: components["schemas"]["GraphEdge"][];
             /** @description In execution order. */
@@ -911,6 +918,7 @@ export interface components {
         TaskRun: {
             /** Format: date-time */
             ended_at?: string | null;
+            failure?: components["schemas"]["FailureKind"] | null;
             last_error?: string | null;
             /** @description Where the latest attempt's log is (on the scheduler's host for now). */
             log_path?: string | null;

@@ -2286,6 +2286,17 @@
           }
         }
       },
+      "FailureKind": {
+        "type": "string",
+        "description": "What kind of failure a task's last error was: `user` (the task's own\nfault; not retried), `external` (something it depends on), `timeout`,\n`task` (a bug in it) or `unknown`.",
+        "enum": [
+          "user",
+          "external",
+          "timeout",
+          "task",
+          "unknown"
+        ]
+      },
       "Graph": {
         "type": "object",
         "required": [
@@ -2993,6 +3004,17 @@
               "null"
             ],
             "format": "date-time"
+          },
+          "failure": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FailureKind",
+                "description": "What kind of failure `last_error` was."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "last_error": {
             "type": [

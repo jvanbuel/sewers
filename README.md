@@ -366,6 +366,45 @@ HttpOnly session cookie (signed, 12 hours, invalidated when the token
 changes). `--no-auth` is only accepted on loopback addresses. Behind a
 proxy that serves plain HTTP to users, pass `--insecure-cookies`.
 
+### Users and access
+
+`SEWERS_API_TOKEN` is the *root* token: whoever holds it may do anything,
+including managing users. Give everyone else their own token and roles:
+
+```sh
+sewers user add alice --role viewer        # prints alice's token, once
+sewers user add bob --role operator
+sewers user list
+sewers user remove alice                   # her token and sessions stop working
+```
+
+Three roles are built in: `viewer` reads everything; `operator` also
+triggers, pauses, backfills, cancels, clears, marks and reports
+materializations; `admin` may do anything. Define your own with policy
+rules ([Casbin](https://casbin.org) RBAC): `p` rules say a user or role
+may do an action to an object, `g` rules grant roles.
+
+```sh
+# team-a may read and trigger its own DAGs and read its assets
+sewers policy add p team-a 'dag/team_a_*' read
+sewers policy add p team-a 'dag/team_a_*' trigger
+sewers policy add p team-a 'asset/lake/team_a/*' read
+sewers policy add g carol team-a
+sewers policy list
+```
+
+Objects are `dag/<name>`, `asset/<key>` and `all` (users and policies);
+a trailing `*` matches a prefix. Actions are `read`, `trigger`, `pause`,
+`backfill`, `cancel`, `clear`, `mark`, `materialize`, `admin`, or `*`.
+Lists and the event stream only show what the caller may read, and the UI
+hides the actions they may not take (`DagDetail.allowed`). The same is
+available over the API to admins (`/api/v1/users`, `/api/v1/policies`);
+`/api/v1/me` says who you are. Users and rules live in the metadata store,
+so every API process enforces the same ones; changes made elsewhere apply
+within about a second. With a redb `--db`, run the `user` and `policy`
+commands while `serve` is stopped (or use the API): the file is locked
+by the running process.
+
 ### Task logs
 
 Runners write each attempt's output to
@@ -464,8 +503,7 @@ to `run()` for each attempt. A store implementation should pass
 - Clearing or marking tasks of a run that is still running (only finished
   runs, for now), and a record of each backfill (its runs are tagged with
   its id).
-- Roles: every caller with the token may do everything (phase 8 adds RBAC
-  with casbin-rs; see `docs/design/api-assets-ui.md`).
+- Single sign-on (OIDC): users authenticate with sewers-issued tokens.
 - Killing task processes that escape their process group (`setsid`) on a
   *timeout*; on scheduler death the service's control group or container
   covers them (see "No orphaned task processes").

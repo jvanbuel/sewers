@@ -3,7 +3,14 @@
 	import Login from '$lib/components/Login.svelte';
 	import { api, session } from '$lib/app.svelte';
 
+	import type { Me } from '$lib/api';
+
 	let { children } = $props();
+
+	let me = $state<Me | null>(null);
+	$effect(() => {
+		if (!session.needsLogin) api.me().then((m) => (me = m), () => {});
+	});
 
 	async function logout() {
 		await api.logout().catch(() => {});
@@ -22,6 +29,11 @@
 			<a href="/assets">Assets</a>
 			<a href="/api/v1/docs" rel="external">API</a>
 		</nav>
+		{#if me}
+			<span class="small muted" title={me.roles.length ? `roles: ${me.roles.join(', ')}` : ''}>
+				{me.user ?? (me.admin ? 'admin' : '')}
+			</span>
+		{/if}
 		<button class="link" onclick={logout}>Log out</button>
 	</header>
 	<main>{@render children()}</main>

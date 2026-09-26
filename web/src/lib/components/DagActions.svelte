@@ -23,6 +23,8 @@
 	let message = $state<string | null>(null);
 
 	const partitioned = $derived(dag.partitions != null);
+	const can = (action: string) => dag.allowed.includes(action);
+	const any = $derived(can('pause') || can('trigger') || (partitioned && can('backfill')));
 
 	function describe(b: Backfill): string {
 		const n = b.queued.length;
@@ -34,29 +36,36 @@
 	}
 </script>
 
+{#if any}
 <section class="actions" aria-label="Actions">
 	<div class="row">
-		<Confirm
-			label={dag.paused ? 'Unpause' : 'Pause'}
-			prompt={dag.paused ? `Let ${dag.name} run again?` : `Stop starting runs of ${dag.name}?`}
-			action={() => actions.setPaused(dag.name, !dag.paused)}
-			onDone={() => onChange?.()}
-		/>
-		{#if partitioned}
-			<label>Partition <input bind:value={partition} placeholder="e.g. 2026-09-23" /></label>
+		{#if can('pause')}
+			<Confirm
+				label={dag.paused ? 'Unpause' : 'Pause'}
+				prompt={dag.paused ? `Let ${dag.name} run again?` : `Stop starting runs of ${dag.name}?`}
+				action={() => actions.setPaused(dag.name, !dag.paused)}
+				onDone={() => onChange?.()}
+			/>
 		{/if}
-		<Confirm
-			label="Trigger run"
-			prompt={partitioned ? `Queue a run of ${dag.name} for ${partition}?` : `Queue a run of ${dag.name}?`}
-			disabled={partitioned && !partition.trim()}
-			action={() => actions.trigger(dag.name, partitioned ? partition.trim() : undefined)}
-			onDone={(r) => {
-				message = `Queued run ${(r as Run).run_id}.`;
-				onChange?.();
-			}}
-		/>
+		{#if can('trigger')}
+			{#if partitioned}
+				<label>Partition <input bind:value={partition} placeholder="e.g. 2026-09-23" /></label>
+			{/if}
+			<Confirm
+				label="Trigger run"
+				prompt={partitioned
+					? `Queue a run of ${dag.name} for ${partition}?`
+					: `Queue a run of ${dag.name}?`}
+				disabled={partitioned && !partition.trim()}
+				action={() => actions.trigger(dag.name, partitioned ? partition.trim() : undefined)}
+				onDone={(r) => {
+					message = `Queued run ${(r as Run).run_id}.`;
+					onChange?.();
+				}}
+			/>
+		{/if}
 	</div>
-	{#if partitioned}
+	{#if partitioned && can('backfill')}
 		<fieldset>
 			<legend>Backfill</legend>
 			<label>From <input bind:value={from} placeholder="first partition" /></label>
@@ -80,6 +89,7 @@
 	{/if}
 	{#if message}<p class="small" role="status">{message}</p>{/if}
 </section>
+{/if}
 
 <style>
 	.actions {

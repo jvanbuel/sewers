@@ -258,6 +258,17 @@ describe("Confirm", () => {
   });
 });
 
+const ALL = [
+  "read",
+  "materialize",
+  "pause",
+  "trigger",
+  "backfill",
+  "cancel",
+  "clear",
+  "mark",
+];
+
 const detail = (over: Partial<DagDetail> = {}): DagDetail => ({
   name: "orders",
   description: null,
@@ -270,16 +281,7 @@ const detail = (over: Partial<DagDetail> = {}): DagDetail => ({
   partitions: null,
   inputs: [],
   tasks: [],
-  allowed: [
-    "read",
-    "materialize",
-    "pause",
-    "trigger",
-    "backfill",
-    "cancel",
-    "clear",
-    "mark",
-  ],
+  allowed: ALL,
   ...over,
 });
 
@@ -311,6 +313,34 @@ describe("DagActions", () => {
       expect(a.setPaused).toHaveBeenCalledWith("orders", true),
     );
     expect(onChange).toHaveBeenCalled();
+  });
+
+  it("offers only what the caller may do", () => {
+    const { unmount } = render(DagActions, {
+      dag: detail({ allowed: ["read"] }),
+      actions: actions(),
+    });
+    expect(screen.queryByRole("button")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("region", { name: "Actions" }),
+    ).not.toBeInTheDocument();
+    unmount();
+    render(DagActions, {
+      dag: detail({
+        allowed: ["read", "trigger"],
+        partitions: "daily from 2026-01-01",
+      }),
+      actions: actions(),
+    });
+    expect(
+      screen.getByRole("button", { name: "Trigger run" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Pause" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("group", { name: /backfill/i }),
+    ).not.toBeInTheDocument();
   });
 
   it("offers to unpause a paused DAG", () => {
@@ -386,6 +416,7 @@ describe("RunActions", () => {
     const onChange = vi.fn();
     const { unmount } = render(RunActions, {
       run: run("r1", "running"),
+      allowed: ALL,
       cancel,
       onChange,
     });
@@ -393,10 +424,19 @@ describe("RunActions", () => {
     await waitFor(() => expect(cancel).toHaveBeenCalledWith("r1"));
     expect(onChange).toHaveBeenCalled();
     unmount();
-    render(RunActions, { run: run("r2", "success"), cancel });
+    render(RunActions, { run: run("r2", "success"), allowed: ALL, cancel });
     expect(
       screen.queryByRole("button", { name: "Cancel run" }),
     ).not.toBeInTheDocument();
+  });
+
+  it("offers nothing to those who may not cancel", () => {
+    render(RunActions, {
+      run: run("r1", "running"),
+      allowed: ["read", "trigger"],
+      cancel: vi.fn(),
+    });
+    expect(screen.queryByRole("button")).not.toBeInTheDocument();
   });
 });
 
@@ -411,6 +451,7 @@ describe("TaskActions", () => {
     render(TaskActions, {
       run: run("r1", "failed"),
       task: taskRun("b", "failed"),
+      allowed: ALL,
       actions: a,
     });
     await confirm("Clear with downstream");
@@ -427,10 +468,33 @@ describe("TaskActions", () => {
     render(TaskActions, {
       run: run("r1", "running"),
       task: taskRun("b", "running"),
+      allowed: ALL,
       actions: actions(),
     });
     expect(screen.queryByRole("button")).not.toBeInTheDocument();
     expect(screen.getByText(/once the run has finished/i)).toBeInTheDocument();
+  });
+
+  it("offers only what the caller may do", () => {
+    const { unmount } = render(TaskActions, {
+      run: run("r1", "failed"),
+      task: taskRun("b", "failed"),
+      allowed: ["read", "clear"],
+      actions: actions(),
+    });
+    expect(screen.getByRole("button", { name: "Clear" })).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /mark/i }),
+    ).not.toBeInTheDocument();
+    unmount();
+    const { container } = render(TaskActions, {
+      run: run("r1", "running"),
+      task: taskRun("b", "running"),
+      allowed: ["read"],
+      actions: actions(),
+    });
+    // Not even the hint about finished runs.
+    expect(container).toHaveTextContent(/^$/);
   });
 });
 

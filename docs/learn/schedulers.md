@@ -18,9 +18,10 @@ things up.
 8. [Where tasks actually run: executors and isolation](#8-where-tasks-run)
 9. [Paradigms: tasks, assets, durable execution, streams](#9-paradigms)
 10. [The landscape and what's new](#10-the-landscape)
-11. [Trade-offs cheat sheet](#11-trade-offs-cheat-sheet)
-12. [Glossary](#12-glossary)
-13. [Further reading](#13-further-reading)
+11. [Who may do what: access control](#11-who-may-do-what)
+12. [Trade-offs cheat sheet](#12-trade-offs-cheat-sheet)
+13. [Glossary](#13-glossary)
+14. [Further reading](#14-further-reading)
 
 ---
 
@@ -339,7 +340,58 @@ A snapshot, by necessity dated; check each project's docs for today's state.
   dependency (queues, notifications, locks); and observability (OpenLineage
   for cross-tool lineage, OpenTelemetry traces).
 
-## 11. Trade-offs cheat sheet
+## 11. Who may do what
+
+An orchestrator is a remote-code-execution service by design: triggering
+a run executes whatever the DAG says. So once more than one person uses
+it, "who may press which button" matters as much as scheduling.
+
+- **Authentication vs authorisation.** *Authentication* answers "who are
+  you?" (a token, a password, single sign-on). *Authorisation* answers
+  "may you do this?". Keep them separate: sewers first turns a request
+  into a **principal** (the root admin, a user, or anonymous;
+  `Principal` in `crates/sewers-api/src/auth.rs`), then every handler
+  asks whether that principal may perform an **action** on a
+  **resource** (`AppState::authorize`).
+- **ACL, RBAC, ABAC.** An *access control list* attaches "alice may
+  trigger" to each object: precise, but unmanageable at scale. *Role-based
+  access control* puts permissions on roles (viewer, operator) and people
+  in roles: you manage a few roles instead of every pair. *Attribute-based*
+  control decides from attributes of the user, the object and the context
+  ("owners of a DAG may clear it during working hours"): most expressive,
+  hardest to reason about. Airflow and Dagster ship RBAC; many companies
+  add a few attributes on top (a DAG's team or owner).
+- **Policy engines.** Instead of `if user.role == "admin"` scattered
+  through handlers, the rules live in data and one engine evaluates them.
+  [Casbin](https://casbin.org), which sewers uses, describes the
+  *model* in a small config: what a request looks like (`sub, obj, act`),
+  what a rule looks like, how roles chain (`g`), and a *matcher*
+  expression; the *policy* is the list of rules. Changing from RBAC to
+  "RBAC plus prefix-matched resources" was one line of matcher
+  (`keyMatch(r.obj, p.obj)`, in `crates/sewers-api/src/authz.rs`). OPA
+  (Rego) and Cedar (AWS) are the other well-known engines.
+- **Least privilege** means giving each principal only what it needs:
+  here a team role that may trigger `dag/team_a_*` and nothing else,
+  rather than making everyone an operator.
+- **Where the rules live, and staleness.** With several API processes,
+  the rules must be shared, so sewers keeps them in the metadata store and
+  each process caches an enforcer, reloading it when it's over a second
+  old. That second is the **revocation latency**: how long a removed
+  permission keeps working. Every cache of permissions has one; shorter
+  costs more reads.
+- **Tokens and sessions.** Store only a hash of each token, like
+  passwords, so a leaked database doesn't leak access. (A random 256-bit
+  token can't be guessed, so a fast hash is enough; human-chosen passwords
+  need slow ones like Argon2.) Signed, *stateless* session cookies need no
+  server-side session table but can't be revoked one by one; sewers
+  checks on each request that the session's user still exists, so
+  deleting a user ends their sessions.
+- **Filtering vs refusing.** A list endpoint should show only what the
+  caller may read, not refuse outright; otherwise a team role couldn't
+  even see its own DAGs. The event stream needs the same filtering, which
+  is easy to forget because it isn't a list.
+
+## 12. Trade-offs cheat sheet
 
 | Decision | One side | Other side | sewers |
 |---|---|---|---|
@@ -349,11 +401,13 @@ A snapshot, by necessity dated; check each project's docs for today's state.
 | Semantics | At-most-once: never duplicates, may skip | At-least-once: never skips, may duplicate | At-least-once + idempotency guidance |
 | Definitions | Code: expressive, needs parsing/executing | Config: predictable, less expressive | YAML, snapshotted by hash |
 | Isolation | In-process / subprocess: fast | Containers / Wasm / VMs: safer, slower | Subprocess and Wasm |
-| Triggering | Time (cron) | Data (assets) / events | Time now; assets in phases 5–6 |
+| Triggering | Time (cron) | Data (assets) / events | Both: cron, partition windows and asset materializations |
 | Logs | Local files: simple | Shared object storage: readable anywhere | Local by default, `--log-store` |
+| Access | One shared token: simple, all or nothing | Users and roles: least privilege, more to manage | Root token plus users with Casbin RBAC, rules in the store |
 
-## 12. Glossary
+## 13. Glossary
 
+- **ABAC / RBAC**: access control decided from attributes, or from roles.
 - **Asset**: a data product (table, file, model) the orchestrator tracks.
 - **At-least-once**: every task runs, possibly more than once.
 - **Backfill**: running a pipeline for past logical dates.
@@ -377,7 +431,9 @@ A snapshot, by necessity dated; check each project's docs for today's state.
 - **Metadata store**: the orchestrator's database of runs and states.
 - **Operator / runner**: the kind of work a task does.
 - **Partition**: an independently computed slice of an asset.
+- **Policy**: the rules an authorisation engine evaluates.
 - **Pool**: a named concurrency limit shared across DAGs.
+- **Principal**: who a request acts as (a user, a service, an admin).
 - **Run / DAG run**: one execution of a DAG.
 - **Sensor**: a task that waits for something external (a file, a
   partition). Event-driven triggers are replacing polling sensors.
@@ -388,7 +444,7 @@ A snapshot, by necessity dated; check each project's docs for today's state.
 - **Trigger rule**: when a task may run given its upstreams' outcomes.
 - **Zombie**: a process or scheduler still acting after it lost ownership.
 
-## 13. Further reading
+## 14. Further reading
 
 - Airflow docs, "Core Concepts" (DAGs, runs, tasks, scheduler, executor)
   and "Data-aware scheduling": the reference vocabulary.

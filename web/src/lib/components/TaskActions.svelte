@@ -5,11 +5,14 @@
 	let {
 		run,
 		task,
+		allowed,
 		actions,
 		onChange
 	}: {
 		run: Run;
 		task: TaskRun;
+		/** What the caller may do to the run's DAG (`DagDetail.allowed`). */
+		allowed: string[];
 		actions: {
 			clear: (run: string, task: string, downstream: boolean) => Promise<Run>;
 			mark: (run: string, task: string, state: TaskState) => Promise<Run>;
@@ -19,10 +22,14 @@
 
 	const finished = $derived(run.state === 'success' || run.state === 'failed');
 	const done = () => onChange?.();
+	const canClear = $derived(allowed.includes('clear'));
+	const canMark = $derived(allowed.includes('mark'));
 </script>
 
+{#if canClear || canMark}
 <div class="task-actions">
 	{#if finished}
+		{#if canClear}
 		<Confirm
 			label="Clear"
 			prompt={`Run ${task.task_id} again?`}
@@ -35,6 +42,8 @@
 			action={() => actions.clear(run.run_id, task.task_id, true)}
 			onDone={done}
 		/>
+		{/if}
+		{#if canMark}
 		<Confirm
 			label="Mark success"
 			prompt={`Mark ${task.task_id} as succeeded?`}
@@ -48,10 +57,12 @@
 			action={() => actions.mark(run.run_id, task.task_id, 'failed')}
 			onDone={done}
 		/>
+		{/if}
 	{:else}
 		<p class="small muted">Clear or mark tasks once the run has finished.</p>
 	{/if}
 </div>
+{/if}
 
 <style>
 	.task-actions {

@@ -112,6 +112,15 @@ describe("api", () => {
     expect(calls[1].method).toBe("DELETE");
   });
 
+  it("says who is logged in", async () => {
+    const me = { user: "alice", admin: false, roles: ["viewer"] };
+    const { fetch, calls } = fakeFetch({
+      "GET /api/v1/me": () => json(me),
+    });
+    expect(await createApi({ fetch, baseUrl: BASE }).me()).toEqual(me);
+    expect(calls[0].url).toBe("/api/v1/me");
+  });
+
   it("a wrong token is an error, not a logout", async () => {
     const onUnauthorized = vi.fn();
     const { fetch } = fakeFetch({

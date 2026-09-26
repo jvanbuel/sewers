@@ -363,3 +363,71 @@ async fn a_standalone_api_serves_logs_shipped_to_a_shared_store() {
         .await
         .unwrap();
 }
+
+fn run_ok(dir: &std::path::Path, args: &[&str]) -> String {
+    let out = sewers(dir).args(args).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn users_and_policies_are_managed_from_the_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    write_dag(dir.path());
+    let out = run_ok(dir.path(), &["user", "add", "alice", "--role", "viewer"]);
+    // The token is printed once, on a line of its own.
+    let token = out
+        .lines()
+        .find_map(|l| l.strip_prefix("token: "))
+        .unwrap_or_else(|| panic!("no token in:\n{out}"))
+        .trim()
+        .to_owned();
+    assert!(token.len() >= 32, "{out}");
+    run_ok(dir.path(), &["user", "add", "bob"]);
+    let bad = sewers(dir.path())
+        .args(["user", "add", "alice"])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("alice"));
+
+    run_ok(
+        dir.path(),
+        &["policy", "add", "p", "team-a", "dag/tick*", "trigger"],
+    );
+    run_ok(dir.path(), &["policy", "add", "g", "bob", "team-a"]);
+    let rules = run_ok(dir.path(), &["policy", "list"]);
+    for rule in [
+        "p team-a dag/tick* trigger",
+        "g bob team-a",
+        "g alice viewer",
+    ] {
+        assert!(rules.contains(rule), "no `{rule}` in:\n{rules}");
+    }
+    let users = run_ok(dir.path(), &["user", "list"]);
+    assert!(
+        users.contains("alice") && users.contains("viewer"),
+        "{users}"
+    );
+    assert!(!users.contains(&token), "{users}");
+    run_ok(dir.path(), &["policy", "remove", "g", "bob", "team-a"]);
+    assert!(!run_ok(dir.path(), &["policy", "list"]).contains("g bob team-a"));
+
+    let mut cmd = sewers(dir.path());
+    cmd.env("SEWERS_API_TOKEN", TOKEN)
+        .args(["serve", "tick.yaml", "--listen", "127.0.0.1:0"]);
+    let mut server = Server::start(cmd);
+    let addr = server.addr();
+    let (status, body) = get(&addr, "/api/v1/me", Some(&token));
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("\"user\":\"alice\""), "{body}");
+    assert_eq!(get(&addr, "/api/v1/users", Some(&token)).0, 403);
+    server.stop();
+
+    run_ok(dir.path(), &["user", "remove", "alice"]);
+    assert!(!run_ok(dir.path(), &["user", "list"]).contains("alice"));
+}

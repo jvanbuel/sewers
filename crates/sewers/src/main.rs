@@ -117,6 +117,62 @@ enum Command {
     Resume { run_id: String },
     /// List runs, or show the task instances of one run.
     Status { run_id: Option<String> },
+    /// Manage the users who may call the API with their own token.
+    User {
+        #[command(subcommand)]
+        command: UserCommand,
+    },
+    /// Manage access policy rules: who may do what to which DAGs and
+    /// assets. Built-in roles: viewer, operator, admin.
+    Policy {
+        #[command(subcommand)]
+        command: PolicyCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum UserCommand {
+    /// Create a user and print their API token (shown only this once).
+    Add {
+        name: String,
+        /// A role to grant (repeatable), e.g. `viewer`, `operator`,
+        /// `admin`, or one defined with `sewers policy add p …`.
+        #[arg(long = "role")]
+        roles: Vec<String>,
+    },
+    /// List users and their roles.
+    List,
+    /// Delete a user, their rules and their sessions.
+    Remove { name: String },
+}
+
+#[derive(Subcommand)]
+enum PolicyCommand {
+    /// Add a rule: `p <subject> <object> <action>` lets a user or role do
+    /// an action (`read`, `trigger`, `pause`, `backfill`, `cancel`, `clear`,
+    /// `mark`, `materialize`, `admin` or `*`) to `dag/<name>`,
+    /// `asset/<key>` or `all`, where a trailing `*` matches a prefix;
+    /// `g <user or role> <role>` grants a role.
+    Add {
+        ptype: String,
+        #[arg(required = true)]
+        values: Vec<String>,
+    },
+    /// Remove a rule (same arguments as `add`).
+    Remove {
+        ptype: String,
+        #[arg(required = true)]
+        values: Vec<String>,
+    },
+    /// List rules (the built-in roles' rules are not listed).
+    List,
+}
+
+/// A new random API token (256 bits, hex encoded).
+fn new_token() -> anyhow::Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("no random source: {e}"))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 #[derive(clap::Args, Clone, Default)]
@@ -416,6 +472,99 @@ async fn with_store<S: MetadataStore>(
                 .await?;
             if let Some(api) = api {
                 api.await??;
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::User { command } => {
+            let store = sched.store();
+            match command {
+                UserCommand::Add { name, roles } => {
+                    sewers::check_user_name(name)?;
+                    let grants: Vec<sewers::PolicyRule> = roles
+                        .iter()
+                        .map(|role| sewers::PolicyRule {
+                            ptype: "g".into(),
+                            values: vec![name.clone(), role.clone()],
+                        })
+                        .collect();
+                    for rule in &grants {
+                        rule.check()?;
+                    }
+                    let token = new_token()?;
+                    store
+                        .create_user(&sewers::User {
+                            name: name.clone(),
+                            token_hash: sewers::token_hash(&token),
+                            created_at: chrono::Utc::now(),
+                        })
+                        .await?;
+                    for rule in &grants {
+                        store.add_policy_rule(rule).await?;
+                    }
+                    println!("user {name} created; their API token (not shown again):");
+                    println!("token: {token}");
+                    if roles.is_empty() {
+                        println!(
+                            "they have no roles yet: `sewers policy add g {name} viewer`, for example"
+                        );
+                    }
+                }
+                UserCommand::List => {
+                    let rules = store.policy_rules().await?;
+                    for user in store.list_users().await? {
+                        let roles: Vec<&str> = rules
+                            .iter()
+                            .filter(|r| r.ptype == "g" && r.values[0] == user.name)
+                            .map(|r| r.values[1].as_str())
+                            .collect();
+                        let roles = if roles.is_empty() {
+                            "(no roles)".to_owned()
+                        } else {
+                            roles.join(", ")
+                        };
+                        println!(
+                            "{}  {roles}  created {}",
+                            user.name,
+                            user.created_at.format("%Y-%m-%d %H:%M UTC")
+                        );
+                    }
+                }
+                UserCommand::Remove { name } => {
+                    if !store.delete_user(name).await? {
+                        anyhow::bail!("no user `{name}`");
+                    }
+                    println!("user {name} removed");
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Policy { command } => {
+            let store = sched.store();
+            match command {
+                PolicyCommand::Add { ptype, values } | PolicyCommand::Remove { ptype, values } => {
+                    let rule = sewers::PolicyRule {
+                        ptype: ptype.clone(),
+                        values: values.clone(),
+                    };
+                    rule.check()?;
+                    let line = format!("{ptype} {}", values.join(" "));
+                    if matches!(command, PolicyCommand::Add { .. }) {
+                        if store.add_policy_rule(&rule).await? {
+                            println!("added: {line}");
+                        } else {
+                            println!("already there: {line}");
+                        }
+                    } else if store.remove_policy_rule(&rule).await? {
+                        println!("removed: {line}");
+                    } else {
+                        anyhow::bail!("no rule `{line}`");
+                    }
+                }
+                PolicyCommand::List => {
+                    for rule in store.policy_rules().await? {
+                        println!("{} {}", rule.ptype, rule.values.join(" "));
+                    }
+                }
             }
             Ok(ExitCode::SUCCESS)
         }

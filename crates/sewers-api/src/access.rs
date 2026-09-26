@@ -17,27 +17,6 @@ pub fn new_token() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Names of the built-in roles, which users can't take.
-const BUILT_IN_ROLES: [&str; 3] = ["viewer", "operator", "admin"];
-
-fn check_user_name(name: &str) -> ApiResult<()> {
-    let valid = !name.is_empty()
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '@' | '-'));
-    if !valid {
-        return Err(ApiError::bad_request(format!(
-            "invalid user name `{name}`: use letters, digits and `_ . @ -`"
-        )));
-    }
-    if BUILT_IN_ROLES.contains(&name) {
-        return Err(ApiError::bad_request(format!(
-            "`{name}` is a built-in role, not a user name"
-        )));
-    }
-    Ok(())
-}
-
 /// Who the caller is and which roles they have.
 #[utoipa::path(get, path = "/api/v1/me", tag = "access",
     responses((status = OK, body = Me), (status = UNAUTHORIZED, body = Problem)))]
@@ -107,7 +86,7 @@ pub(crate) async fn create_user(
     Json(body): Json<NewUser>,
 ) -> ApiResult<(StatusCode, Json<CreatedUser>)> {
     admin_only(&state, &principal)?;
-    check_user_name(&body.name)?;
+    sewers_core::check_user_name(&body.name)?;
     let grants: Vec<PolicyRule> = body
         .roles
         .iter()

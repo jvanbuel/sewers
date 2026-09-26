@@ -1,89 +1,137 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page } from "@playwright/test";
 
-const TOKEN = 'e2e-token';
+const TOKEN = "e2e-token";
 
 async function logIn(page: Page) {
-	await page.goto('/');
-	await page.getByLabel('API token').fill(TOKEN);
-	await page.getByRole('button', { name: 'Log in' }).click();
-	await expect(page.getByRole('heading', { name: 'DAGs' })).toBeVisible();
+  await page.goto("/");
+  await page.getByLabel("API token").fill(TOKEN);
+  await page.getByRole("button", { name: "Log in" }).click();
+  await expect(page.getByRole("heading", { name: "DAGs" })).toBeVisible();
 }
 
 /** Clicks an action's button, then confirms it. */
 async function confirm(page: Page, label: string) {
-	await page.getByRole('button', { name: label, exact: true }).click();
-	await page.getByRole('button', { name: new RegExp(`^Yes, ${label}`, 'i') }).click();
+  await page.getByRole("button", { name: label, exact: true }).click();
+  await page
+    .getByRole("button", { name: new RegExp(`^Yes, ${label}`, "i") })
+    .click();
 }
 
 /** Triggers a run of `dag` from its page and returns the run id. */
 async function trigger(page: Page, dag: string): Promise<string> {
-	await page.goto(`/dags/${dag}`);
-	await confirm(page, 'Trigger run');
-	const status = page.getByRole('status');
-	await expect(status).toContainText('Queued run');
-	return (await status.textContent())!.match(/Queued run (\S+)\./)![1];
+  await page.goto(`/dags/${dag}`);
+  await confirm(page, "Trigger run");
+  const status = page.getByRole("status");
+  await expect(status).toContainText("Queued run");
+  return (await status.textContent())!.match(/Queued run (\S+)\./)![1];
 }
 
-test('triggers a run, then clears its failed task', async ({ page }) => {
-	await logIn(page);
-	const runId = await trigger(page, 'fixable');
-	await page.goto(`/runs/${encodeURIComponent(runId)}`);
-	// The first attempt fails, and `after` never runs.
-	await expect(page.getByRole('heading', { name: runId })).toBeVisible();
-	await expect(page.locator('.run-state')).toHaveText('failed', { timeout: 15_000 });
+test("triggers a run, then clears its failed task", async ({ page }) => {
+  await logIn(page);
+  const runId = await trigger(page, "fixable");
+  await page.goto(`/runs/${encodeURIComponent(runId)}`);
+  // The first attempt fails, and `after` never runs.
+  await expect(page.getByRole("heading", { name: runId })).toBeVisible();
+  await expect(page.locator(".run-state")).toHaveText("failed", {
+    timeout: 15_000,
+  });
 
-	await page.getByRole('button', { name: 'fix', exact: true }).click();
-	await confirm(page, 'Clear with downstream');
-	// Cleared, it runs again (attempt 2) and succeeds, and so does `after`.
-	await expect(page.locator('.run-state')).toHaveText('success', { timeout: 15_000 });
-	await expect(page.getByRole('row', { name: /^fix/ })).toContainText('2');
+  await page.getByRole("button", { name: "fix", exact: true }).click();
+  await confirm(page, "Clear with downstream");
+  // Cleared, it runs again (attempt 2) and succeeds, and so does `after`.
+  await expect(page.locator(".run-state")).toHaveText("success", {
+    timeout: 15_000,
+  });
+  await expect(page.getByRole("row", { name: /^fix/ })).toContainText("2");
 });
 
-test('cancels a running run', async ({ page }) => {
-	await logIn(page);
-	const runId = await trigger(page, 'slow');
-	await page.goto(`/runs/${encodeURIComponent(runId)}`);
-	await expect(page.locator('.run-state')).toHaveText('running', { timeout: 15_000 });
-	await confirm(page, 'Cancel run');
-	await expect(page.locator('.run-state')).toHaveText('failed', { timeout: 15_000 });
-	await expect(page.getByRole('row', { name: /^wait/ })).toContainText('cancelled by api');
+test("cancels a running run", async ({ page }) => {
+  await logIn(page);
+  const runId = await trigger(page, "slow");
+  await page.goto(`/runs/${encodeURIComponent(runId)}`);
+  await expect(page.locator(".run-state")).toHaveText("running", {
+    timeout: 15_000,
+  });
+  await confirm(page, "Cancel run");
+  await expect(page.locator(".run-state")).toHaveText("failed", {
+    timeout: 15_000,
+  });
+  await expect(page.getByRole("row", { name: /^wait/ })).toContainText(
+    "cancelled by api",
+  );
 });
 
-test('pauses and unpauses a DAG', async ({ page }) => {
-	await logIn(page);
-	await page.goto('/dags/demo');
-	await confirm(page, 'Pause');
-	await expect(page.getByText('paused', { exact: true })).toBeVisible();
-	await confirm(page, 'Unpause');
-	await expect(page.getByText('paused', { exact: true })).toBeHidden();
+test("pauses and unpauses a DAG", async ({ page }) => {
+  await logIn(page);
+  await page.goto("/dags/demo");
+  await confirm(page, "Pause");
+  await expect(page.getByText("paused", { exact: true })).toBeVisible();
+  await confirm(page, "Unpause");
+  await expect(page.getByText("paused", { exact: true })).toBeHidden();
 });
 
-test('a backfill fills in partitions, and triggers what reads them', async ({ page }) => {
-	await logIn(page);
-	await page.goto('/dags/orders');
-	await page.getByLabel('From').fill('2026-09-01');
-	await page.getByLabel('To').fill('2026-09-03');
-	await confirm(page, 'Backfill');
-	await expect(page.getByRole('status')).toContainText('Queued 3 runs');
+test("a backfill fills in partitions, and triggers what reads them", async ({
+  page,
+}) => {
+  await logIn(page);
+  await page.goto("/dags/orders");
+  await page.getByLabel("From").fill("2026-09-01");
+  await page.getByLabel("To").fill("2026-09-03");
+  await confirm(page, "Backfill");
+  await expect(page.getByRole("status")).toContainText("Queued 3 runs");
 
-	await page.getByRole('link', { name: 'Assets' }).click();
-	await expect(page.getByRole('link', { name: 'lake/orders' })).toBeVisible();
-	await page.getByRole('link', { name: 'lake/orders' }).click();
-	await page.getByLabel('From').fill('2026-08-31');
-	await page.getByLabel('To').fill('2026-09-03');
-	await page.getByRole('button', { name: 'Show' }).click();
-	for (const day of ['01', '02', '03']) {
-		await expect(page.getByLabel(`2026-09-${day}: materialized`)).toBeVisible({ timeout: 15_000 });
-	}
-	await expect(page.getByLabel('2026-08-31: missing')).toBeVisible();
-	await expect(page.getByRole('link', { name: 'revenue' })).toBeVisible();
+  await page.getByRole("link", { name: "Assets" }).click();
+  await expect(page.getByRole("link", { name: "lake/orders" })).toBeVisible();
+  await page.getByRole("link", { name: "lake/orders" }).click();
+  await page.getByLabel("From").fill("2026-08-31");
+  await page.getByLabel("To").fill("2026-09-03");
+  await page.getByRole("button", { name: "Show" }).click();
+  for (const day of ["01", "02", "03"]) {
+    await expect(page.getByLabel(`2026-09-${day}: materialized`)).toBeVisible({
+      timeout: 15_000,
+    });
+  }
+  await expect(page.getByLabel("2026-08-31: missing")).toBeVisible();
+  await expect(page.getByRole("link", { name: "revenue" })).toBeVisible();
 
-	// revenue ran for each of those days, triggered by lake/orders.
-	await page.goto(`/assets/${encodeURIComponent('marts/revenue')}`);
-	await page.getByLabel('From').fill('2026-09-01');
-	await page.getByLabel('To').fill('2026-09-03');
-	await page.getByRole('button', { name: 'Show' }).click();
-	for (const day of ['01', '02', '03']) {
-		await expect(page.getByLabel(`2026-09-${day}: materialized`)).toBeVisible({ timeout: 15_000 });
-	}
+  // revenue ran for each of those days, triggered by lake/orders.
+  await page.goto(`/assets/${encodeURIComponent("marts/revenue")}`);
+  await page.getByLabel("From").fill("2026-09-01");
+  await page.getByLabel("To").fill("2026-09-03");
+  await page.getByRole("button", { name: "Show" }).click();
+  for (const day of ["01", "02", "03"]) {
+    await expect(page.getByLabel(`2026-09-${day}: materialized`)).toBeVisible({
+      timeout: 15_000,
+    });
+  }
+});
+
+test("a viewer sees DAGs and runs but no actions", async ({
+  page,
+  request,
+}) => {
+  // An admin (the root token) creates the user; the token is shown once.
+  const name = `viewer-${Date.now()}`;
+  const res = await request.post("/api/v1/users", {
+    headers: { Authorization: `Bearer ${TOKEN}` },
+    data: { name, roles: ["viewer"] },
+  });
+  expect(res.status()).toBe(201);
+  const { token } = await res.json();
+
+  await page.goto("/");
+  await page.getByLabel("API token").fill(token);
+  await page.getByRole("button", { name: "Log in" }).click();
+  await expect(page.getByRole("heading", { name: "DAGs" })).toBeVisible();
+  await expect(page.locator("header")).toContainText(name);
+
+  await page.goto("/dags/demo");
+  await expect(page.getByRole("heading", { name: "demo" })).toBeVisible();
+  await expect(page.locator('a[href^="/runs/demo__"]').first()).toBeVisible({
+    timeout: 15_000,
+  });
+  await expect(page.getByRole("button", { name: "Trigger run" })).toHaveCount(
+    0,
+  );
+  await expect(page.getByRole("button", { name: "Pause" })).toHaveCount(0);
 });

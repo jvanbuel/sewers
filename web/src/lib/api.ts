@@ -17,6 +17,7 @@ export type AssetDetail = S["AssetDetail"];
 export type Backfill = S["Backfill"];
 export type Materialization = S["Materialization"];
 export type PartitionStatus = S["PartitionStatus"];
+export type Me = S["Me"];
 
 export interface BackfillRequest {
   from?: string;
@@ -84,6 +85,7 @@ export function createApi(opts: ApiOptions = {}) {
   }
 
   return {
+    me: () => ok(client.GET("/api/v1/me")),
     dags: async () => (await ok(client.GET("/api/v1/dags"))).dags,
     dag: (dag: string) =>
       ok(client.GET("/api/v1/dags/{dag}", { params: { path: { dag } } })),

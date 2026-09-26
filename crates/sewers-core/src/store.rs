@@ -585,6 +585,28 @@ pub struct User {
     pub created_at: DateTime<Utc>,
 }
 
+/// Names of the built-in roles, which users can't take.
+pub const BUILT_IN_ROLES: [&str; 3] = ["viewer", "operator", "admin"];
+
+/// A user name is letters, digits and `_ . @ -`, and not a built-in role.
+pub fn check_user_name(name: &str) -> Result<(), StoreError> {
+    let valid = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '@' | '-'));
+    if !valid {
+        return Err(StoreError::Invalid(format!(
+            "invalid user name `{name}`: use letters, digits and `_ . @ -`"
+        )));
+    }
+    if BUILT_IN_ROLES.contains(&name) {
+        return Err(StoreError::Invalid(format!(
+            "`{name}` is a built-in role, not a user name"
+        )));
+    }
+    Ok(())
+}
+
 /// SHA-256 of an API token, hex encoded: what the store keeps and looks
 /// users up by.
 pub fn token_hash(token: &str) -> String {

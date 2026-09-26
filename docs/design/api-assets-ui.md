@@ -438,7 +438,8 @@ Everything lives under `/api/v1`. Errors are RFC 9457
 - CSRF: cookie-authenticated mutations must carry an `Origin` header
   matching the served origin. `SameSite=Strict` already blocks the common
   cases.
-- Roles (RBAC) come last, as phase 8, with [casbin-rs](https://github.com/casbin/casbin-rs).
+- Roles (RBAC) come last, as phase 8, with [casbin-rs](https://github.com/casbin/casbin-rs)
+  (see "Phase 8 as implemented" for what was built).
   Until then every authenticated caller may do everything. To keep that
   change small, every handler already names the action and resource it
   needs (e.g. `runs:cancel` on `dag/<name>`), checked by one authorisation
@@ -716,3 +717,52 @@ and the UI commit after them. Differences from the proposal:
   pause, backfill feeding an asset-triggered DAG) were written before the
   pages and failed against them first; the components have Vitest tests.
 
+
+## Phase 8 as implemented
+
+Commits `8ad5219` (users and policy rules in every store), `8f42be0` (the
+Casbin enforcer and access endpoints) and the CLI and UI commit after
+them. Differences from the proposal:
+
+- **No Casbin adapter over `MetadataStore`.** The store has plain
+  operations (`create_user`, `delete_user`, `list_users`,
+  `user_by_token_hash`, `policy_rules`, `add_policy_rule`,
+  `remove_policy_rule`, in the conformance suite), and `sewers_api::authz`
+  builds a fresh in-memory enforcer from them, so core and the stores
+  don't depend on Casbin. The API reloads when its copy is more than a
+  second old, and at once after changes made through it, so a rule added
+  with the CLI applies to other processes within about a second. Rules
+  are also recorded as an `AccessChanged` change for anyone following the
+  feed.
+- **Principals**: the root token (`SEWERS_API_TOKEN`) is an admin and not
+  a user; users have their own tokens, of which only a SHA-256 hash is
+  stored (tokens are 256 random bits, so a slow password hash buys
+  nothing). `--no-auth` is anonymous and may do anything, as before.
+- **Model**: RBAC with `keyMatch` objects (`dag/<name>`, `asset/<key>`,
+  `all`; a trailing `*` matches a prefix) and `*` actions. `viewer`,
+  `operator` and `admin` are built in, always present and not listed with
+  the stored rules; user names can't take their names. Roles can contain
+  roles.
+- **Sessions** name their subject (`admin` or `user:<name>`) and are
+  signed as before; a user's session ends when the user is deleted (the
+  check runs against the loaded user list), otherwise when it expires.
+  Changing a user's roles applies to existing sessions at once.
+- **Lists are filtered rather than refused**: `GET /dags`, `/runs`
+  (without `dag`), `/assets` and `/events` show only what the caller may
+  read. Filtering runs reads up to ten store pages per request, so a page
+  can come back short, with `next` to continue. Single resources answer
+  403 when not readable (not 404: DAG names aren't secret enough to be
+  worth the confusion).
+- **`DagDetail.allowed`** lists the caller's actions on the DAG; the UI
+  hides the rest (the run page fetches the DAG for it) and the header
+  shows who is logged in (`GET /me`).
+- **Management**: `sewers user add|list|remove` and `sewers policy
+  add|remove|list` write the store directly; admins can do the same
+  through `/api/v1/users` and `/api/v1/policies` (a new user's token is
+  returned once).
+- **Tests**: enforcer unit tests (`authz.rs`), handler tests per role and
+  for users, policies, sessions and propagation (`tests/access.rs`),
+  filtered events (`tests/events.rs`), the CLI flow (`api_cli.rs`),
+  component tests for hidden actions and a Playwright flow with a viewer.
+  The list and event filters and the viewer flow were checked to fail
+  without their implementation.

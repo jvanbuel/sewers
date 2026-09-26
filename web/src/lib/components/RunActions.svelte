@@ -4,11 +4,20 @@
 
 	let {
 		run,
+		allowed,
 		cancel,
 		onChange
-	}: { run: Run; cancel: (run: string) => Promise<unknown>; onChange?: () => void } = $props();
+	}: {
+		run: Run;
+		/** What the caller may do to the run's DAG (`DagDetail.allowed`). */
+		allowed: string[];
+		cancel: (run: string) => Promise<unknown>;
+		onChange?: () => void;
+	} = $props();
 
-	const active = $derived(run.state === 'queued' || run.state === 'running');
+	const active = $derived(
+		allowed.includes('cancel') && (run.state === 'queued' || run.state === 'running')
+	);
 </script>
 
 {#if active}

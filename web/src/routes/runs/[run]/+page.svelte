@@ -16,6 +16,8 @@
 	let run = $state<Run | null>(null);
 	let tasks = $state<TaskRun[]>([]);
 	let graph = $state<Graph | null>(null);
+	/** What the caller may do to the run's DAG. */
+	let allowed = $state<string[]>([]);
 	let attempt = $state<number | null>(null);
 	let error = $state<string | null>(null);
 
@@ -26,7 +28,16 @@
 	async function load(id: string) {
 		try {
 			[run, tasks] = await Promise.all([api.run(id), api.tasks(id)]);
-			if (!graph && run) graph = await api.graph(run.dag).catch(() => null);
+			if (!graph && run) {
+				const dag = run.dag;
+				[graph, allowed] = await Promise.all([
+					api.graph(dag).catch(() => null),
+					api
+						.dag(dag)
+						.then((d) => d.allowed)
+						.catch(() => [])
+				]);
+			}
 		} catch (e) {
 			error = String((e as Error).message);
 		}
@@ -53,7 +64,7 @@
 	<p class="error" role="alert">{error}</p>
 {:else if run}
 	<h1>{run.run_id} <span class="run-state"><StateBadge state={run.state} /></span></h1>
-	<RunActions {run} cancel={api.cancel} onChange={() => load(runId)} />
+	<RunActions {run} {allowed} cancel={api.cancel} onChange={() => load(runId)} />
 	<p class="small muted">
 		<a href="/dags/{encodeURIComponent(run.dag)}">{run.dag}</a> · for
 		{new Date(run.logical_time).toLocaleString()} · {run.trigger}
@@ -64,7 +75,7 @@
 	<h2>Tasks</h2>
 	<TaskList {tasks} {selected} onSelect={select} />
 	{#if task}
-		<TaskActions {run} {task} actions={api} onChange={() => load(runId)} />
+		<TaskActions {run} {task} {allowed} actions={api} onChange={() => load(runId)} />
 		<h2>
 			Log of {task.task_id}
 			{#if task.try_number > 1}

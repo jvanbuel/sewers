@@ -71,6 +71,16 @@ impl From<StoreError> for ApiError {
     }
 }
 
+impl From<sewers_core::ops::OpsError> for ApiError {
+    fn from(e: sewers_core::ops::OpsError) -> Self {
+        use sewers_core::ops::OpsError as E;
+        match e {
+            E::Store(e) => e.into(),
+            e => Self::bad_request(e.to_string()),
+        }
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let problem = Problem {

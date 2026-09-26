@@ -47,6 +47,18 @@ pub enum Action {
     Read,
     /// Report that an external asset was written.
     Materialize,
+    /// Pause or unpause a DAG.
+    Pause,
+    /// Queue a run by hand.
+    Trigger,
+    /// Queue runs for a range of partitions.
+    Backfill,
+    /// Cancel a running run.
+    Cancel,
+    /// Clear tasks of a finished run, to run them again.
+    Clear,
+    /// Set tasks of a finished run to success or failure.
+    Mark,
 }
 
 /// What an action applies to.

@@ -30,7 +30,110 @@
         }
       }
     },
+    "/api/v1/assets/{key}": {
+      "get": {
+        "tags": [
+          "assets"
+        ],
+        "summary": "An asset: who writes it, which DAGs it triggers, and its latest\nmaterialization.",
+        "operationId": "get_asset",
+        "parameters": [
+          {
+            "name": "key",
+            "in": "path",
+            "description": "Asset key, percent-encoded (`lake%2Forders`)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssetDetail"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/assets/{key}/materializations": {
+      "get": {
+        "tags": [
+          "assets"
+        ],
+        "summary": "An asset's materializations, newest first.",
+        "operationId": "asset_materializations",
+        "parameters": [
+          {
+            "name": "key",
+            "in": "path",
+            "description": "Asset key, percent-encoded",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "From a previous page's `next`.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size (default 50, at most 500).",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MaterializationList"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
       "post": {
         "tags": [
           "assets"
@@ -90,6 +193,80 @@
           },
           "409": {
             "description": "A DAG writes this asset",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/assets/{key}/partitions": {
+      "get": {
+        "tags": [
+          "assets"
+        ],
+        "summary": "Whether each partition in a range is missing, materialized, or stale\n(an input it was built from was written again since).",
+        "operationId": "asset_partitions",
+        "parameters": [
+          {
+            "name": "key",
+            "in": "path",
+            "description": "Asset key, percent-encoded",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "First partition; defaults to 30 partitions before `to` (every\nstatic partition).",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Last partition, included; defaults to the current one.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PartitionStatusList"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A bad range",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
             "content": {
               "application/json": {
                 "schema": {
@@ -218,6 +395,114 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/DagDetail"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "dags"
+        ],
+        "summary": "Pause or unpause a DAG: while paused, no scheduler creates or starts its\nruns (running ones continue).",
+        "operationId": "patch_dag",
+        "parameters": [
+          {
+            "name": "dag",
+            "in": "path",
+            "description": "DAG name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DagPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DagDetail"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/dags/{dag}/backfills": {
+      "post": {
+        "tags": [
+          "runs"
+        ],
+        "summary": "Queue a run for each partition in a range (a scheduler starts them,\n`max_active_runs` at a time).",
+        "operationId": "create_backfill",
+        "parameters": [
+          {
+            "name": "dag",
+            "in": "path",
+            "description": "DAG name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewBackfill"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Backfill"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Not partitioned, or a bad range",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
                 }
               }
             }
@@ -389,6 +674,65 @@
             }
           },
           "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "runs"
+        ],
+        "summary": "Queue a run of a DAG's current definition, for a scheduler to start.",
+        "operationId": "trigger_run",
+        "parameters": [
+          {
+            "name": "dag",
+            "in": "path",
+            "description": "DAG name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewRun"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Queued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Run"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing or unknown partition",
             "content": {
               "application/json": {
                 "schema": {
@@ -598,6 +942,56 @@
         }
       }
     },
+    "/api/v1/runs/{run}/cancel": {
+      "post": {
+        "tags": [
+          "runs"
+        ],
+        "summary": "Cancel a queued or running run: the scheduler driving it aborts its\nattempts and fails it.",
+        "operationId": "cancel_run",
+        "parameters": [
+          {
+            "name": "run",
+            "in": "path",
+            "description": "Run id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommandAccepted"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The run has finished",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/runs/{run}/tasks": {
       "get": {
         "tags": [
@@ -738,6 +1132,154 @@
           }
         }
       }
+    },
+    "/api/v1/runs/{run}/tasks/{task}/clear": {
+      "post": {
+        "tags": [
+          "runs"
+        ],
+        "summary": "Set a task of a finished run (and optionally everything downstream of\nit) back to pending, so a scheduler runs them again.",
+        "operationId": "clear_task",
+        "parameters": [
+          {
+            "name": "run",
+            "in": "path",
+            "description": "Run id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "task",
+            "in": "path",
+            "description": "Task id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClearTask"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Run"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The run hasn't finished",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/runs/{run}/tasks/{task}/mark": {
+      "post": {
+        "tags": [
+          "runs"
+        ],
+        "summary": "Set a task of a finished run to a finished state (e.g. `success` after\nfixing its output by hand); the run's state follows.",
+        "operationId": "mark_task",
+        "parameters": [
+          {
+            "name": "run",
+            "in": "path",
+            "description": "Run id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "task",
+            "in": "path",
+            "description": "Task id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MarkTask"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Run"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Not a finished state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The run hasn't finished",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -773,6 +1315,55 @@
           }
         }
       },
+      "AssetDetail": {
+        "type": "object",
+        "description": "An asset, who writes it, who reads it, and its latest materialization.",
+        "required": [
+          "key",
+          "consumers"
+        ],
+        "properties": {
+          "consumers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "DAGs triggered by it (`schedule: { assets }`)."
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "key": {
+            "type": "string"
+          },
+          "latest": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Materialization"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "partitions": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "producer": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The DAG that writes it; null for an asset written outside sewers."
+          }
+        }
+      },
       "AssetList": {
         "type": "object",
         "required": [
@@ -785,6 +1376,55 @@
               "$ref": "#/components/schemas/Asset"
             },
             "description": "By key."
+          }
+        }
+      },
+      "Backfill": {
+        "type": "object",
+        "description": "What a backfill queued, and what it skipped.",
+        "required": [
+          "id",
+          "queued",
+          "skipped"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "queued": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Run ids, in partition order."
+          },
+          "skipped": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BackfillSkip"
+            }
+          }
+        }
+      },
+      "BackfillSkip": {
+        "type": "object",
+        "required": [
+          "partition",
+          "reason"
+        ],
+        "properties": {
+          "partition": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string",
+            "description": "`active` (a run of it is queued or running: `run_id`) or\n`materialized` (with `missing_only`)."
+          },
+          "run_id": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
@@ -1015,6 +1655,35 @@
         ],
         "description": "One entry of the change feed (`GET /api/v1/events`). The SSE event\nname is `type`, and the SSE id is `cursor` (send it back as\n`Last-Event-ID` to resume)."
       },
+      "ClearTask": {
+        "type": "object",
+        "description": "`POST /runs/{run}/tasks/{task}/clear`.",
+        "properties": {
+          "downstream": {
+            "type": "boolean",
+            "description": "Also clear every task downstream of it."
+          }
+        },
+        "additionalProperties": false
+      },
+      "CommandAccepted": {
+        "type": "object",
+        "description": "A command queued for the scheduler driving a run.",
+        "required": [
+          "id",
+          "run_id"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "run_id": {
+            "type": "string"
+          }
+        }
+      },
       "DagDetail": {
         "type": "object",
         "description": "A DAG's current definition and settings.",
@@ -1024,6 +1693,7 @@
           "max_active_runs",
           "max_active_tasks",
           "dag_hash",
+          "inputs",
           "tasks"
         ],
         "properties": {
@@ -1035,6 +1705,13 @@
               "string",
               "null"
             ]
+          },
+          "inputs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Assets whose materializations trigger it (`schedule: { assets }`)."
           },
           "max_active_runs": {
             "type": "integer",
@@ -1054,6 +1731,13 @@
               "null"
             ],
             "format": "date-time"
+          },
+          "partitions": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "How runs are partitioned, e.g. `daily from 2026-01-01`; a run needs\none of its partitions."
           },
           "paused": {
             "type": "boolean"
@@ -1086,6 +1770,19 @@
             }
           }
         }
+      },
+      "DagPatch": {
+        "type": "object",
+        "description": "`PATCH /dags/{dag}`.",
+        "properties": {
+          "paused": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
       },
       "DagSummary": {
         "type": "object",
@@ -1319,6 +2016,20 @@
           }
         }
       },
+      "MarkTask": {
+        "type": "object",
+        "description": "`POST /runs/{run}/tasks/{task}/mark`.",
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "state": {
+            "$ref": "#/components/schemas/TaskState",
+            "description": "A finished state: `success`, `failed`, `skipped` or\n`upstream_failed`."
+          }
+        },
+        "additionalProperties": false
+      },
       "Materialization": {
         "type": "object",
         "description": "A record that (a partition of) an asset was written: by a task\n(`dag`, `run_id`, `task_id`, `try_number`) or by an external system\n(`by`).",
@@ -1380,6 +2091,51 @@
           }
         }
       },
+      "MaterializationList": {
+        "type": "object",
+        "required": [
+          "materializations"
+        ],
+        "properties": {
+          "materializations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Materialization"
+            },
+            "description": "Newest first."
+          },
+          "next": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Pass as `cursor` for the next page; absent on the last page."
+          }
+        }
+      },
+      "NewBackfill": {
+        "type": "object",
+        "description": "`POST /dags/{dag}/backfills`: a run per partition from `from` to `to`\n(both included; every static partition when both are absent).",
+        "properties": {
+          "from": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "missing_only": {
+            "type": "boolean",
+            "description": "Skip partitions every output of the DAG has been materialized for."
+          },
+          "to": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
       "NewMaterialization": {
         "type": "object",
         "description": "An external system reports that it wrote (a partition of) an asset.",
@@ -1400,6 +2156,71 @@
           }
         },
         "additionalProperties": false
+      },
+      "NewRun": {
+        "type": "object",
+        "description": "`POST /dags/{dag}/runs`.",
+        "properties": {
+          "partition": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Required for partitioned DAGs."
+          }
+        },
+        "additionalProperties": false
+      },
+      "PartitionStatus": {
+        "type": "object",
+        "required": [
+          "status",
+          "changed"
+        ],
+        "properties": {
+          "changed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "For stale partitions: the inputs written again since."
+          },
+          "key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Null for an unpartitioned asset."
+          },
+          "materialization": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The latest materialization's id.",
+            "minimum": 0
+          },
+          "status": {
+            "type": "string",
+            "description": "`missing`, `materialized` or `stale`."
+          }
+        }
+      },
+      "PartitionStatusList": {
+        "type": "object",
+        "required": [
+          "partitions"
+        ],
+        "properties": {
+          "partitions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PartitionStatus"
+            },
+            "description": "In partition order."
+          }
+        }
       },
       "Problem": {
         "type": "object",
@@ -1528,7 +2349,8 @@
           "runner",
           "trigger_rule",
           "retries",
-          "retry_delay_secs"
+          "retry_delay_secs",
+          "outputs"
         ],
         "properties": {
           "depends_on": {
@@ -1539,6 +2361,13 @@
           },
           "id": {
             "type": "string"
+          },
+          "outputs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Assets it writes."
           },
           "retries": {
             "type": "integer",

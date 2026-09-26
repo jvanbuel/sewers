@@ -18,8 +18,10 @@ use utoipa::IntoParams;
 
 use crate::auth::{Action, Principal, Resource, SESSION_TTL, SharedAuth};
 use crate::dto::{
-    Asset, AssetList, DagDetail, DagList, DagSummary, Graph, Grid, GridCell, GridRun, Health,
-    Login, Materialization, NewMaterialization, Run, RunList, RunState, TaskRun, TaskRunList,
+    Asset, AssetDetail, AssetList, Backfill, ClearTask, CommandAccepted, DagDetail, DagList,
+    DagPatch, DagSummary, Graph, Grid, GridCell, GridRun, Health, Login, MarkTask, Materialization,
+    MaterializationList, NewBackfill, NewMaterialization, NewRun, PartitionStatus,
+    PartitionStatusList, Run, RunList, RunState, TaskRun, TaskRunList,
 };
 use crate::error::{ApiError, ApiResult, Problem};
 use crate::store::DynStore;
@@ -460,4 +462,352 @@ pub(crate) async fn report_materialization(
         .record_external_materialization(&key, body.partition.as_deref(), by)
         .await?;
     Ok((StatusCode::CREATED, Json(m.into())))
+}
+
+/// Pause or unpause a DAG: while paused, no scheduler creates or starts its
+/// runs (running ones continue).
+#[utoipa::path(patch, path = "/api/v1/dags/{dag}", tag = "dags",
+    params(("dag" = String, Path, description = "DAG name")),
+    request_body = DagPatch,
+    responses((status = OK, body = DagDetail), (status = NOT_FOUND, body = Problem)))]
+pub(crate) async fn patch_dag(
+    State(state): State<AppState>,
+    principal: axum::Extension<Principal>,
+    Path(name): Path<String>,
+    Json(patch): Json<DagPatch>,
+) -> ApiResult<Json<DagDetail>> {
+    state.authorize(&principal, Action::Pause, Resource::Dag(name.clone()))?;
+    if let Some(paused) = patch.paused {
+        state.store.set_dag_paused(&name, paused).await?;
+    }
+    let (record, dag) = state.dag(&name).await?;
+    Ok(Json(DagDetail::new(record, &dag)))
+}
+
+/// Queue a run of a DAG's current definition, for a scheduler to start.
+#[utoipa::path(post, path = "/api/v1/dags/{dag}/runs", tag = "runs",
+    params(("dag" = String, Path, description = "DAG name")),
+    request_body = NewRun,
+    responses(
+        (status = ACCEPTED, body = Run, description = "Queued"),
+        (status = BAD_REQUEST, body = Problem, description = "Missing or unknown partition"),
+        (status = NOT_FOUND, body = Problem),
+    ))]
+pub(crate) async fn trigger_run(
+    State(state): State<AppState>,
+    principal: axum::Extension<Principal>,
+    Path(name): Path<String>,
+    Json(body): Json<NewRun>,
+) -> ApiResult<(StatusCode, Json<Run>)> {
+    state.authorize(&principal, Action::Trigger, Resource::Dag(name.clone()))?;
+    let (_, dag) = state.dag(&name).await?;
+    let run = state
+        .store
+        .queue_manual_run(&dag, body.partition.as_deref())
+        .await?;
+    Ok((StatusCode::ACCEPTED, Json(run.into())))
+}
+
+/// Queue a run for each partition in a range (a scheduler starts them,
+/// `max_active_runs` at a time).
+#[utoipa::path(post, path = "/api/v1/dags/{dag}/backfills", tag = "runs",
+    params(("dag" = String, Path, description = "DAG name")),
+    request_body = NewBackfill,
+    responses(
+        (status = ACCEPTED, body = Backfill),
+        (status = BAD_REQUEST, body = Problem, description = "Not partitioned, or a bad range"),
+        (status = NOT_FOUND, body = Problem),
+    ))]
+pub(crate) async fn create_backfill(
+    State(state): State<AppState>,
+    principal: axum::Extension<Principal>,
+    Path(name): Path<String>,
+    Json(body): Json<NewBackfill>,
+) -> ApiResult<(StatusCode, Json<Backfill>)> {
+    state.authorize(&principal, Action::Backfill, Resource::Dag(name.clone()))?;
+    let (_, dag) = state.dag(&name).await?;
+    let backfill = state
+        .store
+        .backfill(
+            &dag,
+            body.from.as_deref(),
+            body.to.as_deref(),
+            body.missing_only,
+        )
+        .await?;
+    Ok((StatusCode::ACCEPTED, Json(backfill.into())))
+}
+
+/// The run `run_id`, or 404.
+async fn run_of(state: &AppState, run_id: &str) -> ApiResult<sewers_core::RunRecord> {
+    state
+        .store
+        .get_run(run_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("run `{run_id}` not found")))
+}
+
+/// Cancel a queued or running run: the scheduler driving it aborts its
+/// attempts and fails it.
+#[utoipa::path(post, path = "/api/v1/runs/{run}/cancel", tag = "runs",
+    params(("run" = String, Path, description = "Run id")),
+    responses(
+        (status = ACCEPTED, body = CommandAccepted),
+        (status = NOT_FOUND, body = Problem),
+        (status = CONFLICT, body = Problem, description = "The run has finished"),
+    ))]
+pub(crate) async fn cancel_run(
+    State(state): State<AppState>,
+    principal: axum::Extension<Principal>,
+    Path(run_id): Path<String>,
+) -> ApiResult<(StatusCode, Json<CommandAccepted>)> {
+    let run = run_of(&state, &run_id).await?;
+    state.authorize(&principal, Action::Cancel, Resource::Dag(run.dag_name))?;
+    let command = state
+        .store
+        .push_command(&run_id, sewers_core::RunCommand::Cancel, "api")
+        .await?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(CommandAccepted {
+            id: command.id,
+            run_id,
+        }),
+    ))
+}
+
+/// Set a task of a finished run (and optionally everything downstream of
+/// it) back to pending, so a scheduler runs them again.
+#[utoipa::path(post, path = "/api/v1/runs/{run}/tasks/{task}/clear", tag = "runs",
+    params(("run" = String, Path, description = "Run id"), ("task" = String, Path, description = "Task id")),
+    request_body = ClearTask,
+    responses(
+        (status = OK, body = Run),
+        (status = NOT_FOUND, body = Problem),
+        (status = CONFLICT, body = Problem, description = "The run hasn't finished"),
+    ))]
+pub(crate) async fn clear_task(
+    State(state): State<AppState>,
+    principal: axum::Extension<Principal>,
+    Path((run_id, task)): Path<(String, String)>,
+    Json(body): Json<ClearTask>,
+) -> ApiResult<Json<Run>> {
+    let run = run_of(&state, &run_id).await?;
+    state.authorize(
+        &principal,
+        Action::Clear,
+        Resource::Dag(run.dag_name.clone()),
+    )?;
+    let dag = state.snapshot(&run.dag_hash).await?;
+    if dag.task(&task).is_none() {
+        return Err(ApiError::not_found(format!(
+            "run `{run_id}` has no task `{task}`"
+        )));
+    }
+    let tasks = if body.downstream {
+        dag.with_downstream([task.as_str()])
+            .map_err(|e| ApiError::not_found(e.to_string()))?
+    } else {
+        vec![task]
+    };
+    let run = state.store.clear_tasks(&run_id, &tasks).await?;
+    Ok(Json(run.into()))
+}
+
+/// Set a task of a finished run to a finished state (e.g. `success` after
+/// fixing its output by hand); the run's state follows.
+#[utoipa::path(post, path = "/api/v1/runs/{run}/tasks/{task}/mark", tag = "runs",
+    params(("run" = String, Path, description = "Run id"), ("task" = String, Path, description = "Task id")),
+    request_body = MarkTask,
+    responses(
+        (status = OK, body = Run),
+        (status = BAD_REQUEST, body = Problem, description = "Not a finished state"),
+        (status = NOT_FOUND, body = Problem),
+        (status = CONFLICT, body = Problem, description = "The run hasn't finished"),
+    ))]
+pub(crate) async fn mark_task(
+    State(state): State<AppState>,
+    principal: axum::Extension<Principal>,
+    Path((run_id, task)): Path<(String, String)>,
+    Json(body): Json<MarkTask>,
+) -> ApiResult<Json<Run>> {
+    let run = run_of(&state, &run_id).await?;
+    state.authorize(&principal, Action::Mark, Resource::Dag(run.dag_name))?;
+    let target: sewers_core::TaskState = body.state.into();
+    if !target.is_terminal() {
+        return Err(ApiError::bad_request(format!(
+            "`{target}` is not a finished state"
+        )));
+    }
+    let run = state.store.mark_tasks(&run_id, &[task], target).await?;
+    Ok(Json(run.into()))
+}
+
+/// An asset: who writes it, which DAGs it triggers, and its latest
+/// materialization.
+#[utoipa::path(get, path = "/api/v1/assets/{key}", tag = "assets",
+    params(("key" = String, Path, description = "Asset key, percent-encoded (`lake%2Forders`)")),
+    responses((status = OK, body = AssetDetail), (status = NOT_FOUND, body = Problem)))]
+pub(crate) async fn get_asset(
+    State(state): State<AppState>,
+    principal: axum::Extension<Principal>,
+    Path(key): Path<String>,
+) -> ApiResult<Json<AssetDetail>> {
+    state.authorize(&principal, Action::Read, Resource::Asset(key.clone()))?;
+    let asset = asset_of(&state, &key).await?;
+    let mut consumers = Vec::new();
+    for record in state.store.list_dags().await? {
+        let dag = state.snapshot(&record.dag_hash).await?;
+        if dag
+            .asset_schedule()
+            .is_some_and(|a| a.assets.contains(&key))
+        {
+            consumers.push(record.name);
+        }
+    }
+    let latest = state
+        .store
+        .materializations(sewers_core::MaterializationQuery::asset(key.clone()).limit(1))
+        .await?
+        .pop()
+        .map(Materialization::from);
+    Ok(Json(AssetDetail {
+        key: asset.key,
+        producer: asset.producer,
+        partitions: asset.partitions.as_ref().map(ToString::to_string),
+        description: asset.description,
+        consumers,
+        latest,
+    }))
+}
+
+async fn asset_of(state: &AppState, key: &str) -> ApiResult<sewers_core::AssetRecord> {
+    state
+        .store
+        .assets(&[key.to_owned()])
+        .await?
+        .pop()
+        .ok_or_else(|| ApiError::not_found(format!("asset `{key}` is not known")))
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+pub(crate) struct PartitionRange {
+    /// First partition; defaults to 30 partitions before `to` (every
+    /// static partition).
+    from: Option<String>,
+    /// Last partition, included; defaults to the current one.
+    to: Option<String>,
+}
+
+/// Whether each partition in a range is missing, materialized, or stale
+/// (an input it was built from was written again since).
+#[utoipa::path(get, path = "/api/v1/assets/{key}/partitions", tag = "assets",
+    params(("key" = String, Path, description = "Asset key, percent-encoded"), PartitionRange),
+    responses(
+        (status = OK, body = PartitionStatusList),
+        (status = BAD_REQUEST, body = Problem, description = "A bad range"),
+        (status = NOT_FOUND, body = Problem),
+    ))]
+pub(crate) async fn asset_partitions(
+    State(state): State<AppState>,
+    principal: axum::Extension<Principal>,
+    Path(key): Path<String>,
+    Query(range): Query<PartitionRange>,
+) -> ApiResult<Json<PartitionStatusList>> {
+    const DEFAULT_SPAN: usize = 30;
+    const MAX_SPAN: usize = 1000;
+    state.authorize(&principal, Action::Read, Resource::Asset(key.clone()))?;
+    let asset = asset_of(&state, &key).await?;
+    let keys: Vec<Option<String>> = match &asset.partitions {
+        None => vec![None],
+        Some(def) => {
+            let partitions = sewers_core::Partitions::new(def)
+                .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let bad = |e: sewers_core::PartitionError| ApiError::bad_request(e.to_string());
+            let list = match (&range.from, &range.to) {
+                (Some(from), Some(to)) => partitions.range(from, to).map_err(bad)?,
+                _ if !partitions.is_time_based() => partitions.all().unwrap_or_default(),
+                (None, to) => {
+                    let last = match to {
+                        Some(to) => partitions.partition(to).map_err(bad)?,
+                        None => match partitions.containing(Utc::now()) {
+                            Some(p) => p,
+                            None => {
+                                return Ok(Json(PartitionStatusList {
+                                    partitions: Vec::new(),
+                                }));
+                            }
+                        },
+                    };
+                    let mut list = vec![last];
+                    while list.len() < DEFAULT_SPAN {
+                        match partitions.previous(&list[0]) {
+                            Some(p) => list.insert(0, p),
+                            None => break,
+                        }
+                    }
+                    list
+                }
+                (Some(_), None) => {
+                    return Err(ApiError::bad_request("give `to` with `from`"));
+                }
+            };
+            if list.len() > MAX_SPAN {
+                return Err(ApiError::bad_request(format!(
+                    "at most {MAX_SPAN} partitions at a time"
+                )));
+            }
+            list.into_iter().map(|p| Some(p.key)).collect()
+        }
+    };
+    let mut out = Vec::with_capacity(keys.len());
+    for p in keys {
+        let status = state.store.partition_status(&key, p.as_deref()).await?;
+        out.push(PartitionStatus::new(p, status));
+    }
+    Ok(Json(PartitionStatusList { partitions: out }))
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+pub(crate) struct MaterializationPage {
+    /// From a previous page's `next`.
+    cursor: Option<String>,
+    /// Page size (default 50, at most 500).
+    limit: Option<usize>,
+}
+
+/// An asset's materializations, newest first.
+#[utoipa::path(get, path = "/api/v1/assets/{key}/materializations", tag = "assets",
+    params(("key" = String, Path, description = "Asset key, percent-encoded"), MaterializationPage),
+    responses((status = OK, body = MaterializationList), (status = NOT_FOUND, body = Problem)))]
+pub(crate) async fn asset_materializations(
+    State(state): State<AppState>,
+    principal: axum::Extension<Principal>,
+    Path(key): Path<String>,
+    Query(page): Query<MaterializationPage>,
+) -> ApiResult<Json<MaterializationList>> {
+    state.authorize(&principal, Action::Read, Resource::Asset(key.clone()))?;
+    asset_of(&state, &key).await?;
+    let limit = page.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+    let before = page
+        .cursor
+        .map(|c| c.parse::<u64>())
+        .transpose()
+        .map_err(|_| ApiError::bad_request("invalid cursor"))?;
+    let list = state
+        .store
+        .materializations(sewers_core::MaterializationQuery {
+            asset: Some(key),
+            partition: None,
+            before,
+            limit,
+        })
+        .await?;
+    let next = (list.len() == limit)
+        .then(|| list.last().map(|m| m.id.to_string()))
+        .flatten();
+    Ok(Json(MaterializationList {
+        materializations: list.into_iter().map(Materialization::from).collect(),
+        next,
+    }))
 }

@@ -21,6 +21,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/assets/{key}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * An asset: who writes it, which DAGs it triggers, and its latest
+         *     materialization.
+         */
+        get: operations["get_asset"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/assets/{key}/materializations": {
         parameters: {
             query?: never;
@@ -28,13 +48,34 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get?: never;
+        /** An asset's materializations, newest first. */
+        get: operations["asset_materializations"];
         put?: never;
         /**
          * Report that a system outside sewers wrote (a partition of) an external
          *     asset. Asset-scheduled DAGs that read it are triggered as usual.
          */
         post: operations["report_materialization"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/assets/{key}/partitions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Whether each partition in a range is missing, materialized, or stale
+         *     (an input it was built from was written again since).
+         */
+        get: operations["asset_partitions"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -90,6 +131,30 @@ export interface paths {
         delete?: never;
         options?: never;
         head?: never;
+        /**
+         * Pause or unpause a DAG: while paused, no scheduler creates or starts its
+         *     runs (running ones continue).
+         */
+        patch: operations["patch_dag"];
+        trace?: never;
+    };
+    "/api/v1/dags/{dag}/backfills": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Queue a run for each partition in a range (a scheduler starts them,
+         *     `max_active_runs` at a time).
+         */
+        post: operations["create_backfill"];
+        delete?: never;
+        options?: never;
+        head?: never;
         patch?: never;
         trace?: never;
     };
@@ -137,7 +202,8 @@ export interface paths {
         /** A DAG's runs, newest first. */
         get: operations["list_dag_runs"];
         put?: never;
-        post?: never;
+        /** Queue a run of a DAG's current definition, for a scheduler to start. */
+        post: operations["trigger_run"];
         delete?: never;
         options?: never;
         head?: never;
@@ -216,6 +282,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/runs/{run}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Cancel a queued or running run: the scheduler driving it aborts its
+         *     attempts and fails it.
+         */
+        post: operations["cancel_run"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/runs/{run}/tasks": {
         parameters: {
             query?: never;
@@ -254,6 +340,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/runs/{run}/tasks/{task}/clear": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Set a task of a finished run (and optionally everything downstream of
+         *     it) back to pending, so a scheduler runs them again.
+         */
+        post: operations["clear_task"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/runs/{run}/tasks/{task}/mark": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Set a task of a finished run to a finished state (e.g. `success` after
+         *     fixing its output by hand); the run's state follows.
+         */
+        post: operations["mark_task"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -269,9 +395,36 @@ export interface components {
             partitions?: string | null;
             producer?: string | null;
         };
+        /** @description An asset, who writes it, who reads it, and its latest materialization. */
+        AssetDetail: {
+            /** @description DAGs triggered by it (`schedule: { assets }`). */
+            consumers: string[];
+            description?: string | null;
+            key: string;
+            latest?: components["schemas"]["Materialization"] | null;
+            partitions?: string | null;
+            /** @description The DAG that writes it; null for an asset written outside sewers. */
+            producer?: string | null;
+        };
         AssetList: {
             /** @description By key. */
             assets: components["schemas"]["Asset"][];
+        };
+        /** @description What a backfill queued, and what it skipped. */
+        Backfill: {
+            id: string;
+            /** @description Run ids, in partition order. */
+            queued: string[];
+            skipped: components["schemas"]["BackfillSkip"][];
+        };
+        BackfillSkip: {
+            partition: string;
+            /**
+             * @description `active` (a run of it is queued or running: `run_id`) or
+             *     `materialized` (with `missing_only`).
+             */
+            reason: string;
+            run_id?: string | null;
         };
         ChangeData: {
             dag: string;
@@ -330,16 +483,34 @@ export interface components {
             at: string;
             cursor: string;
         };
+        /** @description `POST /runs/{run}/tasks/{task}/clear`. */
+        ClearTask: {
+            /** @description Also clear every task downstream of it. */
+            downstream?: boolean;
+        };
+        /** @description A command queued for the scheduler driving a run. */
+        CommandAccepted: {
+            /** Format: int64 */
+            id: number;
+            run_id: string;
+        };
         /** @description A DAG's current definition and settings. */
         DagDetail: {
             dag_hash: string;
             description?: string | null;
+            /** @description Assets whose materializations trigger it (`schedule: { assets }`). */
+            inputs: string[];
             /** Format: int32 */
             max_active_runs: number;
             max_active_tasks: number;
             name: string;
             /** Format: date-time */
             next_fire?: string | null;
+            /**
+             * @description How runs are partitioned, e.g. `daily from 2026-01-01`; a run needs
+             *     one of its partitions.
+             */
+            partitions?: string | null;
             paused: boolean;
             schedule?: string | null;
             /** @description In execution order. */
@@ -347,6 +518,10 @@ export interface components {
         };
         DagList: {
             dags: components["schemas"]["DagSummary"][];
+        };
+        /** @description `PATCH /dags/{dag}`. */
+        DagPatch: {
+            paused?: boolean | null;
         };
         /** @description A registered DAG, for listings. */
         DagSummary: {
@@ -425,6 +600,14 @@ export interface components {
             /** @description The API token (`SEWERS_API_TOKEN`). */
             token: string;
         };
+        /** @description `POST /runs/{run}/tasks/{task}/mark`. */
+        MarkTask: {
+            /**
+             * @description A finished state: `success`, `failed`, `skipped` or
+             *     `upstream_failed`.
+             */
+            state: components["schemas"]["TaskState"];
+        };
         /**
          * @description A record that (a partition of) an asset was written: by a task
          *     (`dag`, `run_id`, `task_id`, `try_number`) or by an external system
@@ -444,12 +627,50 @@ export interface components {
             /** Format: int32 */
             try_number?: number | null;
         };
+        MaterializationList: {
+            /** @description Newest first. */
+            materializations: components["schemas"]["Materialization"][];
+            /** @description Pass as `cursor` for the next page; absent on the last page. */
+            next?: string | null;
+        };
+        /**
+         * @description `POST /dags/{dag}/backfills`: a run per partition from `from` to `to`
+         *     (both included; every static partition when both are absent).
+         */
+        NewBackfill: {
+            from?: string | null;
+            /** @description Skip partitions every output of the DAG has been materialized for. */
+            missing_only?: boolean;
+            to?: string | null;
+        };
         /** @description An external system reports that it wrote (a partition of) an asset. */
         NewMaterialization: {
             /** @description Which system wrote it (default `api`). */
             by?: string | null;
             /** @description Required for partitioned assets, e.g. `2026-09-23`. */
             partition?: string | null;
+        };
+        /** @description `POST /dags/{dag}/runs`. */
+        NewRun: {
+            /** @description Required for partitioned DAGs. */
+            partition?: string | null;
+        };
+        PartitionStatus: {
+            /** @description For stale partitions: the inputs written again since. */
+            changed: string[];
+            /** @description Null for an unpartitioned asset. */
+            key?: string | null;
+            /**
+             * Format: int64
+             * @description The latest materialization's id.
+             */
+            materialization?: number | null;
+            /** @description `missing`, `materialized` or `stale`. */
+            status: string;
+        };
+        PartitionStatusList: {
+            /** @description In partition order. */
+            partitions: components["schemas"]["PartitionStatus"][];
         };
         /** @description An RFC 9457 problem document. */
         Problem: {
@@ -493,6 +714,8 @@ export interface components {
         TaskDef: {
             depends_on: string[];
             id: string;
+            /** @description Assets it writes. */
+            outputs: string[];
             /** Format: int32 */
             retries: number;
             /** Format: int64 */
@@ -554,6 +777,71 @@ export interface operations {
             };
         };
     };
+    get_asset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Asset key, percent-encoded (`lake%2Forders`) */
+                key: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssetDetail"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    asset_materializations: {
+        parameters: {
+            query?: {
+                /** @description From a previous page's `next`. */
+                cursor?: string | null;
+                /** @description Page size (default 50, at most 500). */
+                limit?: number | null;
+            };
+            header?: never;
+            path: {
+                /** @description Asset key, percent-encoded */
+                key: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MaterializationList"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     report_materialization: {
         parameters: {
             query?: never;
@@ -598,6 +886,53 @@ export interface operations {
             };
             /** @description A DAG writes this asset */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    asset_partitions: {
+        parameters: {
+            query?: {
+                /**
+                 * @description First partition; defaults to 30 partitions before `to` (every
+                 *     static partition).
+                 */
+                from?: string | null;
+                /** @description Last partition, included; defaults to the current one. */
+                to?: string | null;
+            };
+            header?: never;
+            path: {
+                /** @description Asset key, percent-encoded */
+                key: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PartitionStatusList"];
+                };
+            };
+            /** @description A bad range */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -721,6 +1056,83 @@ export interface operations {
             };
         };
     };
+    patch_dag: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description DAG name */
+                dag: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DagPatch"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DagDetail"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    create_backfill: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description DAG name */
+                dag: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NewBackfill"];
+            };
+        };
+        responses: {
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Backfill"];
+                };
+            };
+            /** @description Not partitioned, or a bad range */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     get_graph: {
         parameters: {
             query?: never;
@@ -812,6 +1224,50 @@ export interface operations {
                     "application/json": components["schemas"]["RunList"];
                 };
             };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    trigger_run: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description DAG name */
+                dag: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NewRun"];
+            };
+        };
+        responses: {
+            /** @description Queued */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Run"];
+                };
+            };
+            /** @description Missing or unknown partition */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -955,6 +1411,45 @@ export interface operations {
             };
         };
     };
+    cancel_run: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Run id */
+                run: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CommandAccepted"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The run has finished */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     get_run_tasks: {
         parameters: {
             query?: never;
@@ -1027,6 +1522,105 @@ export interface operations {
             };
             /** @description No log store configured */
             501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    clear_task: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Run id */
+                run: string;
+                /** @description Task id */
+                task: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ClearTask"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Run"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The run hasn't finished */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    mark_task: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Run id */
+                run: string;
+                /** @description Task id */
+                task: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MarkTask"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Run"];
+                };
+            };
+            /** @description Not a finished state */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The run hasn't finished */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

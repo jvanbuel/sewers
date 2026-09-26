@@ -115,7 +115,16 @@ fn api_routes() -> (OpenApiRouter<AppState>, OpenApiRouter<AppState>) {
         .routes(routes!(events::events))
         .routes(routes!(logs::attempt_log))
         .routes(routes!(routes::list_assets))
-        .routes(routes!(routes::report_materialization));
+        .routes(routes!(routes::report_materialization))
+        .routes(routes!(routes::patch_dag))
+        .routes(routes!(routes::trigger_run))
+        .routes(routes!(routes::create_backfill))
+        .routes(routes!(routes::cancel_run))
+        .routes(routes!(routes::clear_task))
+        .routes(routes!(routes::mark_task))
+        .routes(routes!(routes::get_asset))
+        .routes(routes!(routes::asset_partitions))
+        .routes(routes!(routes::asset_materializations));
     (public, protected)
 }
 

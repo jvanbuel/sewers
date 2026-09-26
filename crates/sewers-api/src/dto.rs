@@ -29,6 +29,22 @@ impl From<sewers_core::RunState> for RunState {
     }
 }
 
+impl From<TaskState> for sewers_core::TaskState {
+    fn from(s: TaskState) -> Self {
+        use sewers_core::TaskState as S;
+        match s {
+            TaskState::Pending => S::Pending,
+            TaskState::Queued => S::Queued,
+            TaskState::Running => S::Running,
+            TaskState::UpForRetry => S::UpForRetry,
+            TaskState::Success => S::Success,
+            TaskState::Failed => S::Failed,
+            TaskState::UpstreamFailed => S::UpstreamFailed,
+            TaskState::Skipped => S::Skipped,
+        }
+    }
+}
+
 impl From<RunState> for sewers_core::RunState {
     fn from(s: RunState) -> Self {
         match s {
@@ -191,6 +207,8 @@ pub struct TaskDef {
     pub retries: u32,
     pub retry_delay_secs: u64,
     pub timeout_secs: Option<u64>,
+    /// Assets it writes.
+    pub outputs: Vec<String>,
 }
 
 /// A DAG's current definition and settings.
@@ -204,6 +222,11 @@ pub struct DagDetail {
     pub max_active_tasks: usize,
     pub dag_hash: String,
     pub next_fire: Option<DateTime<Utc>>,
+    /// How runs are partitioned, e.g. `daily from 2026-01-01`; a run needs
+    /// one of its partitions.
+    pub partitions: Option<String>,
+    /// Assets whose materializations trigger it (`schedule: { assets }`).
+    pub inputs: Vec<String>,
     /// In execution order.
     pub tasks: Vec<TaskDef>,
 }
@@ -223,6 +246,7 @@ impl DagDetail {
                     retries: t.effective_retries(&spec.defaults),
                     retry_delay_secs: t.effective_retry_delay_secs(&spec.defaults),
                     timeout_secs: t.effective_timeout_secs(&spec.defaults),
+                    outputs: t.outputs.clone(),
                 }
             })
             .collect();
@@ -231,6 +255,11 @@ impl DagDetail {
             schedule: spec.schedule.as_ref().map(ToString::to_string),
             max_active_tasks: spec.max_active_tasks,
             next_fire: dag.next_fire_after(Utc::now()),
+            partitions: spec.partitions.as_ref().map(ToString::to_string),
+            inputs: dag
+                .asset_schedule()
+                .map(|a| a.assets.clone())
+                .unwrap_or_default(),
             tasks,
             name: record.name,
             paused: record.paused,
@@ -418,6 +447,160 @@ impl From<sewers_core::Materialization> for Materialization {
             at: m.at,
         }
     }
+}
+
+/// `PATCH /dags/{dag}`.
+#[derive(Debug, Default, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DagPatch {
+    pub paused: Option<bool>,
+}
+
+/// `POST /dags/{dag}/runs`.
+#[derive(Debug, Default, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NewRun {
+    /// Required for partitioned DAGs.
+    #[serde(default)]
+    pub partition: Option<String>,
+}
+
+/// `POST /dags/{dag}/backfills`: a run per partition from `from` to `to`
+/// (both included; every static partition when both are absent).
+#[derive(Debug, Default, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NewBackfill {
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub to: Option<String>,
+    /// Skip partitions every output of the DAG has been materialized for.
+    #[serde(default)]
+    pub missing_only: bool,
+}
+
+/// What a backfill queued, and what it skipped.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct Backfill {
+    pub id: String,
+    /// Run ids, in partition order.
+    pub queued: Vec<String>,
+    pub skipped: Vec<BackfillSkip>,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct BackfillSkip {
+    pub partition: String,
+    /// `active` (a run of it is queued or running: `run_id`) or
+    /// `materialized` (with `missing_only`).
+    pub reason: String,
+    pub run_id: Option<String>,
+}
+
+impl From<sewers_core::ops::Backfill> for Backfill {
+    fn from(b: sewers_core::ops::Backfill) -> Self {
+        Self {
+            id: b.id,
+            queued: b.queued,
+            skipped: b
+                .skipped
+                .into_iter()
+                .map(|(partition, why)| match why {
+                    sewers_core::ops::BackfillSkip::Active(run) => BackfillSkip {
+                        partition,
+                        reason: "active".into(),
+                        run_id: Some(run),
+                    },
+                    sewers_core::ops::BackfillSkip::Materialized => BackfillSkip {
+                        partition,
+                        reason: "materialized".into(),
+                        run_id: None,
+                    },
+                })
+                .collect(),
+        }
+    }
+}
+
+/// A command queued for the scheduler driving a run.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct CommandAccepted {
+    pub id: u64,
+    pub run_id: String,
+}
+
+/// `POST /runs/{run}/tasks/{task}/clear`.
+#[derive(Debug, Default, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ClearTask {
+    /// Also clear every task downstream of it.
+    #[serde(default)]
+    pub downstream: bool,
+}
+
+/// `POST /runs/{run}/tasks/{task}/mark`.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MarkTask {
+    /// A finished state: `success`, `failed`, `skipped` or
+    /// `upstream_failed`.
+    pub state: TaskState,
+}
+
+/// An asset, who writes it, who reads it, and its latest materialization.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct AssetDetail {
+    pub key: String,
+    /// The DAG that writes it; null for an asset written outside sewers.
+    pub producer: Option<String>,
+    pub partitions: Option<String>,
+    pub description: Option<String>,
+    /// DAGs triggered by it (`schedule: { assets }`).
+    pub consumers: Vec<String>,
+    pub latest: Option<Materialization>,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct PartitionStatus {
+    /// Null for an unpartitioned asset.
+    pub key: Option<String>,
+    /// `missing`, `materialized` or `stale`.
+    pub status: String,
+    /// The latest materialization's id.
+    pub materialization: Option<u64>,
+    /// For stale partitions: the inputs written again since.
+    pub changed: Vec<String>,
+}
+
+impl PartitionStatus {
+    pub(crate) fn new(key: Option<String>, s: sewers_core::ops::PartitionStatus) -> Self {
+        use sewers_core::ops::PartitionStatus as S;
+        let (status, materialization, changed) = match s {
+            S::Missing => ("missing", None, Vec::new()),
+            S::Materialized { id } => ("materialized", Some(id), Vec::new()),
+            S::Stale { id, changed } => ("stale", Some(id), changed),
+        };
+        Self {
+            key,
+            status: status.into(),
+            materialization,
+            changed,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct PartitionStatusList {
+    /// In partition order.
+    pub partitions: Vec<PartitionStatus>,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct MaterializationList {
+    /// Newest first.
+    pub materializations: Vec<Materialization>,
+    /// Pass as `cursor` for the next page; absent on the last page.
+    pub next: Option<String>,
 }
 
 /// First event of a stream opened without a cursor: where "now" is.

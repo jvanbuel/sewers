@@ -5,15 +5,19 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 
+use sewers_core::ops::{Backfill, OpsError, PartitionStatus};
 use sewers_core::{
-    AssetRecord, Change, ChangeCursor, DagRecord, DagSpec, Materialization, MetadataStore, RunPage,
-    RunQuery, RunRecord, StoreError, TaskInstance,
+    AssetRecord, Change, ChangeCursor, CommandRecord, Dag, DagRecord, DagSpec, Materialization,
+    MaterializationQuery, MetadataStore, RunCommand, RunPage, RunQuery, RunRecord, StoreError,
+    TaskInstance, TaskState,
 };
 
 pub(crate) type StoreFuture<'a, T> =
     Pin<Box<dyn Future<Output = Result<T, StoreError>> + Send + 'a>>;
 
 pub(crate) type Instances = BTreeMap<String, TaskInstance>;
+
+pub(crate) type OpsFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, OpsError>> + Send + 'a>>;
 
 pub(crate) trait DynStore: Send + Sync + 'static {
     fn list_dags(&self) -> StoreFuture<'_, Vec<DagRecord>>;
@@ -41,6 +45,45 @@ pub(crate) trait DynStore: Send + Sync + 'static {
         partition: Option<&'a str>,
         by: &'a str,
     ) -> StoreFuture<'a, Materialization>;
+    fn set_dag_paused<'a>(&'a self, name: &'a str, paused: bool) -> StoreFuture<'a, DagRecord>;
+    fn push_command<'a>(
+        &'a self,
+        run_id: &'a str,
+        command: RunCommand,
+        by: &'a str,
+    ) -> StoreFuture<'a, CommandRecord>;
+    fn clear_tasks<'a>(
+        &'a self,
+        run_id: &'a str,
+        tasks: &'a [String],
+    ) -> StoreFuture<'a, RunRecord>;
+    fn mark_tasks<'a>(
+        &'a self,
+        run_id: &'a str,
+        tasks: &'a [String],
+        state: TaskState,
+    ) -> StoreFuture<'a, RunRecord>;
+    fn materializations(
+        &self,
+        query: MaterializationQuery,
+    ) -> StoreFuture<'_, Vec<Materialization>>;
+    fn partition_status<'a>(
+        &'a self,
+        asset: &'a str,
+        partition: Option<&'a str>,
+    ) -> StoreFuture<'a, PartitionStatus>;
+    fn queue_manual_run<'a>(
+        &'a self,
+        dag: &'a Dag,
+        partition: Option<&'a str>,
+    ) -> OpsFuture<'a, RunRecord>;
+    fn backfill<'a>(
+        &'a self,
+        dag: &'a Dag,
+        from: Option<&'a str>,
+        to: Option<&'a str>,
+        missing_only: bool,
+    ) -> OpsFuture<'a, Backfill>;
 }
 
 impl<S: MetadataStore> DynStore for S {
@@ -95,6 +138,67 @@ impl<S: MetadataStore> DynStore for S {
     ) -> StoreFuture<'a, Materialization> {
         Box::pin(MetadataStore::record_external_materialization(
             self, asset, partition, by,
+        ))
+    }
+    fn set_dag_paused<'a>(&'a self, name: &'a str, paused: bool) -> StoreFuture<'a, DagRecord> {
+        Box::pin(MetadataStore::set_dag_paused(self, name, paused))
+    }
+    fn push_command<'a>(
+        &'a self,
+        run_id: &'a str,
+        command: RunCommand,
+        by: &'a str,
+    ) -> StoreFuture<'a, CommandRecord> {
+        Box::pin(MetadataStore::push_command(self, run_id, command, by))
+    }
+    fn clear_tasks<'a>(
+        &'a self,
+        run_id: &'a str,
+        tasks: &'a [String],
+    ) -> StoreFuture<'a, RunRecord> {
+        Box::pin(MetadataStore::clear_tasks(self, run_id, tasks))
+    }
+    fn mark_tasks<'a>(
+        &'a self,
+        run_id: &'a str,
+        tasks: &'a [String],
+        state: TaskState,
+    ) -> StoreFuture<'a, RunRecord> {
+        Box::pin(MetadataStore::mark_tasks(self, run_id, tasks, state))
+    }
+    fn materializations(
+        &self,
+        query: MaterializationQuery,
+    ) -> StoreFuture<'_, Vec<Materialization>> {
+        Box::pin(MetadataStore::materializations(self, query))
+    }
+    fn partition_status<'a>(
+        &'a self,
+        asset: &'a str,
+        partition: Option<&'a str>,
+    ) -> StoreFuture<'a, PartitionStatus> {
+        Box::pin(sewers_core::ops::partition_status(self, asset, partition))
+    }
+    fn queue_manual_run<'a>(
+        &'a self,
+        dag: &'a Dag,
+        partition: Option<&'a str>,
+    ) -> OpsFuture<'a, RunRecord> {
+        Box::pin(sewers_core::ops::queue_manual_run(self, dag, partition))
+    }
+    fn backfill<'a>(
+        &'a self,
+        dag: &'a Dag,
+        from: Option<&'a str>,
+        to: Option<&'a str>,
+        missing_only: bool,
+    ) -> OpsFuture<'a, Backfill> {
+        Box::pin(sewers_core::ops::backfill(
+            self,
+            dag,
+            from,
+            to,
+            missing_only,
         ))
     }
 }

@@ -776,7 +776,7 @@ mod tests {
     }
 
     impl TaskRunner for FileRunner {
-        fn kind(&self) -> &'static str {
+        fn kind(&self) -> &str {
             "file"
         }
         fn prepare(&self, config: &mut RunConfig, base_dir: &Path) -> Result<(), ConfigError> {

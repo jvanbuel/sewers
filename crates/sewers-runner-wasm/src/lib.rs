@@ -265,7 +265,7 @@ impl WasmRunner {
 }
 
 impl TaskRunner for WasmRunner {
-    fn kind(&self) -> &'static str {
+    fn kind(&self) -> &str {
         "wasm"
     }
 
@@ -477,6 +477,7 @@ mod tests {
                 run_id: "r".into(),
                 task_id: "t".into(),
                 try_number: 1,
+                started_at: chrono::Utc::now(),
                 logical_time: chrono::Utc::now(),
                 timeout,
                 log_path: self.dir.path().join("logs/t.log"),

@@ -15,7 +15,7 @@ use sewers_core::{
     AttemptRef, BreakerState, ChangeCursor, ChangeKind, Dag, Failure, FailureKind, Fence, LogStore,
     MetadataStore, NewMaterialization, NewRun, Partition, Readiness, RunCommand, RunQuery,
     RunRecord, RunState, RunTrigger, RunnerRegistry, SlotGrant, SlotRequest, StoreError,
-    TaskContext, TaskInstance, TaskOutcome, TaskState, UpstreamCounts,
+    TaskContext, TaskInstance, TaskOutcome, TaskRunner, TaskState, UpstreamCounts,
 };
 use tokio::sync::mpsc;
 
@@ -444,7 +444,7 @@ impl<T> Drop for AbortOnDrop<T> {
 
 impl<S> Drop for RunDriver<S> {
     fn drop(&mut self) {
-        for attempt in self.in_flight.values() {
+        for (attempt, _) in self.in_flight.values() {
             attempt.abort();
         }
     }
@@ -504,7 +504,8 @@ struct RunDriver<S> {
     running: usize,
     retries_pending: usize,
     /// Dispatched attempts that haven't reported back, by task position.
-    in_flight: HashMap<usize, tokio::task::AbortHandle>,
+    /// With each its context, to cancel it by.
+    in_flight: HashMap<usize, (tokio::task::AbortHandle, TaskContext)>,
     stats: RunStats,
     tx: mpsc::UnboundedSender<Event>,
     rx: mpsc::UnboundedReceiver<Event>,
@@ -588,6 +589,17 @@ impl<S: MetadataStore> RunDriver<S> {
         for pos in 0..self.instances.len() {
             match self.instances[pos].state {
                 TaskState::Queued => self.transition(pos, TaskState::Pending, |_| {})?,
+                // Its attempt runs elsewhere and may well still be running:
+                // pick it up again.
+                TaskState::Running if self.runner(pos).reattaches() => {
+                    let ti = &self.instances[pos];
+                    tracing::info!(run = %self.run_id, task = %self.id(pos), try_number = ti.try_number,
+                        "task was running when the scheduler stopped; reattaching to its attempt");
+                    let started_at = ti.started_at.unwrap_or_else(Utc::now);
+                    let ctx = self.context(pos, ti.try_number, started_at);
+                    self.running += 1;
+                    self.to_dispatch.push((pos, ctx));
+                }
                 TaskState::Running => {
                     tracing::warn!(run = %self.run_id, task = %self.id(pos),
                         "task was running when the scheduler stopped; counting the attempt as failed");
@@ -785,9 +797,13 @@ impl<S: MetadataStore> RunDriver<S> {
         if self.instances[pos].state.is_terminal() {
             return Ok(());
         }
-        if let Some(attempt) = self.in_flight.remove(&pos) {
+        if let Some((attempt, ctx)) = self.in_flight.remove(&pos) {
             attempt.abort();
             self.running -= 1;
+            // Dropping the attempt only detaches one that runs elsewhere.
+            let runner = self.runner(pos).clone();
+            let config = self.dag.spec().tasks[pos].run.config.clone();
+            tokio::spawn(async move { runner.cancel(&config, &ctx).await });
         }
         let now = Utc::now();
         let reason = format!("cancelled by {by}");
@@ -1017,34 +1033,51 @@ impl<S: MetadataStore> RunDriver<S> {
         Ok(())
     }
 
+    fn runner(&self, pos: usize) -> &Arc<dyn TaskRunner> {
+        self.sched
+            .runners
+            .get(&self.dag.spec().tasks[pos].run.kind)
+            .expect("runner types are checked before driving")
+    }
+
+    /// The context of attempt `try_number` of the task at `pos`.
+    fn context(
+        &self,
+        pos: usize,
+        try_number: u32,
+        started_at: chrono::DateTime<Utc>,
+    ) -> TaskContext {
+        let spec = &self.dag.spec().tasks[pos];
+        TaskContext {
+            logical_time: self.logical_time,
+            run_id: self.run_id.clone(),
+            task_id: spec.id.clone(),
+            try_number,
+            started_at,
+            timeout: spec
+                .effective_timeout_secs(&self.dag.spec().defaults)
+                .map(Duration::from_secs),
+            log_path: self
+                .sched
+                .logs_dir
+                .join(&self.run_id)
+                .join(&spec.id)
+                .join(format!("attempt-{try_number}.log")),
+            partition: self.partition.clone(),
+        }
+    }
+
     fn start(&mut self, pos: usize) -> Result<(), SchedulerError> {
         let try_number = self.instances[pos].try_number + 1;
-        let log_path = self
-            .sched
-            .logs_dir
-            .join(&self.run_id)
-            .join(self.id(pos))
-            .join(format!("attempt-{try_number}.log"));
-        let lp = log_path.clone();
         let now = Utc::now();
+        let ctx = self.context(pos, try_number, now);
+        let lp = ctx.log_path.clone();
         self.transition(pos, TaskState::Running, move |ti| {
             ti.try_number = try_number;
             ti.started_at = Some(now);
             ti.ended_at = None;
             ti.log_path = Some(lp);
         })?;
-        let spec = &self.dag.spec().tasks[pos];
-        let ctx = TaskContext {
-            logical_time: self.logical_time,
-            run_id: self.run_id.clone(),
-            task_id: spec.id.clone(),
-            try_number,
-            timeout: spec
-                .effective_timeout_secs(&self.dag.spec().defaults)
-                .map(Duration::from_secs),
-            log_path,
-            partition: self.partition.clone(),
-        };
         self.running += 1;
         self.to_dispatch.push((pos, ctx));
         Ok(())
@@ -1072,15 +1105,11 @@ impl<S: MetadataStore> RunDriver<S> {
 
     /// Hands tasks marked `running` by the last commit to their runners.
     fn dispatch(&mut self) {
-        for (pos, ctx) in self.to_dispatch.drain(..) {
+        for (pos, ctx) in std::mem::take(&mut self.to_dispatch) {
             tracing::info!(run = %ctx.run_id, task = %ctx.task_id, try_number = ctx.try_number, "task started");
             let spec = self.dag.spec().tasks[pos].run.clone();
-            let runner = self
-                .sched
-                .runners
-                .get(&spec.kind)
-                .expect("runner types are checked before driving")
-                .clone();
+            let runner = self.runner(pos).clone();
+            let context = ctx.clone();
             let tx = self.tx.clone();
             let shipper = self.sched.log_store.clone().map(|logs| {
                 let attempt = AttemptRef::new(&ctx.run_id, &ctx.task_id, ctx.try_number);
@@ -1110,7 +1139,8 @@ impl<S: MetadataStore> RunDriver<S> {
                 }
                 let _ = tx.send(Event::TaskFinished { pos, outcome });
             });
-            self.in_flight.insert(pos, supervisor.abort_handle());
+            self.in_flight
+                .insert(pos, (supervisor.abort_handle(), context));
         }
     }
 

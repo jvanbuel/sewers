@@ -16,6 +16,7 @@ getrandom = "0.3"
 sewers-api = { path = "../sewers-api", optional = true }
 sewers-core = { path = "../sewers-core" }
 sewers-logs = { path = "../sewers-logs" }
+sewers-runner-plugin = { path = "../sewers-runner-plugin" }
 sewers-runner-process = { path = "../sewers-runner-process", optional = true }
 sewers-runner-wasm = { path = "../sewers-runner-wasm", optional = true }
 sewers-scheduler = { path = "../sewers-scheduler" }

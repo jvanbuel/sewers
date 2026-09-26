@@ -18,7 +18,7 @@ forbid() {
 status=0
 forbid sewers-core 'tokio|redb|wasmtime|libc|clap|axum|utoipa' || status=1
 forbid sewers-scheduler 'redb|wasmtime|libc|clap|object_store' || status=1
-for runner in sewers-runner-process sewers-runner-wasm sewers-store-redb sewers-store-postgres sewers-logs; do
+for runner in sewers-runner-process sewers-runner-wasm sewers-runner-plugin sewers-store-redb sewers-store-postgres sewers-logs; do
     forbid "$runner" 'sewers-scheduler|clap' || status=1
 done
 # The API only talks to the store through the MetadataStore trait.

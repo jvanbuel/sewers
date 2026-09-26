@@ -80,7 +80,7 @@ impl Probe {
 pub struct FakeRunner(pub Probe);
 
 impl TaskRunner for FakeRunner {
-    fn kind(&self) -> &'static str {
+    fn kind(&self) -> &str {
         "fake"
     }
 

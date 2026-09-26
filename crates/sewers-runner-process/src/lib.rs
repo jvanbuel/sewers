@@ -38,7 +38,7 @@ pub struct ProcessConfig {
 pub struct ProcessRunner;
 
 impl TaskRunner for ProcessRunner {
-    fn kind(&self) -> &'static str {
+    fn kind(&self) -> &str {
         "process"
     }
 
@@ -226,6 +226,7 @@ mod tests {
             run_id: "run-1".into(),
             task_id: "t".into(),
             try_number: 2,
+            started_at: chrono::Utc::now(),
             logical_time: chrono::Utc::now(),
             timeout,
             log_path: dir.join("t.log"),

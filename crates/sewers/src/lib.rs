@@ -17,6 +17,7 @@ use std::path::PathBuf;
 
 pub use sewers_core::*;
 pub use sewers_logs::{LocalLogs, ObjectStoreLogs};
+pub use sewers_runner_plugin::{PluginRunner, protocol as plugin_protocol};
 pub use sewers_scheduler::{
     Backfill, BackfillSkip, Daemon, Evaluation, PartitionStatus, RunReport, RunStats, Scheduler,
     SchedulerError,
@@ -35,6 +36,9 @@ pub use sewers_runner_wasm::{WasmConfig, WasmError, WasmOptions, WasmRunner};
 pub struct DefaultRunnerOptions {
     /// Cache compiled Wasm here across restarts (ignored without `wasm`).
     pub wasm_cache_dir: Option<PathBuf>,
+    /// Directories holding plugins: executables named
+    /// `sewers-runner-<type>` (see `sewers_runner_plugin::protocol`).
+    pub plugin_dirs: Vec<PathBuf>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -42,13 +46,16 @@ pub enum RunnerSetupError {
     #[cfg(feature = "wasm")]
     #[error("cannot start the wasm runner: {0}")]
     Wasm(#[from] WasmError),
+    #[error(transparent)]
+    Plugin(#[from] sewers_runner_plugin::PluginError),
+    #[error("plugin {} would replace the built-in `{kind}` type", path.display())]
+    PluginShadows { kind: String, path: PathBuf },
 }
 
-/// A registry with every runner compiled into this build: always `empty`,
-/// plus `process` and `wasm` when their features are enabled.
+/// A registry with every runner compiled into this build (always `empty`,
+/// plus `process` and `wasm` when their features are enabled) and every
+/// plugin in `options.plugin_dirs`.
 pub fn default_runners(options: DefaultRunnerOptions) -> Result<RunnerRegistry, RunnerSetupError> {
-    #[cfg(not(feature = "wasm"))]
-    let _ = options;
     #[allow(unused_mut)]
     let mut registry = RunnerRegistry::new();
     #[cfg(feature = "process")]
@@ -57,6 +64,15 @@ pub fn default_runners(options: DefaultRunnerOptions) -> Result<RunnerRegistry, 
     registry.register(WasmRunner::with_options(WasmOptions {
         cache_dir: options.wasm_cache_dir,
     })?);
+    for plugin in sewers_runner_plugin::discover(&options.plugin_dirs)? {
+        if registry.get(plugin.kind()).is_some() {
+            return Err(RunnerSetupError::PluginShadows {
+                kind: plugin.kind().to_owned(),
+                path: plugin.path().to_owned(),
+            });
+        }
+        registry.register(plugin);
+    }
     Ok(registry)
 }
 
@@ -77,6 +93,23 @@ mod tests {
         assert_eq!(registry.kinds(), expected);
     }
 
+    #[cfg(all(unix, feature = "process"))]
+    #[test]
+    fn plugins_cannot_replace_built_in_types() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sewers-runner-process");
+        std::fs::write(&path, "#!/bin/sh\necho '{\"protocol\":1}'\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = default_runners(DefaultRunnerOptions {
+            plugin_dirs: vec![dir.path().to_owned()],
+            ..Default::default()
+        })
+        .map(|_| ())
+        .unwrap_err();
+        assert!(err.to_string().contains("built-in `process`"), "{err}");
+    }
+
     #[cfg(feature = "wasm")]
     #[test]
     fn passes_the_wasm_cache_dir_through() {
@@ -84,6 +117,7 @@ mod tests {
         let cache = dir.path().join("cache");
         default_runners(DefaultRunnerOptions {
             wasm_cache_dir: Some(cache.clone()),
+            ..Default::default()
         })
         .unwrap();
         assert!(cache.is_dir(), "wasm runner did not set up its cache dir");

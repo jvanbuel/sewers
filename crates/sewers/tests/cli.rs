@@ -874,3 +874,83 @@ fn pool_breakers_are_set_and_shown_from_the_cli() {
         assert!(!out.status.success(), "{bad:?} was accepted");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn plugins_add_task_types_without_rebuilding() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let plugins = dir.path().join("plugins");
+    std::fs::create_dir(&plugins).unwrap();
+    // A plugin in shell: `type: greet`, which says hello to `who`.
+    let plugin = plugins.join("sewers-runner-greet");
+    std::fs::write(
+        &plugin,
+        r#"#!/bin/sh
+case "$1" in
+  describe) echo '{"protocol":1}' ;;
+  prepare) req=$(cat); case "$req" in *'"who"'*) echo "$req" | sed 's/,"base_dir":"[^"]*"//' ;; *) echo '{"error":"`who` is required"}' ;; esac ;;
+  run) req=$(cat); echo "hello, $(echo "$req" | sed 's/.*"who":"\([^"]*\)".*/\1/')" >&2; echo '{"outcome":"success"}' ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        dir.path().join("hi.yaml"),
+        "name: hi\ntasks:\n  - { id: t, run: { type: greet, who: sewers } }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("bad.yaml"),
+        "name: bad\ntasks:\n  - { id: t, run: { type: greet } }\n",
+    )
+    .unwrap();
+
+    // Without the plugin directory the type is unknown.
+    let out = sewers(dir.path())
+        .args(["validate", "hi.yaml"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("greet"));
+
+    let with_plugins = |args: &[&str]| {
+        sewers(dir.path())
+            .env("SEWERS_PLUGIN_DIR", &plugins)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let out = with_plugins(&["validate", "bad.yaml"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("`who` is required"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = with_plugins(&["run", "hi.yaml"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let logs = files_under(&dir.path().join("logs"));
+    let log = std::fs::read_to_string(logs.iter().find(|p| p.ends_with("attempt-1.log")).unwrap())
+        .unwrap();
+    assert_eq!(log.trim(), "hello, sewers");
+}
+
+#[cfg(unix)]
+fn files_under(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            out.extend(files_under(&path));
+        } else {
+            out.push(path);
+        }
+    }
+    out
+}

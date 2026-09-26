@@ -40,6 +40,15 @@ struct Cli {
     /// Directory for caching compiled Wasm modules across runs (off if unset).
     #[arg(long, global = true, env = "SEWERS_WASM_CACHE")]
     wasm_cache: Option<PathBuf>,
+    /// Directories of plugins, executables named `sewers-runner-<type>`
+    /// that add task types (repeatable; `:`-separated in the variable).
+    #[arg(
+        long = "plugin-dir",
+        global = true,
+        env = "SEWERS_PLUGIN_DIR",
+        value_delimiter = ':'
+    )]
+    plugin_dirs: Vec<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -296,6 +305,7 @@ fn main() -> ExitCode {
 async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     let runners = default_runners(DefaultRunnerOptions {
         wasm_cache_dir: cli.wasm_cache.clone(),
+        plugin_dirs: cli.plugin_dirs.clone(),
     })?;
     match &cli.command {
         Command::Validate { dag } => {

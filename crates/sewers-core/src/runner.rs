@@ -24,12 +24,17 @@ pub type RunConfig = serde_json::Map<String, serde_json::Value>;
 /// Future returned by [`TaskRunner::run`].
 pub type RunFuture<'a> = Pin<Box<dyn Future<Output = TaskOutcome> + Send + 'a>>;
 
+/// Future returned by [`TaskRunner::cancel`].
+pub type CancelFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
 /// Per-attempt information handed to a runner.
 #[derive(Debug, Clone)]
 pub struct TaskContext {
     pub run_id: String,
     pub task_id: String,
     pub try_number: u32,
+    /// When the attempt started; a reattached attempt keeps its start.
+    pub started_at: chrono::DateTime<chrono::Utc>,
     /// The run's logical time (see `RunRecord::logical_time`).
     pub logical_time: chrono::DateTime<chrono::Utc>,
     pub timeout: Option<Duration>,
@@ -40,6 +45,21 @@ pub struct TaskContext {
 }
 
 impl TaskContext {
+    /// A name for this attempt that every scheduler derives the same way:
+    /// `sewers-` and 16 hex digits, a valid DNS label (and so a valid name
+    /// for a Kubernetes object). Runners of remote work name it after this,
+    /// so starting an attempt twice finds the first one instead of making
+    /// another.
+    pub fn attempt_id(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(format!(
+            "{}\0{}\0{}",
+            self.run_id, self.task_id, self.try_number
+        ));
+        let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+        format!("sewers-{hex}")
+    }
+
     /// Variables exposed to every task, whatever its runner.
     ///
     /// `SEWERS_LOGICAL_TIME` (RFC 3339, UTC) is the same for every attempt of
@@ -169,7 +189,23 @@ impl ConfigError {
 
 pub trait TaskRunner: Send + Sync + 'static {
     /// The `type:` value this runner handles, e.g. `"process"`.
-    fn kind(&self) -> &'static str;
+    fn kind(&self) -> &str;
+
+    /// Whether this runner's attempts run somewhere else and outlive the
+    /// scheduler that started them. For such a runner, [`TaskRunner::run`]
+    /// must *attach* to an attempt already running under the context's
+    /// [`TaskContext::attempt_id`] instead of starting a second one, so a
+    /// scheduler taking a run over picks its running tasks up again rather
+    /// than counting them as failed; and dropping the future only detaches.
+    fn reattaches(&self) -> bool {
+        false
+    }
+
+    /// Stops an attempt on purpose (the task was cancelled). Runners whose
+    /// attempts die with the future dropped by the scheduler don't need it.
+    fn cancel<'a>(&'a self, _config: &'a RunConfig, _ctx: &'a TaskContext) -> CancelFuture<'a> {
+        Box::pin(std::future::ready(()))
+    }
 
     /// Validates and normalises a task's config when its DAG is loaded, e.g.
     /// resolving relative paths against `base_dir`. The result is what gets
@@ -206,7 +242,7 @@ pub fn resolve_path(path: &mut PathBuf, base: &Path) {
 pub struct EmptyRunner;
 
 impl TaskRunner for EmptyRunner {
-    fn kind(&self) -> &'static str {
+    fn kind(&self) -> &str {
         "empty"
     }
 
@@ -227,7 +263,7 @@ impl TaskRunner for EmptyRunner {
 /// Maps `type:` values to runners.
 #[derive(Clone)]
 pub struct RunnerRegistry {
-    runners: HashMap<&'static str, Arc<dyn TaskRunner>>,
+    runners: HashMap<String, Arc<dyn TaskRunner>>,
 }
 
 impl Default for RunnerRegistry {
@@ -248,7 +284,12 @@ impl RunnerRegistry {
 
     /// Adds `runner`, replacing any runner already registered for its type.
     pub fn register(&mut self, runner: impl TaskRunner) -> &mut Self {
-        self.runners.insert(runner.kind(), Arc::new(runner));
+        self.register_arc(Arc::new(runner))
+    }
+
+    /// Adds an already shared runner (e.g. one found at run time).
+    pub fn register_arc(&mut self, runner: Arc<dyn TaskRunner>) -> &mut Self {
+        self.runners.insert(runner.kind().to_owned(), runner);
         self
     }
 
@@ -257,8 +298,8 @@ impl RunnerRegistry {
     }
 
     /// Registered types, sorted.
-    pub fn kinds(&self) -> Vec<&'static str> {
-        let mut kinds: Vec<_> = self.runners.keys().copied().collect();
+    pub fn kinds(&self) -> Vec<&str> {
+        let mut kinds: Vec<_> = self.runners.keys().map(String::as_str).collect();
         kinds.sort_unstable();
         kinds
     }
@@ -299,6 +340,25 @@ impl RunnerRegistry {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn attempt_ids_are_stable_dns_labels_per_attempt() {
+        let a = ctx();
+        assert_eq!(a.attempt_id(), ctx().attempt_id(), "stable");
+        assert!(a.attempt_id().starts_with("sewers-"));
+        assert_eq!(a.attempt_id().len(), 23);
+        assert!(
+            a.attempt_id()
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        );
+        let mut b = ctx();
+        b.try_number += 1;
+        assert_ne!(a.attempt_id(), b.attempt_id(), "one per attempt");
+        let mut c = ctx();
+        c.task_id.push('x');
+        assert_ne!(a.attempt_id(), c.attempt_id());
+    }
+
+    #[test]
     fn exit_codes_are_classified_by_sysexits() {
         use FailureKind::*;
         for (code, kind) in [
@@ -331,7 +391,7 @@ mod tests {
     struct Named(&'static str, &'static str);
 
     impl TaskRunner for Named {
-        fn kind(&self) -> &'static str {
+        fn kind(&self) -> &str {
             self.0
         }
         fn prepare(&self, config: &mut RunConfig, _: &Path) -> Result<(), ConfigError> {
@@ -348,6 +408,7 @@ mod tests {
             run_id: "r".into(),
             task_id: "t".into(),
             try_number: 1,
+            started_at: chrono::Utc::now(),
             logical_time: "2026-09-24T12:00:00Z".parse().unwrap(),
             timeout: None,
             log_path: PathBuf::from("/nonexistent/t.log"),

@@ -2919,6 +2919,7 @@ dependencies = [
  "sewers-api",
  "sewers-core",
  "sewers-logs",
+ "sewers-runner-plugin",
  "sewers-runner-process",
  "sewers-runner-wasm",
  "sewers-scheduler",
@@ -2985,6 +2986,21 @@ dependencies = [
  "tempfile",
  "tokio",
  "url",
+]
+
+[[package]]
+name = "sewers-runner-plugin"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "libc",
+ "serde",
+ "serde_json",
+ "sewers-core",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

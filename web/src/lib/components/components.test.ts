@@ -26,6 +26,8 @@ import DagActions from "./DagActions.svelte";
 import PartitionStrip from "./PartitionStrip.svelte";
 import RunActions from "./RunActions.svelte";
 import TaskActions from "./TaskActions.svelte";
+import TimeZoneToggle from "./TimeZoneToggle.svelte";
+import { prefs } from "../prefs.svelte";
 
 const run = (id: string, state: Run["state"]): Run => ({
   run_id: id,
@@ -131,6 +133,28 @@ describe("GridView", () => {
       },
     ],
   };
+
+  it("labels runs by partition, or by time in the chosen zone", () => {
+    prefs.tz = "utc";
+    const partitioned: Grid = {
+      tasks: ["load"],
+      runs: [
+        {
+          run: { ...run("orders__2026-09-20", "success"), partition: "2026-09-20" },
+          tasks: { load: { state: "success", try_number: 1 } },
+        },
+        { run: run("etl__1", "success"), tasks: { load: { state: "success", try_number: 1 } } },
+      ],
+    };
+    render(GridView, { grid: partitioned });
+    const headers = screen.getAllByRole("columnheader").slice(1);
+    expect(headers[0]).toHaveTextContent("09-20");
+    expect(headers[0].querySelector("a")).toHaveAttribute(
+      "title",
+      "orders__2026-09-20 (partition 2026-09-20)",
+    );
+    expect(headers[1]).toHaveTextContent("09-25 03:00");
+  });
 
   it("shows tasks by run, each cell linking to its run", () => {
     render(GridView, { grid });
@@ -465,6 +489,8 @@ describe("TaskActions", () => {
       allowed: ALL,
       actions: a,
     });
+    // It says which task the buttons act on.
+    expect(screen.getByRole("group", { name: "Task b" })).toBeInTheDocument();
     await confirm("Clear with downstream");
     await waitFor(() => expect(a.clear).toHaveBeenCalledWith("r1", "b", true));
     await confirm("Clear");
@@ -543,6 +569,35 @@ describe("PartitionStrip", () => {
     expect(
       screen.getByText("1 materialized, 1 stale, 1 missing"),
     ).toBeInTheDocument();
+    // Which partitions the strip covers.
+    expect(screen.getByText("2026-09-01 – 2026-09-03")).toBeInTheDocument();
+  });
+
+  it("links each partition when told where to", () => {
+    render(PartitionStrip, {
+      partitions: [
+        { key: "2026-09-01", status: "materialized", materialization: 1, changed: [] },
+      ],
+      href: (key: string) => `/runs?partition=${key}`,
+    });
+    expect(
+      screen.getByRole("link", { name: "2026-09-01: materialized" }),
+    ).toHaveAttribute("href", "/runs?partition=2026-09-01");
+  });
+});
+
+describe("TimeZoneToggle", () => {
+  it("switches between UTC and local time, and remembers it", async () => {
+    prefs.tz = "utc";
+    render(TimeZoneToggle);
+    const toggle = screen.getByRole("button", { name: /time zone/i });
+    expect(toggle).toHaveTextContent("UTC");
+    await fireEvent.click(toggle);
+    expect(toggle).toHaveTextContent("Local");
+    expect(prefs.tz).toBe("local");
+    expect(localStorage.getItem("sewers.tz")).toBe("local");
+    await fireEvent.click(toggle);
+    expect(prefs.tz).toBe("utc");
   });
 });
 

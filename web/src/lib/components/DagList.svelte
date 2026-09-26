@@ -1,5 +1,7 @@
 <script lang="ts">
 	import type { DagSummary } from '../api';
+	import { formatTime } from '../format';
+	import { prefs } from '../prefs.svelte';
 	import StateBadge from './StateBadge.svelte';
 
 	let { dags }: { dags: DagSummary[] } = $props();
@@ -33,7 +35,7 @@
 						{/if}
 					</td>
 					<td class="small">
-						{dag.next_fire && !dag.paused ? new Date(dag.next_fire).toLocaleString() : '—'}
+						{dag.next_fire && !dag.paused ? formatTime(dag.next_fire, prefs.tz) : '—'}
 					</td>
 				</tr>
 			{/each}

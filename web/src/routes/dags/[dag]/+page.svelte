@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { formatTime } from '$lib/format';
+	import { prefs } from '$lib/prefs.svelte';
 	import { page } from '$app/state';
 	import { api, live } from '$lib/app.svelte';
 	import type { DagDetail, Graph, Grid } from '$lib/api';
@@ -51,7 +53,7 @@
 	{#if dag.description}<p class="muted">{dag.description}</p>{/if}
 	<p class="small muted">
 		{#if dag.schedule}Schedule <code>{dag.schedule}</code> (UTC){#if dag.next_fire && !dag.paused},
-				next {new Date(dag.next_fire).toLocaleString()}{/if}.
+				next {formatTime(dag.next_fire, prefs.tz)}{/if}.
 		{:else}No schedule.{/if}
 		{dag.tasks.length} tasks, at most {dag.max_active_runs} active run{dag.max_active_runs === 1
 			? ''

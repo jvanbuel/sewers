@@ -1,16 +1,9 @@
 <script lang="ts">
 	import type { Grid } from '../api';
-	import { stateLabel } from '../format';
+	import { formatTime, shortKey, stateLabel } from '../format';
+	import { prefs } from '../prefs.svelte';
 
 	let { grid }: { grid: Grid } = $props();
-
-	const time = (iso: string) =>
-		new Date(iso).toLocaleString(undefined, {
-			month: 'short',
-			day: 'numeric',
-			hour: '2-digit',
-			minute: '2-digit'
-		});
 </script>
 
 <div class="scroll">
@@ -20,9 +13,18 @@
 				<th>Task</th>
 				{#each grid.runs as { run } (run.run_id)}
 					<th class="col">
-						<a href="/runs/{encodeURIComponent(run.run_id)}" title={run.run_id}>
+						<a
+							href="/runs/{encodeURIComponent(run.run_id)}"
+							title={run.partition
+								? `${run.run_id} (partition ${run.partition})`
+								: `${run.run_id} (${formatTime(run.logical_time, prefs.tz)})`}
+						>
 							<span class="cell state-{run.state}"></span>
-							<span class="small">{time(run.logical_time)}</span>
+							<span class="small label"
+								>{run.partition
+									? shortKey(run.partition)
+									: formatTime(run.logical_time, prefs.tz, 'short')}</span
+							>
 						</a>
 					</th>
 				{/each}
@@ -67,6 +69,10 @@
 		display: grid;
 		justify-items: center;
 		gap: 0.2rem;
+	}
+	.label {
+		white-space: nowrap;
+		font-variant-numeric: tabular-nums;
 	}
 	.cell {
 		display: inline-block;

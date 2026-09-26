@@ -1,6 +1,7 @@
 <script lang="ts">
 	import '../app.css';
 	import Login from '$lib/components/Login.svelte';
+	import TimeZoneToggle from '$lib/components/TimeZoneToggle.svelte';
 	import { api, session } from '$lib/app.svelte';
 
 	import type { Me } from '$lib/api';
@@ -34,6 +35,7 @@
 				{me.user ?? (me.admin ? 'admin' : '')}
 			</span>
 		{/if}
+		<TimeZoneToggle />
 		<button class="link" onclick={logout}>Log out</button>
 	</header>
 	<main>{@render children()}</main>
@@ -61,5 +63,19 @@
 		max-width: 80rem;
 		margin: 0 auto;
 		padding: 1.5rem;
+	}
+	@media (max-width: 640px) {
+		header {
+			flex-wrap: wrap;
+			gap: 0.4rem 1rem;
+			padding: 0.6rem 1rem;
+		}
+		nav {
+			flex-basis: 100%;
+			order: 1;
+		}
+		main {
+			padding: 1rem;
+		}
 	}
 </style>

@@ -1,8 +1,10 @@
 /** Elapsed time between two ISO timestamps (to now if `end` is null). */
 export function duration(start: string | null, end: string | null): string {
 	if (!start) return '';
-	const ms = (end ? Date.parse(end) : Date.now()) - Date.parse(start);
-	let s = Math.max(0, Math.floor(ms / 1000));
+	const ms = Math.max(0, (end ? Date.parse(end) : Date.now()) - Date.parse(start));
+	if (ms < 1000) return `${ms}ms`;
+	if (ms < 10_000) return `${Math.floor(ms / 100) / 10}s`;
+	let s = Math.floor(ms / 1000);
 	const h = Math.floor(s / 3600);
 	const m = Math.floor((s % 3600) / 60);
 	s %= 60;
@@ -14,4 +16,41 @@ export function duration(start: string | null, end: string | null): string {
 /** `up_for_retry` → `up for retry`. */
 export function stateLabel(state: string): string {
 	return state.replaceAll('_', ' ');
+}
+
+export type TimeZone = 'utc' | 'local';
+
+/** A timestamp in `tz`, naming the zone (`full`) or compact (`short`). */
+export function formatTime(
+	iso: string | null | undefined,
+	tz: TimeZone,
+	style: 'full' | 'short' = 'full'
+): string {
+	if (!iso) return '';
+	const parts = Object.fromEntries(
+		new Intl.DateTimeFormat('en-US', {
+			timeZone: tz === 'utc' ? 'UTC' : undefined,
+			year: 'numeric',
+			month: '2-digit',
+			day: '2-digit',
+			hour: '2-digit',
+			minute: '2-digit',
+			second: '2-digit',
+			hourCycle: 'h23',
+			timeZoneName: 'short'
+		})
+			.formatToParts(new Date(iso))
+			.map((p) => [p.type, p.value])
+	);
+	const { year, month, day, hour, minute, second } = parts;
+	if (style === 'short') return `${month}-${day} ${hour}:${minute}`;
+	const zone = tz === 'utc' ? 'UTC' : parts.timeZoneName.replaceAll(' ', '');
+	return `${year}-${month}-${day} ${hour}:${minute}:${second} ${zone}`;
+}
+
+/** A partition key made compact for dense places (`2026-09-20` → `09-20`). */
+export function shortKey(key: string): string {
+	const m = /^\d{4}-(\d{2}-\d{2})(?:T(\d{2}:\d{2})(?::\d{2})?)?$/.exec(key);
+	if (!m) return key;
+	return m[2] ? `${m[1]} ${m[2]}` : m[1];
 }

@@ -66,3 +66,41 @@ test('client-side routes survive a reload', async ({ page }) => {
 	await page.goto('/dags/demo');
 	await expect(page.getByRole('heading', { name: 'demo' })).toBeVisible();
 });
+
+test('the runs list filters by DAG and state, in the URL', async ({ page, request }) => {
+	// A run of `fixable` fails (its first attempt always does).
+	const res = await request.post('/api/v1/dags/fixable/runs', {
+		headers: { Authorization: `Bearer ${TOKEN}` },
+		data: {}
+	});
+	const { run_id } = await res.json();
+	await logIn(page);
+	await page.goto('/runs');
+	await page.getByLabel('DAG').selectOption('fixable');
+	await page.getByLabel('State').selectOption('failed');
+	await expect(page).toHaveURL(/dag=fixable/);
+	await expect(page).toHaveURL(/state=failed/);
+	const row = page.getByRole('row', { name: new RegExp(run_id.slice('fixable__'.length)) });
+	await expect(row).toBeVisible({ timeout: 15_000 });
+	const rows = page.locator('tbody tr');
+	for (const text of await rows.allTextContents()) {
+		expect(text).toContain('failed');
+	}
+	// The filter survives a reload.
+	await page.reload();
+	await expect(page.getByLabel('State')).toHaveValue('failed');
+});
+
+test('works at phone width', async ({ page }) => {
+	await page.setViewportSize({ width: 390, height: 800 });
+	await logIn(page);
+	for (const path of ['/', '/dags/demo', '/runs', '/assets']) {
+		await page.goto(path);
+		await page.waitForLoadState('networkidle');
+		// Nothing makes the page scroll sideways (wide tables scroll inside).
+		const width = await page.evaluate(() => document.documentElement.scrollWidth);
+		expect(width, path).toBeLessThanOrEqual(390);
+		const logout = await page.getByRole('button', { name: 'Log out' }).boundingBox();
+		expect(logout && logout.x + logout.width, path).toBeLessThanOrEqual(390);
+	}
+});

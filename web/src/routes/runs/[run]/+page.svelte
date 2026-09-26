@@ -9,7 +9,8 @@
 	import TaskActions from '$lib/components/TaskActions.svelte';
 	import StateBadge from '$lib/components/StateBadge.svelte';
 	import TaskList from '$lib/components/TaskList.svelte';
-	import { duration } from '$lib/format';
+	import { duration, formatTime } from '$lib/format';
+	import { prefs } from '$lib/prefs.svelte';
 
 	const runId = $derived(page.params.run ?? '');
 	const selected = $derived(page.url.searchParams.get('task'));
@@ -67,7 +68,7 @@
 	<RunActions {run} {allowed} cancel={api.cancel} onChange={() => load(runId)} />
 	<p class="small muted">
 		<a href="/dags/{encodeURIComponent(run.dag)}">{run.dag}</a> · for
-		{new Date(run.logical_time).toLocaleString()} · {run.trigger}
+		{formatTime(run.logical_time, prefs.tz)} · {run.trigger}
 		{#if run.partition}· partition <code>{run.partition}</code>{/if}
 		{#if run.started_at}· {duration(run.started_at, run.ended_at ?? null)}{/if}
 	</p>

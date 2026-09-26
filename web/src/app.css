@@ -69,3 +69,9 @@ button.link { border: 0; padding: 0; background: none; color: var(--accent); }
 .small { font-size: 0.85rem; }
 .error { color: var(--danger); }
 .tag { font-size: 0.75rem; border: 1px solid var(--border-strong); border-radius: 4px; padding: 0 0.3rem; margin-left: 0.4rem; color: var(--muted); }
+select { font: inherit; padding: 0.4rem 0.5rem; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--surface); color: var(--text); }
+/* Wide tables scroll inside themselves instead of widening the page. */
+.scroll { overflow-x: auto; }
+@media (max-width: 640px) {
+	main table:not(.grid) { display: block; overflow-x: auto; }
+}

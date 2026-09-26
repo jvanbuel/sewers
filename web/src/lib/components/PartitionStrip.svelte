@@ -1,7 +1,14 @@
 <script lang="ts">
 	import type { PartitionStatus } from '../api';
 
-	let { partitions }: { partitions: PartitionStatus[] } = $props();
+	let {
+		partitions,
+		href
+	}: {
+		partitions: PartitionStatus[];
+		/** Where a partition links to, e.g. its runs. */
+		href?: (key: string) => string;
+	} = $props();
 
 	/** Reuses the state colours: built = success, stale = retry, missing = none. */
 	const stateClass: Record<string, string> = {
@@ -25,9 +32,18 @@
 
 <ul class="strip" aria-label="Partitions">
 	{#each partitions as p (p.key)}
-		<li class="{p.status} {stateClass[p.status] ?? 'state-none'}" aria-label={label(p)} title={label(p)}></li>
+		<li
+			class="{p.status} {stateClass[p.status] ?? 'state-none'}"
+			aria-label={href && p.key ? undefined : label(p)}
+			title={label(p)}
+		>
+			{#if href && p.key}<a href={href(p.key)} aria-label={label(p)}></a>{/if}
+		</li>
 	{/each}
 </ul>
+{#if partitions.length > 1 && partitions[0].key}
+	<p class="small muted range">{partitions[0].key} – {partitions[partitions.length - 1].key}</p>
+{/if}
 <p class="small muted">{summary}</p>
 
 <style>
@@ -38,6 +54,14 @@
 		list-style: none;
 		padding: 0;
 		margin: 0.5rem 0 0.25rem;
+	}
+	li a {
+		display: block;
+		width: 100%;
+		height: 100%;
+	}
+	.range {
+		margin: 0;
 	}
 	li {
 		width: 14px;

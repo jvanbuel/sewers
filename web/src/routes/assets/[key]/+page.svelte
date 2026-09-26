@@ -3,6 +3,8 @@
 	import { api, live } from '$lib/app.svelte';
 	import type { AssetDetail, Materialization, PartitionStatus } from '$lib/api';
 	import PartitionStrip from '$lib/components/PartitionStrip.svelte';
+	import { formatTime } from '$lib/format';
+	import { prefs } from '$lib/prefs.svelte';
 
 	const key = $derived(page.params.key ?? '');
 	let asset = $state<AssetDetail | null>(null);
@@ -82,7 +84,13 @@
 			<button type="submit">Show</button>
 		</form>
 	{/if}
-	<PartitionStrip {partitions} />
+	<PartitionStrip
+		{partitions}
+		href={asset.producer
+			? (k) =>
+					`/runs?dag=${encodeURIComponent(asset!.producer!)}&partition=${encodeURIComponent(k)}`
+			: undefined}
+	/>
 
 	<h2>Materializations</h2>
 	{#if history.length}
@@ -93,7 +101,7 @@
 			<tbody>
 				{#each history as m (m.id)}
 					<tr>
-						<td class="small">{new Date(m.at).toLocaleString()}</td>
+						<td class="small">{formatTime(m.at, prefs.tz)}</td>
 						<td><code>{m.partition ?? '—'}</code></td>
 						<td class="small">
 							{#if m.run_id}

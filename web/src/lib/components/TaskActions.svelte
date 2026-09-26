@@ -27,7 +27,8 @@
 </script>
 
 {#if canClear || canMark}
-<div class="task-actions">
+<fieldset class="task-actions">
+	<legend class="small muted">Task {task.task_id}</legend>
 	{#if finished}
 		{#if canClear}
 		<Confirm
@@ -61,11 +62,13 @@
 	{:else}
 		<p class="small muted">Clear or mark tasks once the run has finished.</p>
 	{/if}
-</div>
+</fieldset>
 {/if}
 
 <style>
 	.task-actions {
+		border: 0;
+		padding: 0;
 		display: flex;
 		gap: 0.5rem;
 		flex-wrap: wrap;

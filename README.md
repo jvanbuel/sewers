@@ -131,6 +131,7 @@ runner that isn't compiled in is rejected when it is loaded.
 ```yaml
 name: etl
 schedule: "0 3 * * *"        # cron, UTC; 6 fields to include seconds (optional)
+catchup: true                # give every tick a run, even missed ones (default false)
 max_active_tasks: 4          # per-run concurrency limit (default 16)
 max_active_runs: 1           # runs of this DAG executing at once (default 1)
 defaults:                    # inherited unless a task overrides them
@@ -321,9 +322,15 @@ the database (other processes can then list, pause and queue runs of
 them), and starts queued runs while a DAG has fewer than `max_active_runs`
 running; a paused DAG neither fires nor starts queued runs. A cron tick
 that lands while the DAG already has `max_active_runs` unfinished runs is
-skipped and logged, and cron ticks missed while no daemon was up are not
-caught up (partition windows are different; see [Partitions and
-assets](#partitions-and-assets)). On start it resumes every unfinished run in the database. On Ctrl-C, in-flight runs stop
+skipped and logged, and cron ticks missed while no daemon was up, or while
+the DAG was paused, are dropped. With `catchup: true`, every tick gets a
+run instead: a busy DAG's runs queue and start as slots free up, and ticks
+missed while down are queued at start (while paused, at the first tick
+after unpausing), oldest first, back to the latest tick that has its run.
+A DAG that never had a scheduled run starts at its next tick rather than
+replaying history, and one catch-up queues at most the newest 1000 ticks
+(older ones are logged and dropped). Partition windows work the same way;
+see [Partitions and assets](#partitions-and-assets). On start it resumes every unfinished run in the database. On Ctrl-C, in-flight runs stop
 where they are (process tasks' process groups are killed) and are resumed by
 the next `serve` or `resume`.
 
@@ -499,7 +506,6 @@ to `run()` for each attempt. A store implementation should pass
 
 ## Not yet implemented
 
-- Catch-up of missed *cron* ticks (partitioned DAGs have `catchup`).
 - Clearing or marking tasks of a run that is still running (only finished
   runs, for now), and a record of each backfill (its runs are tagged with
   its id).

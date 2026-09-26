@@ -11,7 +11,7 @@ mod scheduler;
 mod ship;
 
 pub use assets::{Evaluation, PartitionStatus};
-pub use daemon::Daemon;
+pub use daemon::{Daemon, MAX_CATCHUP_TICKS};
 pub use error::SchedulerError;
 pub use scheduler::{
     Backfill, BackfillSkip, RunReport, RunStats, Scheduler, scheduled_partition_run_id,

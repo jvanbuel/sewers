@@ -300,6 +300,8 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                         ""
                     };
                     println!("schedule: a run per partition as its window closes{catchup}");
+                } else if dag.spec().catchup {
+                    println!("schedule: {schedule} (UTC), catching up on missed ticks");
                 } else {
                     println!("schedule: {schedule} (UTC)");
                 }

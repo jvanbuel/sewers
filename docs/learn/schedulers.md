@@ -101,13 +101,20 @@ Time is subtler than it looks, and it's where newcomers get tripped up most.
   when the window closes, and the task sees it as `SEWERS_PARTITION_START`
   and `SEWERS_PARTITION_END` (`crates/sewers-core/src/partition.rs`).
 - **Catchup**: after downtime, should the missed schedule ticks run? For a
-  data pipeline, usually yes; for "send the morning email", no. In sewers,
-  cron ticks are never caught up, but a partitioned DAG with `catchup:
-  true` gets a run for every window that closed while no scheduler was
-  running (`queue_closed_partitions` in
-  `crates/sewers-scheduler/src/daemon.rs`). Partitions make this
-  well-defined: a missed *window* is a concrete slice of data that nobody
-  built, while a missed *tick* is just a moment that passed.
+  data pipeline, usually yes; for "send the morning email", no. So it's
+  opt-in: with `catchup: true`, a partitioned DAG gets a run for every
+  window that closed while no scheduler was running
+  (`queue_closed_partitions` in `crates/sewers-scheduler/src/daemon.rs`),
+  and a cron DAG a run for every tick since the last one that has its run
+  (`queue_missed_ticks`). Partitions make this better defined: a missed
+  *window* is a concrete slice of data that nobody built, while a missed
+  *tick* is just a moment that passed, which is why cron catch-up needs a
+  bound. sewers only catches up from the latest scheduled run it can find
+  (a brand-new DAG doesn't replay history; Airflow's equivalent is the
+  `start_date`), and at most 1000 ticks (a per-second schedule down for a
+  day would otherwise queue 86,400 runs). Catch-up also changes what
+  happens when a DAG is busy: without it, a tick that finds the previous
+  run still going is skipped; with it, the tick's run waits in the queue.
 - **Backfill**: deliberately running a DAG for past logical dates, e.g.
   after adding a new pipeline, or to fix bad data. Needs idempotent tasks
   (section 6) and concurrency limits so a year's backfill doesn't flatten

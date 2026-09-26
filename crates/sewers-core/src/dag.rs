@@ -57,8 +57,12 @@ pub struct DagSpec {
     /// partitions; each run is for one of them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partitions: Option<PartitionsDef>,
-    /// With `schedule: partitions`: also create runs for windows that
-    /// closed while no scheduler was running (back to the first partition).
+    /// Give every scheduled window or tick a run. With `schedule:
+    /// partitions`, also for windows that closed while no scheduler was
+    /// running (back to the first partition). With a cron schedule (on an
+    /// unpartitioned DAG), also for ticks missed while no scheduler ran,
+    /// while the DAG was paused, or while it was busy (they queue rather
+    /// than being skipped), back to the latest tick that has its run.
     #[serde(default, skip_serializing_if = "is_default")]
     pub catchup: bool,
     /// Upper bound on the number of tasks of a single run executing at once.
@@ -246,7 +250,7 @@ pub enum DagError {
     Partitions(PartitionError),
     #[error("invalid asset `{key}`: {reason}")]
     InvalidAsset { key: String, reason: String },
-    #[error("`catchup` needs `schedule: partitions`")]
+    #[error("`catchup` needs `schedule: partitions`, or a cron schedule on an unpartitioned DAG")]
     InvalidCatchup,
     #[error(
         "task `{task}` has an invalid output `{key}`: asset keys are `/`-separated parts of lowercase letters, digits, `_`, `-` and `.`"
@@ -407,7 +411,12 @@ impl Dag {
                 })?))
             }
         };
-        if spec.catchup && !matches!(schedule, Schedule::Partitions) {
+        let catches_up = match schedule {
+            Schedule::Partitions => true,
+            Schedule::Cron(_) => partitions.is_none(),
+            Schedule::None | Schedule::Assets(_) => false,
+        };
+        if spec.catchup && !catches_up {
             return Err(DagError::InvalidCatchup);
         }
         let mut producers: HashMap<&str, &str> = HashMap::new();
@@ -540,6 +549,21 @@ impl Dag {
                 .window
                 .map(|w| w.end),
         }
+    }
+
+    /// Cron ticks at or before `until`, newest first (for catching up);
+    /// nothing for DAGs without a cron schedule.
+    pub fn fires_up_to(&self, until: DateTime<Utc>) -> impl Iterator<Item = DateTime<Utc>> + '_ {
+        let cron = match &self.schedule {
+            Schedule::Cron(cron) => Some(cron),
+            _ => None,
+        };
+        let mut next = cron.and_then(|c| c.find_previous_occurrence(&until, true).ok());
+        std::iter::from_fn(move || {
+            let tick = next?;
+            next = cron.and_then(|c| c.find_previous_occurrence(&tick, false).ok());
+            Some(tick)
+        })
     }
 
     /// `tasks` and everything downstream of them, in execution order.
@@ -1001,6 +1025,31 @@ tasks:
     }
 
     #[test]
+    fn cron_dags_can_catch_up_on_missed_ticks() {
+        let yaml = "name: c\nschedule: '0 * * * *'\ncatchup: true\ntasks:\n  - { id: t, run: { type: empty } }\n";
+        let dag = Dag::from_yaml_str(yaml, Path::new("."), &registry()).unwrap();
+        assert!(dag.spec().catchup);
+        let ticks: Vec<_> = dag
+            .fires_up_to(utc("2026-01-01T03:00:00Z"))
+            .take(3)
+            .collect();
+        assert_eq!(
+            ticks,
+            [
+                utc("2026-01-01T03:00:00Z"),
+                utc("2026-01-01T02:00:00Z"),
+                utc("2026-01-01T01:00:00Z"),
+            ]
+        );
+        assert_eq!(
+            dag.fires_up_to(utc("2026-01-01T03:30:00Z")).next(),
+            Some(utc("2026-01-01T03:00:00Z"))
+        );
+        // Only cron schedules have ticks.
+        assert_eq!(parse(DIAMOND).unwrap().fires_up_to(Utc::now()).next(), None);
+    }
+
+    #[test]
     fn rejects_invalid_schedules() {
         for bad in ["every day", "61 * * * *", ""] {
             assert!(
@@ -1113,10 +1162,23 @@ tasks:
             with("schedule: partitions\npartitions: { static: [eu] }", "[]"),
             Err(DagError::InvalidSchedule { .. })
         ));
-        // Catching up means scheduling missed windows.
+        // Catching up means scheduling missed windows or ticks.
         assert!(matches!(
             with(
                 "catchup: true\npartitions: { daily: { start: 2026-01-01 } }",
+                "[]"
+            ),
+            Err(DagError::InvalidCatchup)
+        ));
+        assert!(matches!(
+            with("catchup: true", "[]"),
+            Err(DagError::InvalidCatchup)
+        ));
+        // Static partitions on a cron schedule get a run per key per tick,
+        // which isn't caught up.
+        assert!(matches!(
+            with(
+                "catchup: true\nschedule: '0 3 * * *'\npartitions: { static: [eu, us] }",
                 "[]"
             ),
             Err(DagError::InvalidCatchup)

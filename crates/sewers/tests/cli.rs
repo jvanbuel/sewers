@@ -82,6 +82,27 @@ fn validate_reports_schedule() {
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("schedule: 0 3 * * *"), "{text}");
     assert!(text.contains("next run:"), "{text}");
+    assert!(!text.contains("catching up"), "{text}");
+
+    std::fs::write(
+        dir.path().join("c.yaml"),
+        "name: c\nschedule: \"0 3 * * *\"\ncatchup: true\ntasks:\n  - { id: t, run: { type: empty } }\n",
+    )
+    .unwrap();
+    let out = sewers(dir.path())
+        .args(["validate", "c.yaml"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("schedule: 0 3 * * * (UTC), catching up on missed ticks"),
+        "{text}"
+    );
 }
 
 #[cfg(feature = "wasm")]

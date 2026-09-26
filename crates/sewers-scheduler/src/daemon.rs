@@ -12,6 +12,12 @@
 //! Policies: a cron tick is skipped while the DAG already has
 //! `max_active_runs` unfinished runs (so slow runs don't pile up a
 //! backlog), and ticks missed while the daemon was down are not caught up.
+//! With `catchup: true`, every tick gets a run instead: a busy DAG's runs
+//! queue, and ticks missed while no daemon ran (or while the DAG was
+//! paused) are queued at start (or at the first tick after unpausing),
+//! back to the latest tick that has its run, at most
+//! [`MAX_CATCHUP_TICKS`] of them. A DAG that never had a scheduled run
+//! starts from its next tick.
 //!
 //! Partitions are different: with `schedule: partitions`, each closed
 //! window gets a run (`<dag>__<key>`), queued however busy the DAG is, and
@@ -46,7 +52,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use sewers_core::{ChangeKind, Dag, MetadataStore, RunState, StoreError};
+use sewers_core::{ChangeKind, Dag, MetadataStore, RunQuery, RunState, RunTrigger, StoreError};
 use tokio::task::JoinSet;
 
 use crate::{Evaluation, Scheduler, SchedulerError, scheduled_partition_run_id};
@@ -57,6 +63,10 @@ type Nudgers = HashMap<String, tokio::sync::mpsc::UnboundedSender<()>>;
 /// How long the change feed keeps changes; readers further behind than
 /// this (e.g. a UI left open for a week) start over.
 const CHANGE_RETENTION: chrono::TimeDelta = chrono::TimeDelta::days(7);
+
+/// The most cron ticks one catch-up queues (the newest ones); older missed
+/// ticks are dropped with a warning.
+pub const MAX_CATCHUP_TICKS: usize = 1000;
 
 /// The DAG whose queued runs a change may let start, if any: a run was
 /// queued, a slot freed up (possibly by another daemon's run), the DAG was
@@ -133,6 +143,29 @@ impl<S: MetadataStore> Daemon<S> {
             if !paused {
                 self.queue_closed_partitions(dag, now).await;
             }
+        }
+        // Cron ticks missed while no daemon ran. Afterwards, the latest
+        // tick with its run is tracked here rather than looked up again.
+        let mut last_tick: HashMap<String, Option<DateTime<Utc>>> = HashMap::new();
+        for dag in self
+            .dags
+            .iter()
+            .filter(|d| d.spec().catchup && !d.schedules_partitions())
+        {
+            let mut latest = self.latest_scheduled_tick(dag).await?;
+            let paused = self
+                .sched
+                .store()
+                .get_dag(dag.name())
+                .await?
+                .is_some_and(|d| d.paused);
+            if !paused {
+                latest = self
+                    .queue_missed_ticks(dag, latest, now, false)
+                    .await
+                    .or(latest);
+            }
+            last_tick.insert(dag.name().to_owned(), latest);
         }
         // Inputs materialized while no daemon ran.
         let all: BTreeSet<String> = self
@@ -284,6 +317,11 @@ impl<S: MetadataStore> Daemon<S> {
                         self.promote(&mut drivers, &mut owners, &mut nudgers, dag.name()).await;
                         continue;
                     }
+                    if let Some(latest) = last_tick.get_mut(dag.name()) {
+                        *latest = self.queue_missed_ticks(dag, *latest, at, true).await.or(*latest);
+                        self.promote(&mut drivers, &mut owners, &mut nudgers, dag.name()).await;
+                        continue;
+                    }
                     if dag.partitions().is_some() {
                         match self.sched.queue_tick_partitions(dag, at).await {
                             Ok(created) if !created.is_empty() => {
@@ -328,6 +366,83 @@ impl<S: MetadataStore> Daemon<S> {
             }
         }
         Ok(())
+    }
+
+    /// The logical time of the newest scheduled run of `dag`, if any.
+    /// Scheduled runs are created in tick order, so it is among the most
+    /// recently created ones.
+    async fn latest_scheduled_tick(
+        &self,
+        dag: &Dag,
+    ) -> Result<Option<DateTime<Utc>>, SchedulerError> {
+        let mut query = RunQuery {
+            dag: Some(dag.name().to_owned()),
+            limit: 100,
+            ..RunQuery::default()
+        };
+        loop {
+            let page = self.sched.store().query_runs(query.clone()).await?;
+            let latest = page
+                .runs
+                .iter()
+                .filter(|r| r.trigger == RunTrigger::Schedule)
+                .map(|r| r.logical_time)
+                .max();
+            if latest.is_some() || page.next.is_none() {
+                return Ok(latest);
+            }
+            query.after = page.next;
+        }
+    }
+
+    /// Queues a run for every cron tick of `dag` after `latest` (the latest
+    /// tick that has its run) up to `until`, oldest first, keeping the
+    /// newest [`MAX_CATCHUP_TICKS`]. Without `latest`, only `until` itself
+    /// if `until_is_tick` (the daemon's first tick of a new DAG). Returns
+    /// the newest tick queued; failures are logged.
+    async fn queue_missed_ticks(
+        &self,
+        dag: &Dag,
+        latest: Option<DateTime<Utc>>,
+        until: DateTime<Utc>,
+        until_is_tick: bool,
+    ) -> Option<DateTime<Utc>> {
+        let mut ticks: Vec<DateTime<Utc>> = match latest {
+            Some(latest) => dag
+                .fires_up_to(until)
+                .take_while(|t| *t > latest)
+                .take(MAX_CATCHUP_TICKS + 1)
+                .collect(),
+            None if until_is_tick => vec![until],
+            None => Vec::new(),
+        };
+        if ticks.len() > MAX_CATCHUP_TICKS {
+            ticks.truncate(MAX_CATCHUP_TICKS);
+            tracing::warn!(
+                dag = %dag.name(),
+                since = %ticks.last().expect("not empty"),
+                "more than {MAX_CATCHUP_TICKS} missed ticks; only catching up on the newest"
+            );
+        }
+        let newest = ticks.first().copied();
+        let mut queued = 0;
+        for tick in ticks.into_iter().rev() {
+            match self.sched.create_run_at(dag, tick).await {
+                Ok(_) => queued += 1,
+                Err(SchedulerError::Store(StoreError::DuplicateRun(run_id))) => {
+                    tracing::debug!(run = %run_id, "tick already fired by another daemon");
+                }
+                Err(e) => {
+                    tracing::warn!(dag = %dag.name(), %tick, "could not queue scheduled run: {e}");
+                }
+            }
+        }
+        if queued > 1 {
+            tracing::info!(dag = %dag.name(), runs = queued, "caught up on missed ticks");
+        } else if queued == 1 {
+            tracing::info!(dag = %dag.name(), "scheduled run queued");
+        }
+        newest
     }
 
     /// Queues the scheduled run of the window of `dag` that closed last at

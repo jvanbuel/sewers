@@ -61,7 +61,8 @@ Tests:
 - Run-loop and daemon behaviour: `crates/sewers-scheduler/tests/`, on
   `MemoryStore` with the scripted `FakeRunner` in `tests/common`
   (partitioned runs and backfills in `partitions.rs`, partition schedules
-  and catch-up in `partition_schedule.rs`, asset triggers and staleness in
+  and catch-up in `partition_schedule.rs`, cron catch-up in
+  `cron_catchup.rs`, asset triggers and staleness in
   `asset_triggers.rs`, the daemon's side of them in `asset_daemon.rs`).
 - Asset conformance cases (materializations, one producer per asset, run
   inputs, the asset registry, external materializations):

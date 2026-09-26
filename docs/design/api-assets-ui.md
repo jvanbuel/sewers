@@ -347,7 +347,8 @@ Triggering compares **state**, not an event queue:
   A backfill record tracks its progress.
 - This also closes the "no catch-up" item in the README's "Not yet
   implemented" list: `catchup: true` on a `schedule: partitions` DAG
-  queues the windows missed while no daemon was running.
+  queues the windows missed while no daemon was running. (Cron catch-up
+  came later; see "Cron catch-up" at the end.)
 
 ### 4.6 Registration checks
 
@@ -766,3 +767,33 @@ them. Differences from the proposal:
   component tests for hidden actions and a Playwright flow with a viewer.
   The list and event filters and the viewer flow were checked to fail
   without their implementation.
+
+## Cron catch-up
+
+`catchup: true` also works on cron schedules of unpartitioned DAGs
+(static partitions on a cron schedule, which get a run per key per tick,
+still reject it). Every tick then gets a run, `<dag>__<tick>` as before:
+
+- **Anchor**: the latest scheduled run of the DAG, found at daemon start
+  from the newest page of its runs (scheduled runs are created in tick
+  order, so the newest tick is among the most recently created) and then
+  tracked in memory. Ticks after it up to now are queued at start, oldest
+  first; with no scheduled run yet, nothing is (a new DAG starts at its
+  next tick, instead of from an arbitrary past date: sewers has no
+  `start_date`).
+- **Busy DAGs**: with catch-up a tick is queued even when the DAG has
+  `max_active_runs` unfinished runs; `start_queued_runs` still enforces the
+  limit. Without it, the tick is skipped as before.
+- **Paused DAGs** don't catch up while paused; the first tick after
+  unpausing queues every tick since the anchor, like partition windows.
+- **Bound**: at most `MAX_CATCHUP_TICKS` (1000), the newest; older ones are
+  dropped with a warning. Unlike partition windows, cron ticks have no
+  start, so an unbounded catch-up after long downtime of a frequent
+  schedule would flood the queue.
+- Several daemons: the run ids dedupe, so ticks both queue are created
+  once.
+
+Tests: `crates/sewers-scheduler/tests/cron_catchup.rs` (downtime, first
+start, no catch-up without the flag, busy DAGs queue, pausing, the cap),
+`Dag::fires_up_to` and the validation rules in `dag.rs`, and `sewers
+validate` in `cli.rs`.

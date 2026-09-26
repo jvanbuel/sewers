@@ -466,4 +466,28 @@ impl MetadataStore for Stealable {
             .record_external_materialization(asset, partition, by)
             .await
     }
+    async fn create_user(&self, user: &sewers_core::User) -> Result<(), StoreError> {
+        self.inner.create_user(user).await
+    }
+    async fn delete_user(&self, name: &str) -> Result<bool, StoreError> {
+        self.inner.delete_user(name).await
+    }
+    async fn list_users(&self) -> Result<Vec<sewers_core::User>, StoreError> {
+        self.inner.list_users().await
+    }
+    async fn user_by_token_hash(
+        &self,
+        hash: &str,
+    ) -> Result<Option<sewers_core::User>, StoreError> {
+        self.inner.user_by_token_hash(hash).await
+    }
+    async fn policy_rules(&self) -> Result<Vec<sewers_core::PolicyRule>, StoreError> {
+        self.inner.policy_rules().await
+    }
+    async fn add_policy_rule(&self, rule: &sewers_core::PolicyRule) -> Result<bool, StoreError> {
+        self.inner.add_policy_rule(rule).await
+    }
+    async fn remove_policy_rule(&self, rule: &sewers_core::PolicyRule) -> Result<bool, StoreError> {
+        self.inner.remove_policy_rule(rule).await
+    }
 }

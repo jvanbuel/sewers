@@ -357,6 +357,8 @@ pub enum ChangeKind {
         /// The [`Materialization::id`].
         id: u64,
     },
+    /// Users or access policy rules changed; API processes reload them.
+    AccessChanged,
     /// A command for the scheduler driving the run (see
     /// [`MetadataStore::push_command`]).
     Command {
@@ -574,6 +576,57 @@ pub fn dag_outputs(dag: &DagSpec) -> Vec<&str> {
     out
 }
 
+/// Someone who may use the API, identified by their token. Only the
+/// token's hash is stored (see [`token_hash`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct User {
+    pub name: String,
+    pub token_hash: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// SHA-256 of an API token, hex encoded: what the store keeps and looks
+/// users up by.
+pub fn token_hash(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(token.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// One line of the access policy, in Casbin's terms: `p` rules are
+/// `[subject, object, action]` (e.g. `["team-a", "dag/team_a_*",
+/// "trigger"]`), `g` rules are `[user, role]`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct PolicyRule {
+    pub ptype: String,
+    pub values: Vec<String>,
+}
+
+impl PolicyRule {
+    /// Checks the rule's shape: `p` with three values, `g` with two, none
+    /// empty.
+    pub fn check(&self) -> Result<(), StoreError> {
+        let want = match self.ptype.as_str() {
+            "p" => 3,
+            "g" => 2,
+            other => {
+                return Err(StoreError::Invalid(format!(
+                    "policy rules are `p` or `g`, not `{other}`"
+                )));
+            }
+        };
+        if self.values.len() != want || self.values.iter().any(|v| v.trim().is_empty()) {
+            return Err(StoreError::Invalid(format!(
+                "a `{}` rule has {want} non-empty values",
+                self.ptype
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// A DAG known to the store: its current definition and operator settings.
 ///
 /// Schedulers register the DAGs they serve (and re-register them as a
@@ -720,6 +773,8 @@ pub enum StoreError {
     ExternalAsset(String),
     #[error("asset `{0}` is not known")]
     UnknownAsset(String),
+    #[error("user `{0}` already exists")]
+    DuplicateUser(String),
     #[error("corrupt record: {0}")]
     Corrupt(String),
     /// Backend-specific failure (I/O, connection, ...).
@@ -1033,6 +1088,41 @@ pub trait MetadataStore: Clone + Send + Sync + 'static {
         partition: Option<&str>,
         by: &str,
     ) -> impl Future<Output = Result<Materialization, StoreError>> + Send;
+
+    // --- Access ---
+
+    /// Adds a user, with a [`ChangeKind::AccessChanged`]. Fails with
+    /// [`StoreError::DuplicateUser`] for a name in use, or
+    /// [`StoreError::Invalid`] for a token hash another user has.
+    fn create_user(&self, user: &User) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// Removes a user and every policy rule naming them first (their
+    /// roles and own permissions); `false` if there was no such user.
+    fn delete_user(&self, name: &str) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Every user, by name.
+    fn list_users(&self) -> impl Future<Output = Result<Vec<User>, StoreError>> + Send;
+
+    fn user_by_token_hash(
+        &self,
+        token_hash: &str,
+    ) -> impl Future<Output = Result<Option<User>, StoreError>> + Send;
+
+    /// Every policy rule, sorted.
+    fn policy_rules(&self) -> impl Future<Output = Result<Vec<PolicyRule>, StoreError>> + Send;
+
+    /// Adds a rule (checked with [`PolicyRule::check`]); `false` if it was
+    /// there already. A change records [`ChangeKind::AccessChanged`].
+    fn add_policy_rule(
+        &self,
+        rule: &PolicyRule,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Removes a rule; `false` if it wasn't there.
+    fn remove_policy_rule(
+        &self,
+        rule: &PolicyRule,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 }
 
 #[cfg(test)]

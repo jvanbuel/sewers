@@ -16,9 +16,9 @@ use serde::{Deserialize, Serialize};
 use sewers_core::{
     AssetDef, AssetRecord, Change, ChangeCursor, ChangeKind, ChangeSignal, CommandRecord,
     DagRecord, DagSpec, Fence, Lease, Materialization, MaterializationQuery, MetadataStore,
-    NewMaterialization, NewRun, Producer, RunCommand, RunPage, RunQuery, RunRecord, RunState,
-    StoreError, TaskInstance, TaskProducer, TaskState, check_materializations, dag_outputs,
-    lease_expiry,
+    NewMaterialization, NewRun, PolicyRule, Producer, RunCommand, RunPage, RunQuery, RunRecord,
+    RunState, StoreError, TaskInstance, TaskProducer, TaskState, User, check_materializations,
+    dag_outputs, lease_expiry,
 };
 
 /// run_id -> JSON [`RunRecord`]
@@ -58,6 +58,12 @@ const PRODUCERS: TableDefinition<&str, &str> = TableDefinition::new("asset_produ
 /// asset key -> JSON [`AssetRecord`]: DAG outputs and external assets.
 const ASSETS: TableDefinition<&str, &str> = TableDefinition::new("assets");
 const LAST_MATERIALIZATION_ID: &str = "last_materialization_id";
+/// user name -> JSON [`User`]
+const USERS: TableDefinition<&str, &str> = TableDefinition::new("users");
+/// token hash -> user name
+const USER_TOKENS: TableDefinition<&str, &str> = TableDefinition::new("user_tokens");
+/// JSON [`PolicyRule`] -> ()
+const POLICY_RULES: TableDefinition<&str, ()> = TableDefinition::new("policy_rules");
 /// run_id -> JSON [`LeaseRow`]
 const LEASES: TableDefinition<&str, &str> = TableDefinition::new("leases");
 
@@ -199,6 +205,9 @@ impl RedbStore {
         db!(txn.open_table(MATERIALIZATIONS_BY_ASSET))?;
         db!(txn.open_table(LATEST_MATERIALIZATION))?;
         db!(txn.open_table(ASSETS))?;
+        db!(txn.open_table(USERS))?;
+        db!(txn.open_table(USER_TOKENS))?;
+        db!(txn.open_table(POLICY_RULES))?;
         migrate_producers(&txn)?;
         // Files written before the indexes existed: build them once.
         let (runs, indexed) = (
@@ -513,6 +522,42 @@ impl MetadataStore for RedbStore {
             by.to_owned(),
         );
         self.blocking(move |db| db.record_external_materialization(&asset, partition, &by))
+            .await
+    }
+
+    async fn create_user(&self, user: &User) -> Result<(), StoreError> {
+        let user = user.clone();
+        self.blocking(move |db| db.create_user(&user)).await
+    }
+
+    async fn delete_user(&self, name: &str) -> Result<bool, StoreError> {
+        let name = name.to_owned();
+        self.blocking(move |db| db.delete_user(&name)).await
+    }
+
+    async fn list_users(&self) -> Result<Vec<User>, StoreError> {
+        self.blocking(Inner::list_users).await
+    }
+
+    async fn user_by_token_hash(&self, token_hash: &str) -> Result<Option<User>, StoreError> {
+        let hash = token_hash.to_owned();
+        self.blocking(move |db| db.user_by_token_hash(&hash)).await
+    }
+
+    async fn policy_rules(&self) -> Result<Vec<PolicyRule>, StoreError> {
+        self.blocking(Inner::policy_rules).await
+    }
+
+    async fn add_policy_rule(&self, rule: &PolicyRule) -> Result<bool, StoreError> {
+        rule.check()?;
+        let rule = rule.clone();
+        self.blocking(move |db| db.change_policy_rule(&rule, true))
+            .await
+    }
+
+    async fn remove_policy_rule(&self, rule: &PolicyRule) -> Result<bool, StoreError> {
+        let rule = rule.clone();
+        self.blocking(move |db| db.change_policy_rule(&rule, false))
             .await
     }
 }
@@ -870,6 +915,104 @@ impl Inner {
             }
         }
         Ok(out)
+    }
+
+    fn create_user(&self, user: &User) -> Result<(), StoreError> {
+        let txn = db!(self.db.begin_write())?;
+        {
+            let mut users = db!(txn.open_table(USERS))?;
+            let mut tokens = db!(txn.open_table(USER_TOKENS))?;
+            if db!(users.get(user.name.as_str()))?.is_some() {
+                return Err(StoreError::DuplicateUser(user.name.clone()));
+            }
+            if db!(tokens.get(user.token_hash.as_str()))?.is_some() {
+                return Err(StoreError::Invalid("that token is in use".into()));
+            }
+            db!(users.insert(user.name.as_str(), ser(user)?.as_str()))?;
+            db!(tokens.insert(user.token_hash.as_str(), user.name.as_str()))?;
+        }
+        self.commit_recording(txn, vec![ChangeKind::AccessChanged])
+    }
+
+    fn delete_user(&self, name: &str) -> Result<bool, StoreError> {
+        let txn = db!(self.db.begin_write())?;
+        {
+            let mut users = db!(txn.open_table(USERS))?;
+            let Some(raw) = db!(users.remove(name))? else {
+                return Ok(false);
+            };
+            let user: User = de(raw.value())?;
+            drop(raw);
+            db!(db!(txn.open_table(USER_TOKENS))?.remove(user.token_hash.as_str()))?;
+            let mut rules = db!(txn.open_table(POLICY_RULES))?;
+            let mut theirs = Vec::new();
+            for entry in db!(rules.iter())? {
+                let (key, _) = db!(entry)?;
+                let rule: PolicyRule = de(key.value())?;
+                if rule.values.first().map(String::as_str) == Some(name) {
+                    theirs.push(key.value().to_owned());
+                }
+            }
+            for key in theirs {
+                db!(rules.remove(key.as_str()))?;
+            }
+        }
+        self.commit_recording(txn, vec![ChangeKind::AccessChanged])?;
+        Ok(true)
+    }
+
+    fn list_users(&self) -> Result<Vec<User>, StoreError> {
+        let txn = db!(self.db.begin_read())?;
+        let users = db!(txn.open_table(USERS))?;
+        let mut out = Vec::new();
+        for entry in db!(users.iter())? {
+            out.push(de(db!(entry)?.1.value())?);
+        }
+        Ok(out)
+    }
+
+    fn user_by_token_hash(&self, hash: &str) -> Result<Option<User>, StoreError> {
+        let txn = db!(self.db.begin_read())?;
+        let Some(name) = db!(db!(txn.open_table(USER_TOKENS))?.get(hash))? else {
+            return Ok(None);
+        };
+        let users = db!(txn.open_table(USERS))?;
+        match db!(users.get(name.value()))? {
+            Some(raw) => Ok(Some(de(raw.value())?)),
+            None => Ok(None),
+        }
+    }
+
+    fn policy_rules(&self) -> Result<Vec<PolicyRule>, StoreError> {
+        let txn = db!(self.db.begin_read())?;
+        let rules = db!(txn.open_table(POLICY_RULES))?;
+        let mut out: Vec<PolicyRule> = Vec::new();
+        for entry in db!(rules.iter())? {
+            out.push(de(db!(entry)?.0.value())?);
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    /// Adds (`add`) or removes a rule; whether anything changed.
+    fn change_policy_rule(&self, rule: &PolicyRule, add: bool) -> Result<bool, StoreError> {
+        let key = ser(rule)?;
+        let txn = db!(self.db.begin_write())?;
+        let changed = {
+            let mut rules = db!(txn.open_table(POLICY_RULES))?;
+            if add {
+                db!(rules.insert(key.as_str(), ()))?.is_none()
+            } else {
+                db!(rules.remove(key.as_str()))?.is_some()
+            }
+        };
+        let kinds = if changed {
+            vec![ChangeKind::AccessChanged]
+        } else {
+            Vec::new()
+        };
+        self.commit_recording(txn, kinds)?;
+        Ok(changed)
     }
 
     fn record_external_materialization(

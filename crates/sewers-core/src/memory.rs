@@ -11,8 +11,9 @@ use crate::signal::ChangeSignal;
 use crate::state::{RunState, TaskState};
 use crate::store::{
     AssetRecord, Change, ChangeCursor, ChangeKind, CommandRecord, DagRecord, Fence, Lease,
-    Materialization, MaterializationQuery, MetadataStore, NewMaterialization, NewRun, Producer,
-    RunCommand, RunPage, RunQuery, RunRecord, StoreError, TaskInstance, TaskProducer, lease_expiry,
+    Materialization, MaterializationQuery, MetadataStore, NewMaterialization, NewRun, PolicyRule,
+    Producer, RunCommand, RunPage, RunQuery, RunRecord, StoreError, TaskInstance, TaskProducer,
+    User, lease_expiry,
 };
 
 /// Non-durable [`MetadataStore`]; clones share the same data.
@@ -40,6 +41,8 @@ struct Inner {
     materializations: Vec<Materialization>,
     /// Known assets: DAG outputs and external ones.
     assets: BTreeMap<String, AssetRecord>,
+    users: BTreeMap<String, User>,
+    rules: BTreeSet<PolicyRule>,
 }
 
 impl Inner {
@@ -732,6 +735,70 @@ impl MetadataStore for MemoryStore {
         });
         self.publish(db);
         Ok(m)
+    }
+
+    async fn create_user(&self, user: &User) -> Result<(), StoreError> {
+        let mut db = self.lock();
+        if db.users.contains_key(&user.name) {
+            return Err(StoreError::DuplicateUser(user.name.clone()));
+        }
+        if db.users.values().any(|u| u.token_hash == user.token_hash) {
+            return Err(StoreError::Invalid("that token is in use".into()));
+        }
+        db.users.insert(user.name.clone(), user.clone());
+        db.record(ChangeKind::AccessChanged);
+        self.publish(db);
+        Ok(())
+    }
+
+    async fn delete_user(&self, name: &str) -> Result<bool, StoreError> {
+        let mut db = self.lock();
+        if db.users.remove(name).is_none() {
+            return Ok(false);
+        }
+        db.rules
+            .retain(|r| r.values.first().map(String::as_str) != Some(name));
+        db.record(ChangeKind::AccessChanged);
+        self.publish(db);
+        Ok(true)
+    }
+
+    async fn list_users(&self) -> Result<Vec<User>, StoreError> {
+        Ok(self.lock().users.values().cloned().collect())
+    }
+
+    async fn user_by_token_hash(&self, token_hash: &str) -> Result<Option<User>, StoreError> {
+        Ok(self
+            .lock()
+            .users
+            .values()
+            .find(|u| u.token_hash == token_hash)
+            .cloned())
+    }
+
+    async fn policy_rules(&self) -> Result<Vec<PolicyRule>, StoreError> {
+        Ok(self.lock().rules.iter().cloned().collect())
+    }
+
+    async fn add_policy_rule(&self, rule: &PolicyRule) -> Result<bool, StoreError> {
+        rule.check()?;
+        let mut db = self.lock();
+        if !db.rules.insert(rule.clone()) {
+            return Ok(false);
+        }
+        db.record(ChangeKind::AccessChanged);
+        self.publish(db);
+        Ok(true)
+    }
+
+    async fn remove_policy_rule(&self, rule: &PolicyRule) -> Result<bool, StoreError> {
+        let mut db = self.lock();
+        if !db.rules.remove(rule) {
+            return Ok(false);
+        }
+        db.record(ChangeKind::AccessChanged);
+        self.publish(db);
+        Ok(true)
     }
 }
 

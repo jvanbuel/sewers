@@ -1,0 +1,134 @@
+//! Conformance cases for users and access policy rules.
+
+use crate::store::{ChangeKind, MetadataStore, PolicyRule, StoreError, User, token_hash};
+
+use super::{all_changes, kinds};
+
+/// Runs every access case, each against a fresh store from `fresh`.
+pub async fn run_all<S, F, Fut>(mut fresh: F)
+where
+    S: MetadataStore,
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = S>,
+{
+    creates_and_finds_users(fresh().await).await;
+    deleting_a_user_removes_their_rules(fresh().await).await;
+    adds_and_removes_policy_rules(fresh().await).await;
+}
+
+fn user(name: &str, token: &str) -> User {
+    User {
+        name: name.into(),
+        token_hash: token_hash(token),
+        created_at: chrono::Utc::now(),
+    }
+}
+
+fn rule(ptype: &str, values: &[&str]) -> PolicyRule {
+    PolicyRule {
+        ptype: ptype.into(),
+        values: values.iter().map(|v| (*v).to_owned()).collect(),
+    }
+}
+
+async fn creates_and_finds_users(store: impl MetadataStore) {
+    let head = store.change_head().await.unwrap();
+    store.create_user(&user("bob", "t-bob")).await.unwrap();
+    store.create_user(&user("alice", "t-alice")).await.unwrap();
+    let found = store
+        .user_by_token_hash(&token_hash("t-alice"))
+        .await
+        .unwrap()
+        .expect("alice");
+    assert_eq!(found.name, "alice");
+    assert_eq!(found.token_hash, token_hash("t-alice"));
+    assert_eq!(
+        store.user_by_token_hash(&token_hash("nope")).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .list_users()
+            .await
+            .unwrap()
+            .iter()
+            .map(|u| u.name.as_str())
+            .collect::<Vec<_>>(),
+        ["alice", "bob"]
+    );
+    // Names and tokens are unique.
+    assert!(matches!(
+        store.create_user(&user("alice", "t-other")).await,
+        Err(StoreError::DuplicateUser(ref n)) if n == "alice"
+    ));
+    assert!(matches!(
+        store.create_user(&user("carol", "t-alice")).await,
+        Err(StoreError::Invalid(_))
+    ));
+    assert_eq!(store.list_users().await.unwrap().len(), 2);
+    assert_eq!(
+        kinds(&all_changes(&store, head.as_ref()).await),
+        [ChangeKind::AccessChanged, ChangeKind::AccessChanged]
+    );
+}
+
+async fn deleting_a_user_removes_their_rules(store: impl MetadataStore) {
+    store.create_user(&user("alice", "t-alice")).await.unwrap();
+    store.create_user(&user("bob", "t-bob")).await.unwrap();
+    for r in [
+        rule("g", &["alice", "operator"]),
+        rule("p", &["alice", "dag/etl", "trigger"]),
+        rule("g", &["bob", "viewer"]),
+    ] {
+        assert!(store.add_policy_rule(&r).await.unwrap());
+    }
+    assert!(store.delete_user("alice").await.unwrap());
+    assert!(!store.delete_user("alice").await.unwrap());
+    assert_eq!(
+        store
+            .user_by_token_hash(&token_hash("t-alice"))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store.policy_rules().await.unwrap(),
+        [rule("g", &["bob", "viewer"])]
+    );
+}
+
+async fn adds_and_removes_policy_rules(store: impl MetadataStore) {
+    let head = store.change_head().await.unwrap();
+    let team = rule("p", &["team-a", "dag/team_a_*", "trigger"]);
+    let member = rule("g", &["alice", "team-a"]);
+    assert!(store.add_policy_rule(&team).await.unwrap());
+    assert!(store.add_policy_rule(&member).await.unwrap());
+    // Adding it again changes nothing.
+    assert!(!store.add_policy_rule(&team).await.unwrap());
+    // Sorted by type, then values.
+    assert_eq!(
+        store.policy_rules().await.unwrap(),
+        [member.clone(), team.clone()]
+    );
+    assert!(store.remove_policy_rule(&team).await.unwrap());
+    assert!(!store.remove_policy_rule(&team).await.unwrap());
+    assert_eq!(store.policy_rules().await.unwrap(), [member]);
+    // Only actual changes are recorded.
+    assert_eq!(
+        kinds(&all_changes(&store, head.as_ref()).await),
+        [
+            ChangeKind::AccessChanged,
+            ChangeKind::AccessChanged,
+            ChangeKind::AccessChanged
+        ]
+    );
+    // Rules need a type and values.
+    assert!(matches!(
+        store.add_policy_rule(&rule("x", &["a"])).await,
+        Err(StoreError::Invalid(_))
+    ));
+    assert!(matches!(
+        store.add_policy_rule(&rule("p", &[])).await,
+        Err(StoreError::Invalid(_))
+    ));
+}

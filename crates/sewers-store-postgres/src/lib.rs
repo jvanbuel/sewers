@@ -16,8 +16,8 @@ use serde::de::DeserializeOwned;
 use sewers_core::{
     AssetDef, AssetRecord, Change, ChangeCursor, ChangeKind, CommandRecord, ConsumedInput,
     DagRecord, DagSpec, Fence, Lease, Materialization, MaterializationQuery, MetadataStore,
-    NewMaterialization, NewRun, PartitionsDef, Producer, RunCommand, RunPage, RunQuery, RunRecord,
-    RunState, RunTrigger, StoreError, TaskInstance, TaskProducer, TaskState,
+    NewMaterialization, NewRun, PartitionsDef, PolicyRule, Producer, RunCommand, RunPage, RunQuery,
+    RunRecord, RunState, RunTrigger, StoreError, TaskInstance, TaskProducer, TaskState, User,
     check_materializations, dag_outputs,
 };
 use sqlx::postgres::{PgPoolOptions, PgRow};
@@ -1378,6 +1378,155 @@ impl MetadataStore for PgStore {
         record(&mut tx, &[change]).await?;
         tx.commit().await.map_err(backend)?;
         Ok(m)
+    }
+
+    async fn create_user(&self, user: &User) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await.map_err(backend)?;
+        let taken: Option<(String,)> =
+            sqlx::query_as("SELECT name FROM users WHERE name = $1 OR token_hash = $2 LIMIT 1")
+                .bind(&user.name)
+                .bind(&user.token_hash)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(backend)?;
+        if let Some((name,)) = taken {
+            return Err(if name == user.name {
+                StoreError::DuplicateUser(name)
+            } else {
+                StoreError::Invalid("that token is in use".into())
+            });
+        }
+        let inserted = sqlx::query(
+            "INSERT INTO users (name, token_hash, created_at) VALUES ($1, $2, $3)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(&user.name)
+        .bind(&user.token_hash)
+        .bind(micros(user.created_at))
+        .execute(&mut *tx)
+        .await
+        .map_err(backend)?;
+        if inserted.rows_affected() == 0 {
+            // Created concurrently between the check and the insert.
+            return Err(StoreError::DuplicateUser(user.name.clone()));
+        }
+        record(&mut tx, &[ChangeKind::AccessChanged]).await?;
+        tx.commit().await.map_err(backend)
+    }
+
+    async fn delete_user(&self, name: &str) -> Result<bool, StoreError> {
+        let mut tx = self.pool.begin().await.map_err(backend)?;
+        let deleted = sqlx::query("DELETE FROM users WHERE name = $1")
+            .bind(name)
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
+        if deleted.rows_affected() == 0 {
+            return Ok(false);
+        }
+        sqlx::query("DELETE FROM policy_rules WHERE v0 = $1")
+            .bind(name)
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
+        record(&mut tx, &[ChangeKind::AccessChanged]).await?;
+        tx.commit().await.map_err(backend)?;
+        Ok(true)
+    }
+
+    async fn list_users(&self) -> Result<Vec<User>, StoreError> {
+        let rows: Vec<(String, String, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT name, token_hash, created_at FROM users ORDER BY name COLLATE \"C\"",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(backend)?;
+        Ok(rows
+            .into_iter()
+            .map(|(name, token_hash, created_at)| User {
+                name,
+                token_hash,
+                created_at,
+            })
+            .collect())
+    }
+
+    async fn user_by_token_hash(&self, token_hash: &str) -> Result<Option<User>, StoreError> {
+        let row: Option<(String, String, DateTime<Utc>)> =
+            sqlx::query_as("SELECT name, token_hash, created_at FROM users WHERE token_hash = $1")
+                .bind(token_hash)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(backend)?;
+        Ok(row.map(|(name, token_hash, created_at)| User {
+            name,
+            token_hash,
+            created_at,
+        }))
+    }
+
+    async fn policy_rules(&self) -> Result<Vec<PolicyRule>, StoreError> {
+        let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+            "SELECT ptype, v0, v1, v2 FROM policy_rules
+             ORDER BY ptype COLLATE \"C\", v0 COLLATE \"C\", v1 COLLATE \"C\", v2 COLLATE \"C\"",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(backend)?;
+        Ok(rows
+            .into_iter()
+            .map(|(ptype, v0, v1, v2)| {
+                let mut values = vec![v0, v1];
+                if ptype != "g" {
+                    values.push(v2);
+                }
+                PolicyRule { ptype, values }
+            })
+            .collect())
+    }
+
+    async fn add_policy_rule(&self, rule: &PolicyRule) -> Result<bool, StoreError> {
+        rule.check()?;
+        let mut tx = self.pool.begin().await.map_err(backend)?;
+        let v = |i: usize| rule.values.get(i).map(String::as_str).unwrap_or("");
+        let inserted = sqlx::query(
+            "INSERT INTO policy_rules (ptype, v0, v1, v2) VALUES ($1, $2, $3, $4)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(&rule.ptype)
+        .bind(v(0))
+        .bind(v(1))
+        .bind(v(2))
+        .execute(&mut *tx)
+        .await
+        .map_err(backend)?;
+        if inserted.rows_affected() == 0 {
+            return Ok(false);
+        }
+        record(&mut tx, &[ChangeKind::AccessChanged]).await?;
+        tx.commit().await.map_err(backend)?;
+        Ok(true)
+    }
+
+    async fn remove_policy_rule(&self, rule: &PolicyRule) -> Result<bool, StoreError> {
+        let mut tx = self.pool.begin().await.map_err(backend)?;
+        let v = |i: usize| rule.values.get(i).map(String::as_str).unwrap_or("");
+        let deleted = sqlx::query(
+            "DELETE FROM policy_rules WHERE ptype = $1 AND v0 = $2 AND v1 = $3 AND v2 = $4",
+        )
+        .bind(&rule.ptype)
+        .bind(v(0))
+        .bind(v(1))
+        .bind(v(2))
+        .execute(&mut *tx)
+        .await
+        .map_err(backend)?;
+        if deleted.rows_affected() == 0 {
+            return Ok(false);
+        }
+        record(&mut tx, &[ChangeKind::AccessChanged]).await?;
+        tx.commit().await.map_err(backend)?;
+        Ok(true)
     }
 
     async fn list_dags(&self) -> Result<Vec<DagRecord>, StoreError> {

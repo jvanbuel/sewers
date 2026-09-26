@@ -11,6 +11,7 @@
 //! Each case gets a fresh, empty store from the (async) factory and panics on
 //! violation.
 
+pub mod access;
 pub mod assets;
 pub mod logs;
 
@@ -72,6 +73,7 @@ where
     queues_commands_for_active_runs(fresh().await).await;
     acknowledging_commands_needs_the_lease(fresh().await).await;
     assets::run_all(&mut fresh).await;
+    access::run_all(&mut fresh).await;
 }
 
 /// A two-task DAG (`a` -> `b`) of `empty` tasks named `name`.

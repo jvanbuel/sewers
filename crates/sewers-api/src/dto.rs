@@ -881,6 +881,9 @@ pub struct PoolInfo {
     pub running: u32,
     /// Tasks waiting for a slot.
     pub waiting: u32,
+    /// Its circuit breaker, if it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breaker: Option<BreakerInfo>,
 }
 
 impl From<sewers_core::PoolStatus> for PoolInfo {
@@ -891,6 +894,101 @@ impl From<sewers_core::PoolStatus> for PoolInfo {
             description: p.pool.description,
             running: p.running,
             waiting: p.waiting,
+            breaker: p.pool.breaker.map(|settings| BreakerInfo {
+                settings: settings.into(),
+                state: p.breaker.into(),
+            }),
+        }
+    }
+}
+
+/// A pool's circuit breaker. It trips after `failures` failures pointing
+/// at what the pool guards (each external error, and timeouts once per
+/// DAG) within `window_secs`; then the pool hands out no slots for
+/// `cooldown_secs`, after which one probe (the waiting task that usually
+/// finishes soonest) has `probe_timeout_secs` to succeed and close it.
+/// A failed probe opens it again for twice as long (up to an hour).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema)]
+pub struct BreakerConfig {
+    pub failures: u32,
+    pub window_secs: u64,
+    pub cooldown_secs: u64,
+    pub probe_timeout_secs: u64,
+}
+
+impl From<sewers_core::BreakerSettings> for BreakerConfig {
+    fn from(b: sewers_core::BreakerSettings) -> Self {
+        Self {
+            failures: b.failures,
+            window_secs: b.window_secs,
+            cooldown_secs: b.cooldown_secs,
+            probe_timeout_secs: b.probe_timeout_secs,
+        }
+    }
+}
+
+impl From<BreakerConfig> for sewers_core::BreakerSettings {
+    fn from(b: BreakerConfig) -> Self {
+        Self {
+            failures: b.failures,
+            window_secs: b.window_secs,
+            cooldown_secs: b.cooldown_secs,
+            probe_timeout_secs: b.probe_timeout_secs,
+        }
+    }
+}
+
+/// A breaker's settings and where it is.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct BreakerInfo {
+    #[serde(flatten)]
+    pub settings: BreakerConfig,
+    pub state: BreakerStatus,
+}
+
+/// Where a breaker is.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum BreakerStatus {
+    /// Slots are handed out as usual.
+    Closed,
+    /// No slots until `until`.
+    Open {
+        until: DateTime<Utc>,
+        cooldown_secs: u64,
+    },
+    /// Only the probe gets a slot; it must succeed by `deadline`.
+    HalfOpen {
+        probe_run: String,
+        probe_task: String,
+        deadline: DateTime<Utc>,
+        cooldown_secs: u64,
+    },
+}
+
+impl From<sewers_core::BreakerState> for BreakerStatus {
+    fn from(s: sewers_core::BreakerState) -> Self {
+        use sewers_core::BreakerState as S;
+        match s {
+            S::Closed => Self::Closed,
+            S::Open {
+                until,
+                cooldown_secs,
+            } => Self::Open {
+                until,
+                cooldown_secs,
+            },
+            S::HalfOpen {
+                probe_run,
+                probe_task,
+                deadline,
+                cooldown_secs,
+            } => Self::HalfOpen {
+                probe_run,
+                probe_task,
+                deadline,
+                cooldown_secs,
+            },
         }
     }
 }
@@ -907,4 +1005,7 @@ pub struct PoolSettings {
     pub slots: u32,
     #[serde(default)]
     pub description: Option<String>,
+    /// A circuit breaker; leaving it out removes the pool's.
+    #[serde(default)]
+    pub breaker: Option<BreakerConfig>,
 }

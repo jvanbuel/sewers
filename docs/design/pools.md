@@ -43,6 +43,48 @@ first).
 - **Unknown pools fail the task** rather than wait forever for a pool
   nobody may create.
 
+## Circuit breakers
+
+Retries with backoff and jitter spread a failing dependency's load out,
+but every task still spends its attempts on it, and a long outage turns
+into a wall of failed runs. A pool's breaker stops asking instead.
+
+- **What counts.** Only failures of tasks *holding a slot* of the pool,
+  and only those that point at what the pool guards: `external` errors,
+  and `timeout`s counted once per DAG within the window. A user error or
+  a bug says nothing about the warehouse; one DAG timing out may just be
+  one slow DAG, but two DAGs timing out together point at what they
+  share.
+- **Open means waiting, not failing.** Tasks stay queued in line, so
+  nothing is lost and nobody has to re-run anything when it recovers.
+- **Which task probes.** After the cooldown the breaker picks one
+  waiting task (of a live scheduler) as the probe: the one expected to
+  finish soonest, by the median duration of its recent successful
+  attempts (read once per run, from the DAG's last 20 runs). A quick probe
+  answers "is it back?" sooner and costs the least if it isn't. Unknown
+  durations go last; ties go by priority, then place in line. Only the
+  probe gets a slot while half-open.
+- **A timeout on the probe.** A probe that neither succeeds nor fails by
+  `probe_timeout_secs` counts as failed; its late success is ignored. A
+  failed probe reopens the breaker for twice as long, up to an hour (or
+  the configured cooldown, if longer). A probe that fails by its own
+  fault (a user error), is cancelled, or whose run ends proves nothing:
+  another is chosen at once.
+- **Where it lives.** The state machine is `sewers_core::breaker`, pure
+  and shared; each store keeps a breaker record per pool and updates it
+  in the same transaction as the slots (Postgres under the pool row's
+  lock; commits that end an attempt lock the pools whose slots they
+  release, in name order, after the run row, like claims). Time-based
+  transitions (cooldown over, probe too slow) happen lazily, on the next
+  claim; a run waiting on an open or half-open breaker sets a timer for
+  its `until` or `deadline`, since nothing in the change feed marks
+  them.
+
+What it doesn't do: count failures of tasks outside the pool (a
+dependency used without a pool can't trip anything), look at success
+rates (a trickle of failures among many successes still trips it within
+the window), or share one breaker across pools guarding the same thing.
+
 ## Costs, and what could be done instead
 
 - **Starvation.** Strict priority means low-priority work waits as long as
@@ -64,5 +106,9 @@ first).
 `conformance/pools.rs` (every store), `racing_claims_never_overfill_a_pool`
 (Postgres), `sewers-scheduler/tests/pools.rs` (limits across runs, wake-up
 latency, priority ahead of a backlog, first come first served, closed and
-unknown pools), `pools_are_read_by_everyone_and_managed_by_admins` (API),
-`pools_are_managed_from_the_cli_and_limit_runs` (CLI).
+unknown pools, breakers waiting out their cooldown and choosing the
+quickest probe), `pools_are_read_by_everyone_and_managed_by_admins` and
+`pool_breakers_are_set_and_shown` (API),
+`pools_are_managed_from_the_cli_and_limit_runs` and
+`pool_breakers_are_set_and_shown_from_the_cli` (CLI); the breaker's
+state machine has unit tests in `sewers-core/src/breaker.rs`.

@@ -13,12 +13,14 @@ use std::sync::{Arc, OnceLock};
 use chrono::{DateTime, SubsecRound, Utc};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use sewers_core::breaker;
 use sewers_core::{
-    AssetDef, AssetRecord, Change, ChangeCursor, ChangeKind, CommandRecord, ConsumedInput,
-    DagRecord, DagSpec, Fence, Lease, Materialization, MaterializationQuery, MetadataStore,
-    NewMaterialization, NewRun, PartitionsDef, PolicyRule, Pool, PoolStatus, Producer, RunCommand,
-    RunPage, RunQuery, RunRecord, RunState, RunTrigger, SlotGrant, SlotRequest, StoreError,
-    TaskInstance, TaskProducer, TaskState, User, check_materializations, dag_outputs,
+    AssetDef, AssetRecord, Breaker, BreakerSettings, BreakerState, Change, ChangeCursor,
+    ChangeKind, CommandRecord, ConsumedInput, DagRecord, DagSpec, Fence, Lease, Materialization,
+    MaterializationQuery, MetadataStore, NewMaterialization, NewRun, PartitionsDef, PolicyRule,
+    Pool, PoolStatus, Producer, RunCommand, RunPage, RunQuery, RunRecord, RunState, RunTrigger,
+    SlotGrant, SlotRequest, StoreError, TaskInstance, TaskProducer, TaskState, User,
+    check_materializations, dag_outputs,
 };
 use sqlx::postgres::{PgPoolOptions, PgRow};
 use sqlx::types::Json;
@@ -216,17 +218,18 @@ async fn release_tasks(
         .filter(|(_, ti)| ti.state != TaskState::Queued)
         .map(|(_, ti)| ti.task_id.as_str())
         .collect();
-    let mut pools: Vec<String> = sqlx::query_scalar(
-        "DELETE FROM pool_slots WHERE run_id = $1 AND task_id = ANY($2) RETURNING pool",
+    let mut released: Vec<(String, String)> = sqlx::query_as(
+        "DELETE FROM pool_slots WHERE run_id = $1 AND task_id = ANY($2) RETURNING task_id, pool",
     )
     .bind(run_id)
     .bind(&not_running)
     .fetch_all(&mut *tx)
     .await
     .map_err(backend)?;
-    pools.extend(
-        sqlx::query_scalar::<_, String>(
-            "DELETE FROM pool_waiters WHERE run_id = $1 AND task_id = ANY($2) RETURNING pool",
+    released.extend(
+        sqlx::query_as::<_, (String, String)>(
+            "DELETE FROM pool_waiters WHERE run_id = $1 AND task_id = ANY($2)
+             RETURNING task_id, pool",
         )
         .bind(run_id)
         .bind(&not_queued)
@@ -234,7 +237,132 @@ async fn release_tasks(
         .await
         .map_err(backend)?,
     );
-    Ok(pool_changes(pools))
+    if !released.is_empty() {
+        let tasks: Vec<&str> = released.iter().map(|(t, _)| t.as_str()).collect();
+        release_probes(tx, run_id, Some(&tasks)).await?;
+    }
+    Ok(pool_changes(released.into_iter().map(|(_, p)| p).collect()))
+}
+
+/// Tells breakers probing with a task of `run_id` that gave up its slot
+/// or place in line (`tasks`, or all of the run's) to choose another probe.
+async fn release_probes(
+    tx: &mut sqlx::PgConnection,
+    run_id: &str,
+    tasks: Option<&[&str]>,
+) -> Result<(), StoreError> {
+    let probing: Vec<(String, String)> = sqlx::query_as(
+        "SELECT name, breaker_state->'state'->>'probe_task' FROM pools
+         WHERE breaker_state->'state'->>'probe_run' = $1 ORDER BY name FOR UPDATE",
+    )
+    .bind(run_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(backend)?;
+    let now = Utc::now();
+    for (pool, task) in probing {
+        if tasks.is_none_or(|t| t.contains(&task.as_str())) {
+            update_breaker(tx, &pool, |_, b| b.on_release(run_id, &task, now)).await?;
+        }
+    }
+    Ok(())
+}
+
+/// The breaker of `pool`, if it has one: its settings and state.
+async fn load_breaker(
+    tx: &mut sqlx::PgConnection,
+    pool: &str,
+) -> Result<Option<(BreakerSettings, Breaker)>, StoreError> {
+    type Row = (Option<Json<BreakerSettings>>, Option<Json<Breaker>>);
+    let row: Option<Row> =
+        sqlx::query_as("SELECT breaker, breaker_state FROM pools WHERE name = $1")
+            .bind(pool)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(backend)?;
+    Ok(match row {
+        Some((Some(Json(settings)), state)) => {
+            Some((settings, state.map(|Json(b)| b).unwrap_or_default()))
+        }
+        _ => None,
+    })
+}
+
+/// Applies `f` to `pool`'s breaker, if it has one, and saves it; the
+/// caller holds the pool row's lock. Returns what `f` does: whether the
+/// breaker's state changed.
+async fn update_breaker(
+    tx: &mut sqlx::PgConnection,
+    pool: &str,
+    f: impl FnOnce(&BreakerSettings, &mut Breaker) -> bool,
+) -> Result<bool, StoreError> {
+    let Some((settings, mut breaker)) = load_breaker(tx, pool).await? else {
+        return Ok(false);
+    };
+    let before = breaker.clone();
+    let changed = f(&settings, &mut breaker);
+    if breaker != before {
+        sqlx::query("UPDATE pools SET breaker_state = $2 WHERE name = $1")
+            .bind(pool)
+            .bind(Json(&breaker))
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
+    }
+    Ok(changed)
+}
+
+/// Tells the breakers of the pools that tasks finishing an attempt hold
+/// slots of how it went. Returns a [`ChangeKind::PoolChanged`] per breaker
+/// that changed state.
+async fn attempts_ended(
+    tx: &mut sqlx::PgConnection,
+    run_id: &str,
+    dag: &str,
+    writes: &[(TaskState, TaskInstance)],
+) -> Result<Vec<ChangeKind>, StoreError> {
+    let ended: Vec<&str> = writes
+        .iter()
+        .filter(|(expected, ti)| {
+            *expected == TaskState::Running
+                && matches!(
+                    ti.state,
+                    TaskState::Success | TaskState::UpForRetry | TaskState::Failed
+                )
+        })
+        .map(|(_, ti)| ti.task_id.as_str())
+        .collect();
+    if ended.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Only pools with a breaker, locked in name order like claims do.
+    let held: Vec<(String, String)> = sqlx::query_as(
+        "SELECT s.task_id, p.name FROM pool_slots s JOIN pools p ON p.name = s.pool
+         WHERE s.run_id = $1 AND s.task_id = ANY($2) AND p.breaker IS NOT NULL
+         ORDER BY p.name FOR UPDATE OF p",
+    )
+    .bind(run_id)
+    .bind(&ended)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(backend)?;
+    let now = Utc::now();
+    let mut changed = Vec::new();
+    for (task, pool) in held {
+        let Some((_, ti)) = writes.iter().find(|(_, ti)| ti.task_id == task) else {
+            continue;
+        };
+        let did = update_breaker(tx, &pool, |settings, b| match (ti.state, ti.failure) {
+            (TaskState::Success, _) => b.on_success(settings, run_id, &task, now),
+            (_, Some(kind)) => b.on_failure(settings, run_id, &task, dag, kind, now),
+            _ => false,
+        })
+        .await?;
+        if did {
+            changed.push(pool);
+        }
+    }
+    Ok(pool_changes(changed))
 }
 
 /// Releases every slot and place in line of a finished run.
@@ -257,6 +385,7 @@ async fn release_run(
         .await
         .map_err(backend)?,
     );
+    release_probes(tx, run_id, None).await?;
     Ok(pool_changes(pools))
 }
 
@@ -755,6 +884,7 @@ impl MetadataStore for PgStore {
                 try_number: ti.try_number,
             })
             .collect();
+        changes.extend(attempts_ended(&mut tx, run_id, &dag, &writes).await?);
         changes.extend(release_tasks(&mut tx, run_id, &writes).await?);
         if !materialized.is_empty() {
             let assets: Vec<&str> = materialized.iter().map(|m| m.asset.as_str()).collect();
@@ -1481,12 +1611,14 @@ impl MetadataStore for PgStore {
             .map_err(|_| StoreError::Invalid(format!("{} slots is too many", pool.slots)))?;
         let mut tx = self.pool.begin().await.map_err(backend)?;
         sqlx::query(
-            "INSERT INTO pools (name, slots, description) VALUES ($1, $2, $3)
-             ON CONFLICT (name) DO UPDATE SET slots = $2, description = $3",
+            "INSERT INTO pools (name, slots, description, breaker) VALUES ($1, $2, $3, $4)
+             ON CONFLICT (name) DO UPDATE SET slots = $2, description = $3, breaker = $4,
+                 breaker_state = CASE WHEN $4 IS NULL THEN NULL ELSE pools.breaker_state END",
         )
         .bind(&pool.name)
         .bind(slots)
         .bind(&pool.description)
+        .bind(pool.breaker.map(Json))
         .execute(&mut *tx)
         .await
         .map_err(backend)?;
@@ -1521,8 +1653,17 @@ impl MetadataStore for PgStore {
     }
 
     async fn pools(&self) -> Result<Vec<PoolStatus>, StoreError> {
-        let rows: Vec<(String, i32, Option<String>, i64, i64)> = sqlx::query_as(
-            "SELECT p.name, p.slots, p.description,
+        type Row = (
+            String,
+            i32,
+            Option<String>,
+            Option<Json<BreakerSettings>>,
+            Option<Json<Breaker>>,
+            i64,
+            i64,
+        );
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT p.name, p.slots, p.description, p.breaker, p.breaker_state,
                     (SELECT count(*) FROM pool_slots s WHERE s.pool = p.name),
                     (SELECT count(*) FROM pool_waiters w JOIN runs r ON r.run_id = w.run_id
                      WHERE w.pool = p.name AND r.lease_owner IS NOT NULL
@@ -1533,19 +1674,23 @@ impl MetadataStore for PgStore {
         .await
         .map_err(backend)?;
         rows.into_iter()
-            .map(|(name, slots, description, running, waiting)| {
-                let count =
-                    |n: i64| u32::try_from(n).map_err(|e| StoreError::Corrupt(e.to_string()));
-                Ok(PoolStatus {
-                    pool: Pool {
-                        name,
-                        slots: slots_from_db(slots)?,
-                        description,
-                    },
-                    running: count(running)?,
-                    waiting: count(waiting)?,
-                })
-            })
+            .map(
+                |(name, slots, description, settings, state, running, waiting)| {
+                    let count =
+                        |n: i64| u32::try_from(n).map_err(|e| StoreError::Corrupt(e.to_string()));
+                    Ok(PoolStatus {
+                        pool: Pool {
+                            name,
+                            slots: slots_from_db(slots)?,
+                            description,
+                            breaker: settings.map(|Json(s)| s),
+                        },
+                        running: count(running)?,
+                        breaker: state.map(|Json(b)| b.state).unwrap_or_default(),
+                        waiting: count(waiting)?,
+                    })
+                },
+            )
             .collect()
     }
 
@@ -1637,10 +1782,11 @@ impl MetadataStore for PgStore {
             }
             // A task that asked before keeps its place in line.
             sqlx::query(
-                "INSERT INTO pool_waiters (run_id, task_id, pool, priority)
-                 VALUES ($1, $2, $3, $4)
+                "INSERT INTO pool_waiters (run_id, task_id, pool, priority, expected_secs)
+                 VALUES ($1, $2, $3, $4, $5)
                  ON CONFLICT (run_id, task_id) DO UPDATE
                  SET priority = EXCLUDED.priority, pool = EXCLUDED.pool,
+                     expected_secs = EXCLUDED.expected_secs,
                      seq = CASE WHEN pool_waiters.pool = EXCLUDED.pool
                                 THEN pool_waiters.seq ELSE EXCLUDED.seq END",
             )
@@ -1648,13 +1794,57 @@ impl MetadataStore for PgStore {
             .bind(&r.task_id)
             .bind(&r.pool)
             .bind(r.priority)
+            .bind(
+                r.expected_secs
+                    .map(|s| i64::try_from(s).unwrap_or(i64::MAX)),
+            )
             .execute(&mut *tx)
             .await
             .map_err(backend)?;
             grants.insert(r.task_id.clone(), SlotGrant::Waiting);
             asked.insert(r.pool.clone());
         }
+        let now = Utc::now();
+        let mut changes = Vec::new();
         for pool in asked {
+            // The breaker (the pool row is locked): time may have ended
+            // its cooldown or its probe's chance.
+            let mut admitted: Option<Breaker> = None;
+            if let Some((settings, mut b)) = load_breaker(&mut tx, &pool).await? {
+                let before = b.clone();
+                b.tick(&settings, now);
+                if b.wants_probe(now) {
+                    let line: Vec<(String, String, Option<i64>, i32, i64)> = sqlx::query_as(
+                        "SELECT w.run_id, w.task_id, w.expected_secs, w.priority, w.seq
+                         FROM pool_waiters w JOIN runs r ON r.run_id = w.run_id
+                         WHERE w.pool = $1
+                           AND (w.run_id = $2
+                                OR (r.lease_owner IS NOT NULL AND r.lease_expires_at > now()))",
+                    )
+                    .bind(&pool)
+                    .bind(run_id)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(backend)?;
+                    if let Some((run, task, ..)) = line.iter().min_by_key(|(_, _, e, p, seq)| {
+                        breaker::probe_order(e.map(|e| e.max(0) as u64), *p, *seq as u64)
+                    }) {
+                        b.start_probe(&settings, run, task, now);
+                    }
+                }
+                if b != before {
+                    sqlx::query("UPDATE pools SET breaker_state = $2 WHERE name = $1")
+                        .bind(&pool)
+                        .bind(Json(&b))
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(backend)?;
+                }
+                if b.state != before.state {
+                    changes.push(pool.clone());
+                }
+                admitted = Some(b);
+            }
             let used: i64 = sqlx::query_scalar("SELECT count(*) FROM pool_slots WHERE pool = $1")
                 .bind(&pool)
                 .fetch_one(&mut *tx)
@@ -1678,6 +1868,26 @@ impl MetadataStore for PgStore {
             .fetch_all(&mut *tx)
             .await
             .map_err(backend)?;
+            let first: Vec<(String, String)> = match &admitted {
+                // While the breaker isn't closed, the line doesn't matter:
+                // at most the probe goes.
+                Some(b) if b.state != BreakerState::Closed => {
+                    let BreakerState::HalfOpen {
+                        probe_run,
+                        probe_task,
+                        ..
+                    } = &b.state
+                    else {
+                        continue;
+                    };
+                    if free > 0 && probe_run == run_id {
+                        vec![(probe_run.clone(), probe_task.clone())]
+                    } else {
+                        Vec::new()
+                    }
+                }
+                _ => first,
+            };
             for (run, task) in first {
                 if run == run_id && grants.get(&task) == Some(&SlotGrant::Waiting) {
                     sqlx::query("DELETE FROM pool_waiters WHERE run_id = $1 AND task_id = $2")
@@ -1699,6 +1909,7 @@ impl MetadataStore for PgStore {
                 }
             }
         }
+        record(&mut tx, &pool_changes(changes)).await?;
         tx.commit().await.map_err(backend)?;
         Ok(grants)
     }

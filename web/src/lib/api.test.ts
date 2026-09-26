@@ -128,12 +128,31 @@ describe("api", () => {
     const { fetch, calls } = fakeFetch({
       "GET /api/v1/pools": () => json({ pools: [warehouse] }),
       "PUT /api/v1/pools/warehouse": () => json({ ...warehouse, slots: 6 }),
-      "DELETE /api/v1/pools/warehouse": () => new Response(null, { status: 204 }),
+      "DELETE /api/v1/pools/warehouse": () =>
+        new Response(null, { status: 204 }),
     });
     const api = createApi({ fetch, baseUrl: BASE });
     expect(await api.pools()).toEqual([warehouse]);
-    expect((await api.setPool("warehouse", 6, "the DW")).slots).toBe(6);
-    expect(JSON.parse(calls[1].body!)).toEqual({ slots: 6, description: "the DW" });
+    const breaker = {
+      failures: 5,
+      window_secs: 600,
+      cooldown_secs: 30,
+      probe_timeout_secs: 60,
+    };
+    expect(
+      (
+        await api.setPool("warehouse", {
+          slots: 6,
+          description: "the DW",
+          breaker,
+        })
+      ).slots,
+    ).toBe(6);
+    expect(JSON.parse(calls[1].body!)).toEqual({
+      slots: 6,
+      description: "the DW",
+      breaker,
+    });
     await api.deletePool("warehouse");
     expect(calls[2].method).toBe("DELETE");
   });

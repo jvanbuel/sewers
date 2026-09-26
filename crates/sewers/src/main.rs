@@ -144,6 +144,20 @@ enum PoolCommand {
         slots: u32,
         #[arg(long)]
         description: Option<String>,
+        /// A circuit breaker: stop handing out slots after this many
+        /// failures pointing at what the pool guards (external errors,
+        /// timeouts of different DAGs) within a window, e.g. `5/10m`.
+        /// Setting a pool without it removes its breaker.
+        #[arg(long, value_name = "FAILURES/WINDOW", value_parser = parse_breaker)]
+        breaker: Option<(u32, u64)>,
+        /// How long a tripped breaker waits before letting a probe through
+        /// (doubling each time a probe fails, up to an hour).
+        #[arg(long, requires = "breaker", default_value = "1m", value_parser = parse_secs)]
+        cooldown: u64,
+        /// How long the probe (the waiting task that usually finishes
+        /// soonest) has to succeed.
+        #[arg(long, requires = "breaker", default_value = "10m", value_parser = parse_secs)]
+        probe_timeout: u64,
     },
     /// List pools with their slots in use and tasks waiting.
     List,
@@ -607,15 +621,33 @@ async fn with_store<S: MetadataStore>(
                     name,
                     slots,
                     description,
+                    breaker,
+                    cooldown,
+                    probe_timeout,
                 } => {
+                    let breaker = breaker.map(|(failures, window_secs)| sewers::BreakerSettings {
+                        failures,
+                        window_secs,
+                        cooldown_secs: *cooldown,
+                        probe_timeout_secs: *probe_timeout,
+                    });
                     store
                         .set_pool(&sewers::Pool {
                             name: name.clone(),
                             slots: *slots,
                             description: description.clone(),
+                            breaker,
                         })
                         .await?;
-                    println!("pool {name}: {slots} slots");
+                    let mut line = format!("pool {name}: {slots} slots");
+                    if let Some(b) = breaker {
+                        line += &format!(
+                            ", breaker: {} failures in {}",
+                            b.failures,
+                            show_secs(b.window_secs)
+                        );
+                    }
+                    println!("{line}");
                 }
                 PoolCommand::List => {
                     for p in store.pools().await? {
@@ -623,6 +655,16 @@ async fn with_store<S: MetadataStore>(
                             "{}  {} slots  {} running  {} waiting",
                             p.pool.name, p.pool.slots, p.running, p.waiting
                         );
+                        if let Some(b) = &p.pool.breaker {
+                            line += &format!(
+                                "  breaker {}/{}, cooldown {}, probe timeout {}: {}",
+                                b.failures,
+                                show_secs(b.window_secs),
+                                show_secs(b.cooldown_secs),
+                                show_secs(b.probe_timeout_secs),
+                                show_breaker(&p.breaker),
+                            );
+                        }
                         if let Some(d) = &p.pool.description {
                             line += &format!("  {d}");
                         }
@@ -889,6 +931,70 @@ fn redact(db: &str) -> String {
             format!("{scheme}://{user}:***@{host}{}", &rest[authority_end..])
         }
         _ => db.to_owned(),
+    }
+}
+
+/// Parses a duration like `90`, `30s`, `10m`, `2h` or `1d` into seconds.
+fn parse_secs(s: &str) -> Result<u64, String> {
+    let (digits, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
+    let n: u64 = digits
+        .parse()
+        .map_err(|_| format!("`{s}` is not a duration like 30s, 10m or 2h"))?;
+    let scale = match unit {
+        "" | "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86400,
+        _ => return Err(format!("`{s}` is not a duration like 30s, 10m or 2h")),
+    };
+    n.checked_mul(scale)
+        .ok_or_else(|| format!("`{s}` is too long"))
+}
+
+/// Parses `FAILURES/WINDOW`, e.g. `5/10m`.
+fn parse_breaker(s: &str) -> Result<(u32, u64), String> {
+    let (failures, window) = s
+        .split_once('/')
+        .ok_or_else(|| format!("`{s}` is not FAILURES/WINDOW, like 5/10m"))?;
+    let failures: u32 = failures
+        .parse()
+        .map_err(|_| format!("`{failures}` is not a number of failures"))?;
+    if failures == 0 {
+        return Err("a breaker needs at least 1 failure to trip".into());
+    }
+    let window = parse_secs(window)?;
+    if window == 0 {
+        return Err("a breaker's window can't be empty".into());
+    }
+    Ok((failures, window))
+}
+
+/// Seconds in the largest unit that divides them: `600` is `10m`.
+fn show_secs(secs: u64) -> String {
+    match secs {
+        0 => "0s".into(),
+        s if s % 86400 == 0 => format!("{}d", s / 86400),
+        s if s % 3600 == 0 => format!("{}h", s / 3600),
+        s if s % 60 == 0 => format!("{}m", s / 60),
+        s => format!("{s}s"),
+    }
+}
+
+fn show_breaker(state: &sewers::BreakerState) -> String {
+    match state {
+        sewers::BreakerState::Closed => "closed".into(),
+        sewers::BreakerState::Open { until, .. } => {
+            format!("open until {}", until.format("%Y-%m-%d %H:%M:%S UTC"))
+        }
+        sewers::BreakerState::HalfOpen {
+            probe_run,
+            probe_task,
+            deadline,
+            ..
+        } => format!(
+            "probing with {probe_task} of {probe_run} (until {})",
+            deadline.format("%Y-%m-%d %H:%M:%S UTC")
+        ),
     }
 }
 

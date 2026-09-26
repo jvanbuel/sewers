@@ -62,10 +62,11 @@ Tests:
   `MemoryStore` with the scripted `FakeRunner` in `tests/common`
   (partitioned runs and backfills in `partitions.rs`, partition schedules
   and catch-up in `partition_schedule.rs`, cron catch-up in
-  `cron_catchup.rs`, pools and priorities in `pools.rs`, asset triggers
+  `cron_catchup.rs`, pools, priorities and breakers in `pools.rs`, asset triggers
   and staleness in
   `asset_triggers.rs`, the daemon's side of them in `asset_daemon.rs`).
-- Pool conformance cases (slots, the waiting line, releases):
+- Pool conformance cases (slots, the waiting line, releases, breakers;
+  the breaker state machine itself is `sewers-core/src/breaker.rs`):
   `crates/sewers-core/src/conformance/pools.rs`; Postgres' concurrent
   claims in `crates/sewers-store-postgres/tests/postgres.rs`.
 - Asset conformance cases (materializations, one producer per asset, run

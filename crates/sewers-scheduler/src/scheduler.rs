@@ -12,10 +12,10 @@ use std::time::Duration;
 
 use chrono::Utc;
 use sewers_core::{
-    AttemptRef, ChangeCursor, ChangeKind, Dag, Failure, FailureKind, Fence, LogStore,
-    MetadataStore, NewMaterialization, NewRun, Partition, Readiness, RunCommand, RunRecord,
-    RunState, RunTrigger, RunnerRegistry, SlotGrant, SlotRequest, StoreError, TaskContext,
-    TaskInstance, TaskOutcome, TaskState, UpstreamCounts,
+    AttemptRef, BreakerState, ChangeCursor, ChangeKind, Dag, Failure, FailureKind, Fence, LogStore,
+    MetadataStore, NewMaterialization, NewRun, Partition, Readiness, RunCommand, RunQuery,
+    RunRecord, RunState, RunTrigger, RunnerRegistry, SlotGrant, SlotRequest, StoreError,
+    TaskContext, TaskInstance, TaskOutcome, TaskState, UpstreamCounts,
 };
 use tokio::sync::mpsc;
 
@@ -491,6 +491,13 @@ struct RunDriver<S> {
     /// The change feed position before the last pool claim: a slot freed
     /// after it wakes the run.
     pool_cursor: Option<ChangeCursor>,
+    /// When a breaker holding back a pool this run waits for next lets a
+    /// task through (its cooldown ends) or gives up on its probe; nothing
+    /// in the change feed marks either.
+    breaker_wake: Option<chrono::DateTime<Utc>>,
+    /// How long each task usually takes, from recent runs of the DAG
+    /// (read once, when the run first asks for a slot).
+    expected_secs: Option<HashMap<String, u64>>,
     /// Tasks marked running in the current pass; dispatched after the commit.
     to_dispatch: Vec<(usize, TaskContext)>,
     unfinished: usize,
@@ -557,6 +564,8 @@ impl<S: MetadataStore> RunDriver<S> {
             ready: VecDeque::new(),
             granted: HashSet::new(),
             pool_cursor: None,
+            breaker_wake: None,
+            expected_secs: None,
             to_dispatch: Vec::new(),
             unfinished,
             running: 0,
@@ -637,6 +646,16 @@ impl<S: MetadataStore> RunDriver<S> {
             // slot freed by any run of any scheduler wakes them.
             let pool_freed =
                 pool_freed(self.sched.store.clone(), self.pool_cursor, waiting.clone());
+            let breaker_wake = self.breaker_wake.filter(|_| !waiting.is_empty());
+            let breaker_timer = async move {
+                match breaker_wake {
+                    Some(at) => {
+                        let left = (at - Utc::now()).to_std().unwrap_or(Duration::ZERO);
+                        tokio::time::sleep(left).await;
+                    }
+                    None => std::future::pending().await,
+                }
+            };
 
             // Sleep until something happens, then take everything that has
             // arrived so one commit covers the whole burst.
@@ -655,6 +674,7 @@ impl<S: MetadataStore> RunDriver<S> {
                     Some(()) => self.apply_commands().await?,
                     None => nudges = None,
                 },
+                () = breaker_timer => self.breaker_wake = None,
                 freed = pool_freed, if !waiting.is_empty() => match freed {
                     Ok(cursor) => self.pool_cursor = cursor,
                     Err(e) => {
@@ -867,6 +887,10 @@ impl<S: MetadataStore> RunDriver<S> {
         if asks.iter().any(|pos| self.dirty.contains_key(pos)) {
             self.flush().await?;
         }
+        if self.expected_secs.is_none() {
+            self.expected_secs = Some(self.expected_durations().await?);
+        }
+        let expected = self.expected_secs.as_ref().expect("read above");
         // Read before claiming, so a slot freed after the claim wakes us.
         self.pool_cursor = self.sched.store.change_head().await?;
         let spec = self.dag.spec();
@@ -876,6 +900,7 @@ impl<S: MetadataStore> RunDriver<S> {
                 task_id: spec.tasks[pos].id.clone(),
                 pool: self.pool_of(pos).expect("only pooled tasks ask").to_owned(),
                 priority: spec.tasks[pos].effective_priority(spec),
+                expected_secs: expected.get(&spec.tasks[pos].id).copied(),
             })
             .collect();
         let grants = self
@@ -905,7 +930,66 @@ impl<S: MetadataStore> RunDriver<S> {
                 Some(SlotGrant::Waiting) | None => {}
             }
         }
+        self.breaker_wake = self.next_breaker_change().await?;
         Ok(())
+    }
+
+    /// When a breaker of a pool this run waits for will next change on its
+    /// own: an open one's cooldown ending, a probe's deadline passing.
+    async fn next_breaker_change(&self) -> Result<Option<chrono::DateTime<Utc>>, SchedulerError> {
+        let waiting = self.waiting_pools();
+        if waiting.is_empty() {
+            return Ok(None);
+        }
+        let pools = self.sched.store.pools().await?;
+        Ok(pools
+            .iter()
+            .filter(|p| waiting.contains(&p.pool.name))
+            .filter_map(|p| match p.breaker {
+                BreakerState::Closed => None,
+                BreakerState::Open { until, .. } => Some(until),
+                BreakerState::HalfOpen { deadline, .. } => Some(deadline),
+            })
+            .min())
+    }
+
+    /// The median duration of each task's recent successful attempts, over
+    /// the DAG's last runs. Tasks without one are left out (their duration
+    /// is unknown).
+    async fn expected_durations(&self) -> Result<HashMap<String, u64>, SchedulerError> {
+        const RECENT_RUNS: usize = 20;
+        let store = &self.sched.store;
+        let page = store
+            .query_runs(RunQuery {
+                dag: Some(self.dag.spec().name.clone()),
+                limit: RECENT_RUNS,
+                ..Default::default()
+            })
+            .await?;
+        let ids: Vec<String> = page.runs.into_iter().map(|r| r.run_id).collect();
+        let mut durations: HashMap<String, Vec<u64>> = HashMap::new();
+        for tasks in store.task_instances_for(&ids).await?.into_values() {
+            for ti in tasks.into_values() {
+                if ti.state != TaskState::Success {
+                    continue;
+                }
+                if let (Some(start), Some(end)) = (ti.started_at, ti.ended_at)
+                    && let Ok(took) = (end - start).to_std()
+                {
+                    durations
+                        .entry(ti.task_id)
+                        .or_default()
+                        .push(took.as_secs());
+                }
+            }
+        }
+        Ok(durations
+            .into_iter()
+            .map(|(task, mut secs)| {
+                secs.sort_unstable();
+                (task, secs[secs.len() / 2])
+            })
+            .collect())
     }
 
     /// Starts queued tasks while concurrency slots are free, skipping

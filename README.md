@@ -456,6 +456,28 @@ Priority is strict: while higher-priority work keeps a pool busy, lower
 priority work waits, however long it has waited (see
 `docs/design/pools.md` for why, and what else could be done).
 
+A pool can also have a **circuit breaker**, for when what it guards is
+down: rather than every task hammering a failing warehouse and burning
+its retries, the pool stops handing out slots and its tasks wait.
+
+```sh
+sewers pool set warehouse 10 --breaker 5/10m --cooldown 1m --probe-timeout 10m
+sewers pool list   # warehouse  10 slots  0 running  14 waiting  breaker 5/10m, cooldown 1m, probe timeout 10m: open until …
+```
+
+It trips after 5 failures within 10 minutes of tasks holding the pool's
+slots that point at what the pool guards: each `external` error counts,
+and `timeout`s once per DAG (one slow DAG shouldn't shut the pool for
+everyone; several timing out together point at what they share). User
+errors and bugs never count. When it trips, running tasks finish and no
+new ones start. After the cooldown one task goes first as a **probe**:
+the waiting task that usually finishes soonest (by the median of its
+recent successful attempts; unknown durations go last), so the answer
+comes quickly. If the probe succeeds within its timeout the breaker
+closes and the line moves on; if it fails, or doesn't finish in time, the
+breaker opens again for twice as long (up to an hour). The pools page
+shows each breaker as flowing, shut, or testing.
+
 ### Task logs
 
 Runners write each attempt's output to

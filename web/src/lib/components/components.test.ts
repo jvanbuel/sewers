@@ -11,6 +11,7 @@ import {
   type DagDetail,
   type DagSummary,
   type Grid,
+  type PoolInfo,
   type Run,
   type TaskRun,
 } from "../api";
@@ -141,10 +142,16 @@ describe("GridView", () => {
       tasks: ["load"],
       runs: [
         {
-          run: { ...run("orders__2026-09-20", "success"), partition: "2026-09-20" },
+          run: {
+            ...run("orders__2026-09-20", "success"),
+            partition: "2026-09-20",
+          },
           tasks: { load: { state: "success", try_number: 1 } },
         },
-        { run: run("etl__1", "success"), tasks: { load: { state: "success", try_number: 1 } } },
+        {
+          run: run("etl__1", "success"),
+          tasks: { load: { state: "success", try_number: 1 } },
+        },
       ],
     };
     render(GridView, { grid: partitioned });
@@ -252,19 +259,57 @@ describe("TaskList, retries", () => {
       selected: null,
       onSelect: vi.fn(),
     });
-    expect(screen.getByText(/retries at 2026-09-26 10:01:30 UTC/)).toBeInTheDocument();
+    expect(
+      screen.getByText(/retries at 2026-09-26 10:01:30 UTC/),
+    ).toBeInTheDocument();
   });
 });
 
 describe("PoolTable", () => {
-  const pools = [
-    { name: "warehouse", slots: 4, running: 4, waiting: 7, description: "the DW" },
+  const config = {
+    failures: 5,
+    window_secs: 600,
+    cooldown_secs: 30,
+    probe_timeout_secs: 3600,
+  };
+  const pools: PoolInfo[] = [
+    {
+      name: "warehouse",
+      slots: 4,
+      running: 4,
+      waiting: 7,
+      description: "the DW",
+      breaker: {
+        ...config,
+        state: {
+          state: "open",
+          until: "2026-09-26T10:01:30Z",
+          cooldown_secs: 60,
+        },
+      },
+    },
     { name: "api", slots: 1, running: 0, waiting: 0 },
+    {
+      name: "gpu",
+      slots: 2,
+      running: 1,
+      waiting: 3,
+      breaker: {
+        ...config,
+        state: {
+          state: "half_open",
+          probe_run: "train__2026",
+          probe_task: "fit",
+          deadline: "2026-09-26T11:00:00Z",
+          cooldown_secs: 30,
+        },
+      },
+    },
   ];
   const actions = () => ({
-    setPool: vi.fn(async (name: string, slots: number) => ({
+    setPool: vi.fn(async (name: string, settings: { slots: number }) => ({
       name,
-      slots,
+      slots: settings.slots,
       running: 0,
       waiting: 0,
     })),
@@ -281,6 +326,18 @@ describe("PoolTable", () => {
     expect(screen.queryByRole("button")).not.toBeInTheDocument();
   });
 
+  it("shows where each breaker is", () => {
+    render(PoolTable, { pools, admin: false, actions: actions() });
+    const warehouse = screen.getByRole("row", { name: /warehouse/ });
+    expect(warehouse).toHaveTextContent("shut until 2026-09-26 10:01:30 UTC");
+    expect(warehouse).toHaveTextContent("trips at 5 failures in 10m");
+    const gpu = screen.getByRole("row", { name: /gpu/ });
+    expect(gpu).toHaveTextContent("testing with fit of train__2026");
+    expect(screen.getByRole("row", { name: /api/ })).toHaveTextContent(
+      "no breaker",
+    );
+  });
+
   it("lets admins resize, create and delete pools", async () => {
     const a = actions();
     const onChange = vi.fn();
@@ -288,13 +345,28 @@ describe("PoolTable", () => {
     await fireEvent.input(screen.getByLabelText("Slots of warehouse"), {
       target: { value: "10" },
     });
-    await fireEvent.click(screen.getByRole("button", { name: "Save warehouse" }));
-    await waitFor(() => expect(a.setPool).toHaveBeenCalledWith("warehouse", 10, "the DW"));
+    await fireEvent.click(
+      screen.getByRole("button", { name: "Save warehouse" }),
+    );
+    // Resizing keeps the pool's description and breaker.
+    await waitFor(() =>
+      expect(a.setPool).toHaveBeenCalledWith("warehouse", {
+        slots: 10,
+        description: "the DW",
+        breaker: config,
+      }),
+    );
 
-    await fireEvent.input(screen.getByLabelText("New pool"), { target: { value: "gpu" } });
-    await fireEvent.input(screen.getByLabelText("Slots"), { target: { value: "2" } });
+    await fireEvent.input(screen.getByLabelText("New pool"), {
+      target: { value: "tmp" },
+    });
+    await fireEvent.input(screen.getByLabelText("Slots"), {
+      target: { value: "2" },
+    });
     await fireEvent.click(screen.getByRole("button", { name: "Create" }));
-    await waitFor(() => expect(a.setPool).toHaveBeenCalledWith("gpu", 2, undefined));
+    await waitFor(() =>
+      expect(a.setPool).toHaveBeenCalledWith("tmp", { slots: 2 }),
+    );
 
     await confirm("Delete api");
     await waitFor(() => expect(a.deletePool).toHaveBeenCalledWith("api"));
@@ -648,7 +720,12 @@ describe("PartitionStrip", () => {
   it("links each partition when told where to", () => {
     render(PartitionStrip, {
       partitions: [
-        { key: "2026-09-01", status: "materialized", materialization: 1, changed: [] },
+        {
+          key: "2026-09-01",
+          status: "materialized",
+          materialization: 1,
+          changed: [],
+        },
       ],
       href: (key: string) => `/runs?partition=${key}`,
     });

@@ -12,6 +12,7 @@
 //! This crate performs no async I/O and does not depend on tokio.
 
 pub mod asset;
+pub mod breaker;
 pub mod dag;
 pub mod logs;
 mod memory;
@@ -27,6 +28,7 @@ pub mod trigger;
 pub mod conformance;
 
 pub use asset::{AssetDef, ConsumedInput, Definition, check_assets, inputs_hash};
+pub use breaker::Breaker;
 pub use dag::{
     AssetSchedule, Dag, DagError, DagSpec, Mapping, RunSpec, ScheduleSpec, TaskDefaults, TaskSpec,
 };
@@ -40,11 +42,11 @@ pub use runner::{
 pub use signal::ChangeSignal;
 pub use state::{RunState, TaskState};
 pub use store::{
-    AssetRecord, BUILT_IN_ROLES, Change, ChangeCursor, ChangeKind, CommandRecord, DagRecord, Fence,
-    Lease, Materialization, MaterializationQuery, MetadataStore, NewMaterialization, NewRun,
-    PolicyRule, Pool, PoolStatus, Producer, RunCommand, RunCursor, RunPage, RunQuery, RunRecord,
-    RunTrigger, SlotGrant, SlotRequest, StoreError, TaskInstance, TaskProducer, User,
-    check_materializations, check_pool_name, check_user_name, dag_hash, dag_outputs, lease_expiry,
-    token_hash,
+    AssetRecord, BUILT_IN_ROLES, BreakerSettings, BreakerState, Change, ChangeCursor, ChangeKind,
+    CommandRecord, DagRecord, Fence, Lease, Materialization, MaterializationQuery, MetadataStore,
+    NewMaterialization, NewRun, PolicyRule, Pool, PoolStatus, Producer, RunCommand, RunCursor,
+    RunPage, RunQuery, RunRecord, RunTrigger, SlotGrant, SlotRequest, StoreError, TaskInstance,
+    TaskProducer, User, check_materializations, check_pool_name, check_user_name, dag_hash,
+    dag_outputs, lease_expiry, token_hash,
 };
 pub use trigger::{Readiness, TriggerRule, UpstreamCounts};

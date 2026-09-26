@@ -19,6 +19,8 @@ export type Materialization = S["Materialization"];
 export type PartitionStatus = S["PartitionStatus"];
 export type Me = S["Me"];
 export type PoolInfo = S["PoolInfo"];
+export type PoolSettings = S["PoolSettings"];
+export type BreakerConfig = S["BreakerConfig"];
 export type FailureKind = S["FailureKind"];
 
 export interface BackfillRequest {
@@ -195,11 +197,12 @@ export function createApi(opts: ApiOptions = {}) {
         }),
       ),
     pools: async () => (await ok(client.GET("/api/v1/pools"))).pools,
-    setPool: (name: string, slots: number, description?: string) =>
+    /** Creates or changes a pool; leaving out `breaker` removes its breaker. */
+    setPool: (name: string, settings: PoolSettings) =>
       ok(
         client.PUT("/api/v1/pools/{name}", {
           params: { path: { name } },
-          body: { slots, description },
+          body: settings,
         }),
       ),
     async deletePool(name: string): Promise<void> {

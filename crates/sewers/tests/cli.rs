@@ -830,3 +830,47 @@ fn pools_are_managed_from_the_cli_and_limit_runs() {
         .unwrap();
     assert!(!bad.status.success());
 }
+
+#[cfg(all(unix, feature = "process"))]
+#[test]
+fn pool_breakers_are_set_and_shown_from_the_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let set = ok(
+        dir.path(),
+        &[
+            "pool",
+            "set",
+            "warehouse",
+            "4",
+            "--breaker",
+            "5/10m",
+            "--cooldown",
+            "30s",
+            "--probe-timeout",
+            "1h",
+        ],
+    );
+    assert!(set.contains("breaker: 5 failures in 10m"), "{set}");
+    let list = ok(dir.path(), &["pool", "list"]);
+    assert!(
+        list.contains("breaker 5/10m, cooldown 30s, probe timeout 1h: closed"),
+        "{list}"
+    );
+    // Setting the pool again without one removes it.
+    ok(dir.path(), &["pool", "set", "warehouse", "4"]);
+    assert!(!ok(dir.path(), &["pool", "list"]).contains("breaker"));
+
+    for bad in [
+        &["--breaker", "5"][..],
+        &["--breaker", "0/1m"],
+        &["--breaker", "5/soon"],
+        &["--cooldown", "30s"],
+    ] {
+        let out = sewers(dir.path())
+            .args(["pool", "set", "warehouse", "4"])
+            .args(bad)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{bad:?} was accepted");
+    }
+}

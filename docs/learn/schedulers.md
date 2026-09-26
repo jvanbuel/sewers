@@ -210,6 +210,21 @@ Things fail: tasks crash, machines die, networks partition. The vocabulary:
   observed* the timeout (408 vs 504); across many tasks, *correlation*
   separates them (many unrelated tasks timing out at once points at
   what they share).
+- **Circuit breakers** (Michael Nygard, *Release It!*): retries, however
+  well spread, still spend every task's attempts on a dependency that is
+  down. A breaker counts failures that point at the dependency and, past
+  a threshold, *opens*: callers stop trying and wait (or fail fast). After
+  a cooldown it goes *half-open* and lets one **probe** through; success
+  *closes* it, failure opens it again, often for longer. The design
+  questions: what counts (sewers: `external` errors, and `timeout`s once
+  per DAG, so correlation does the classifying), over what window (a
+  count in a sliding window, versus a failure *rate*, as in resilience4j
+  and Envoy's outlier detection), what waits do while open (sewers keeps
+  tasks queued, so nothing needs re-running), and which call probes
+  (sewers picks the waiting task that usually finishes soonest, with a
+  timeout, so the answer comes fast and a hung probe can't wedge it
+  half-open). Kubernetes has no breaker of its own for this; service
+  meshes put one in the proxy, per upstream host.
 - **Delivery semantics**:
   - *at-most-once*: never run twice, but maybe not at all (fire and forget);
   - *at-least-once*: always runs, maybe more than once (retry on doubt);
@@ -456,6 +471,8 @@ it, "who may press which button" matters as much as scheduling.
 - **Catchup**: running schedule ticks missed while the scheduler was down.
 - **Change feed / outbox**: an ordered log of changes, written
   transactionally with them, for others to follow.
+- **Circuit breaker**: stops calls to a failing dependency for a while,
+  then lets a probe test whether it is back.
 - **Cron**: a compact syntax for recurring times, and the Unix daemon.
 - **DAG**: a directed acyclic graph of tasks.
 - **Data interval**: the time range a run's data covers.

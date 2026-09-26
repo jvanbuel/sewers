@@ -312,7 +312,7 @@ export interface paths {
             cookie?: never;
         };
         get?: never;
-        /** Create a pool, or change its size or description. */
+        /** Create a pool, or change its size, description or breaker. */
         put: operations["set_pool"];
         post?: never;
         /**
@@ -540,6 +540,49 @@ export interface components {
              */
             reason: string;
             run_id?: string | null;
+        };
+        /**
+         * @description A pool's circuit breaker. It trips after `failures` failures pointing
+         *     at what the pool guards (each external error, and timeouts once per
+         *     DAG) within `window_secs`; then the pool hands out no slots for
+         *     `cooldown_secs`, after which one probe (the waiting task that usually
+         *     finishes soonest) has `probe_timeout_secs` to succeed and close it.
+         *     A failed probe opens it again for twice as long (up to an hour).
+         */
+        BreakerConfig: {
+            /** Format: int64 */
+            cooldown_secs: number;
+            /** Format: int32 */
+            failures: number;
+            /** Format: int64 */
+            probe_timeout_secs: number;
+            /** Format: int64 */
+            window_secs: number;
+        };
+        /** @description A breaker's settings and where it is. */
+        BreakerInfo: components["schemas"]["BreakerConfig"] & {
+            state: components["schemas"]["BreakerStatus"];
+        };
+        /** @description Where a breaker is. */
+        BreakerStatus: {
+            /** @enum {string} */
+            state: "closed";
+        } | {
+            /** Format: int64 */
+            cooldown_secs: number;
+            /** @enum {string} */
+            state: "open";
+            /** Format: date-time */
+            until: string;
+        } | {
+            /** Format: int64 */
+            cooldown_secs: number;
+            /** Format: date-time */
+            deadline: string;
+            probe_run: string;
+            probe_task: string;
+            /** @enum {string} */
+            state: "half_open";
         };
         ChangeData: {
             dag: string;
@@ -837,6 +880,7 @@ export interface components {
         };
         /** @description A pool: a shared limit on how many of its tasks run at once. */
         PoolInfo: {
+            breaker?: components["schemas"]["BreakerInfo"] | null;
             description?: string | null;
             name: string;
             /**
@@ -857,6 +901,7 @@ export interface components {
         };
         /** @description A pool's settings, to create or change it. */
         PoolSettings: {
+            breaker?: components["schemas"]["BreakerConfig"] | null;
             description?: string | null;
             /**
              * Format: int32
@@ -1739,7 +1784,7 @@ export interface operations {
                     "application/json": components["schemas"]["PoolInfo"];
                 };
             };
-            /** @description An invalid name */
+            /** @description An invalid name or breaker */
             400: {
                 headers: {
                     [name: string]: unknown;

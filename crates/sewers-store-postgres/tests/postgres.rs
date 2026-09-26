@@ -338,6 +338,7 @@ async fn racing_claims_never_overfill_a_pool() {
             name: "p".into(),
             slots: 3,
             description: None,
+            breaker: None,
         })
         .await
         .unwrap();
@@ -365,6 +366,7 @@ async fn racing_claims_never_overfill_a_pool() {
                 task_id: "a".into(),
                 pool: "p".into(),
                 priority: 0,
+                expected_secs: None,
             }],
         )
     });

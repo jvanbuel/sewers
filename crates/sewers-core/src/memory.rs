@@ -6,14 +6,15 @@ use std::sync::{Arc, Mutex};
 use chrono::{DateTime, Utc};
 
 use crate::asset::AssetDef;
+use crate::breaker::{self, Breaker};
 use crate::dag::DagSpec;
 use crate::signal::ChangeSignal;
 use crate::state::{RunState, TaskState};
 use crate::store::{
-    AssetRecord, Change, ChangeCursor, ChangeKind, CommandRecord, DagRecord, Fence, Lease,
-    Materialization, MaterializationQuery, MetadataStore, NewMaterialization, NewRun, PolicyRule,
-    Pool, PoolStatus, Producer, RunCommand, RunPage, RunQuery, RunRecord, SlotGrant, SlotRequest,
-    StoreError, TaskInstance, TaskProducer, User, lease_expiry,
+    AssetRecord, BreakerState, Change, ChangeCursor, ChangeKind, CommandRecord, DagRecord, Fence,
+    Lease, Materialization, MaterializationQuery, MetadataStore, NewMaterialization, NewRun,
+    PolicyRule, Pool, PoolStatus, Producer, RunCommand, RunPage, RunQuery, RunRecord, SlotGrant,
+    SlotRequest, StoreError, TaskInstance, TaskProducer, User, lease_expiry,
 };
 
 /// Non-durable [`MetadataStore`]; clones share the same data.
@@ -49,11 +50,14 @@ struct Inner {
     /// (run, task) -> its place in a pool's line.
     waiters: BTreeMap<(String, String), Waiter>,
     last_waiter: u64,
+    /// Pool -> its breaker, for pools with one.
+    breakers: BTreeMap<String, Breaker>,
 }
 
 struct Waiter {
     pool: String,
     priority: i32,
+    expected_secs: Option<u64>,
     /// When it joined the line (a sequence number).
     seq: u64,
 }
@@ -110,7 +114,42 @@ impl Inner {
         {
             pools.push(w.pool);
         }
+        let now = Utc::now();
+        for pool in &pools {
+            if let Some(b) = self.breakers.get_mut(pool) {
+                b.on_release(run_id, task_id, now);
+            }
+        }
         pools
+    }
+
+    /// Tells the breaker of the pool `ti` holds a slot of how its attempt
+    /// ended, if it did. Returns the pool if its breaker changed.
+    fn attempt_ended(
+        &mut self,
+        run_id: &str,
+        dag: &str,
+        expected: TaskState,
+        ti: &TaskInstance,
+    ) -> Option<String> {
+        if expected != TaskState::Running {
+            return None;
+        }
+        let pool = self
+            .slots
+            .get(&(run_id.to_owned(), ti.task_id.clone()))?
+            .clone();
+        let settings = self.pools.get(&pool)?.breaker?;
+        let breaker = self.breakers.entry(pool.clone()).or_default();
+        let now = Utc::now();
+        let changed = match (ti.state, ti.failure) {
+            (TaskState::Success, _) => breaker.on_success(&settings, run_id, &ti.task_id, now),
+            (TaskState::UpForRetry | TaskState::Failed, Some(kind)) => {
+                breaker.on_failure(&settings, run_id, &ti.task_id, dag, kind, now)
+            }
+            _ => false,
+        };
+        changed.then_some(pool)
     }
 
     /// Releases every slot and place in line of a finished run.
@@ -130,6 +169,19 @@ impl Inner {
             }
             !mine
         });
+        let now = Utc::now();
+        for b in self.breakers.values_mut() {
+            if let BreakerState::HalfOpen {
+                probe_run,
+                probe_task,
+                ..
+            } = &b.state
+                && probe_run == run_id
+            {
+                let task = probe_task.clone();
+                b.on_release(run_id, &task, now);
+            }
+        }
         pools
     }
 
@@ -276,7 +328,8 @@ impl MetadataStore for MemoryStore {
         let run = &db.runs[run_id];
         let (dag, partition) = (run.dag_name.clone(), run.partition.clone());
         let mut released = Vec::new();
-        for (_, ti) in writes {
+        for (expected, ti) in writes {
+            released.extend(db.attempt_ended(run_id, &dag, expected, &ti));
             released.extend(db.release_task(run_id, &ti.task_id, ti.state));
             db.record(ChangeKind::TaskState {
                 run_id: run_id.to_owned(),
@@ -818,6 +871,9 @@ impl MetadataStore for MemoryStore {
         crate::store::check_pool_name(&pool.name)?;
         let mut db = self.lock();
         db.pools.insert(pool.name.clone(), pool.clone());
+        if pool.breaker.is_none() {
+            db.breakers.remove(&pool.name);
+        }
         db.record(ChangeKind::PoolChanged {
             pool: pool.name.clone(),
         });
@@ -831,6 +887,7 @@ impl MetadataStore for MemoryStore {
             return Ok(false);
         }
         db.waiters.retain(|_, w| w.pool != name);
+        db.breakers.remove(name);
         db.record(ChangeKind::PoolChanged {
             pool: name.to_owned(),
         });
@@ -852,6 +909,11 @@ impl MetadataStore for MemoryStore {
                     .iter()
                     .filter(|((run, _), w)| w.pool == pool.name && db.live(run, None, now))
                     .count() as u32,
+                breaker: db
+                    .breakers
+                    .get(&pool.name)
+                    .map(|b| b.state.clone())
+                    .unwrap_or_default(),
             })
             .collect())
     }
@@ -911,6 +973,7 @@ impl MetadataStore for MemoryStore {
                 Waiter {
                     pool: r.pool.clone(),
                     priority: r.priority,
+                    expected_secs: r.expected_secs,
                     seq,
                 },
             );
@@ -918,13 +981,35 @@ impl MetadataStore for MemoryStore {
             asked.insert(r.pool);
         }
         let now = Utc::now();
+        let mut changed = Vec::new();
         for pool in asked {
+            if let Some(settings) = db.pools[&pool].breaker {
+                let probe = db
+                    .waiters
+                    .iter()
+                    .filter(|((run, _), w)| w.pool == pool && db.live(run, Some(run_id), now))
+                    .min_by_key(|(_, w)| breaker::probe_order(w.expected_secs, w.priority, w.seq))
+                    .map(|(key, _)| key.clone());
+                let b = db.breakers.entry(pool.clone()).or_default();
+                let before = b.state.clone();
+                b.tick(&settings, now);
+                if b.wants_probe(now)
+                    && let Some((run, task)) = &probe
+                {
+                    b.start_probe(&settings, run, task, now);
+                }
+                if b.state != before {
+                    changed.push(pool.clone());
+                }
+            }
             let held = db.slots.values().filter(|p| **p == pool).count() as u32;
             let free = db.pools[&pool].slots.saturating_sub(held) as usize;
+            let breaker = db.breakers.get(&pool);
             let mut line: Vec<(i32, u64, (String, String))> = db
                 .waiters
                 .iter()
                 .filter(|((run, _), w)| w.pool == pool && db.live(run, Some(run_id), now))
+                .filter(|((run, task), _)| breaker.is_none_or(|b| b.admits(run, task)))
                 .map(|(key, w)| (-w.priority, w.seq, key.clone()))
                 .collect();
             line.sort();
@@ -935,6 +1020,10 @@ impl MetadataStore for MemoryStore {
                     grants.insert(key.1, SlotGrant::Granted);
                 }
             }
+        }
+        if !changed.is_empty() {
+            db.pools_changed(changed);
+            self.publish(db);
         }
         Ok(grants)
     }

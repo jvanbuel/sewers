@@ -198,6 +198,7 @@ async fn pool_changes_are_streamed() {
             name: "warehouse".into(),
             slots: 4,
             description: None,
+            breaker: None,
         })
         .await
         .unwrap();

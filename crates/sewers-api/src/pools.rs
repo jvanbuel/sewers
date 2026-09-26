@@ -25,13 +25,13 @@ pub(crate) async fn list_pools(
     }))
 }
 
-/// Create a pool, or change its size or description.
+/// Create a pool, or change its size, description or breaker.
 #[utoipa::path(put, path = "/api/v1/pools/{name}", tag = "pools",
     params(("name" = String, Path, description = "Pool name")),
     request_body = PoolSettings,
     responses(
         (status = OK, body = PoolInfo),
-        (status = BAD_REQUEST, body = Problem, description = "An invalid name"),
+        (status = BAD_REQUEST, body = Problem, description = "An invalid name or breaker"),
         (status = FORBIDDEN, body = Problem),
     ))]
 pub(crate) async fn set_pool(
@@ -41,12 +41,23 @@ pub(crate) async fn set_pool(
     Json(body): Json<PoolSettings>,
 ) -> ApiResult<Json<PoolInfo>> {
     state.authorize(&principal, Action::Admin, Resource::All)?;
+    if let Some(b) = &body.breaker {
+        if b.failures == 0 {
+            return Err(ApiError::bad_request(
+                "a breaker needs at least 1 failure to trip",
+            ));
+        }
+        if b.window_secs == 0 {
+            return Err(ApiError::bad_request("a breaker's window can't be empty"));
+        }
+    }
     state
         .store
         .set_pool(&Pool {
             name: name.clone(),
             slots: body.slots,
             description: body.description,
+            breaker: body.breaker.map(Into::into),
         })
         .await?;
     let status = state

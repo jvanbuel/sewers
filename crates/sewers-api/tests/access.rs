@@ -526,3 +526,49 @@ async fn pools_are_read_by_everyone_and_managed_by_admins() {
     assert_eq!(again.0, StatusCode::NOT_FOUND);
     assert!(api.store.pools().await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn pool_breakers_are_set_and_shown() {
+    let api = Api::new().await;
+    let breaker =
+        json!({"failures": 5, "window_secs": 600, "cooldown_secs": 30, "probe_timeout_secs": 3600});
+    let (status, pool) = api
+        .call(
+            ROOT,
+            Method::PUT,
+            "/api/v1/pools/warehouse",
+            Some(json!({"slots": 4, "breaker": breaker})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{pool}");
+    assert_eq!(
+        pool["breaker"],
+        json!({"failures": 5, "window_secs": 600, "cooldown_secs": 30,
+               "probe_timeout_secs": 3600, "state": {"state": "closed"}})
+    );
+    // A breaker that can't trip, or trips on nothing, is refused.
+    for bad in [
+        json!({"failures": 0, "window_secs": 600, "cooldown_secs": 30, "probe_timeout_secs": 60}),
+        json!({"failures": 1, "window_secs": 0, "cooldown_secs": 30, "probe_timeout_secs": 60}),
+    ] {
+        let (status, body) = api
+            .call(
+                ROOT,
+                Method::PUT,
+                "/api/v1/pools/warehouse",
+                Some(json!({"slots": 4, "breaker": bad})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+    // Setting it without one removes it.
+    let (_, pool) = api
+        .call(
+            ROOT,
+            Method::PUT,
+            "/api/v1/pools/warehouse",
+            Some(json!({"slots": 4})),
+        )
+        .await;
+    assert!(pool.get("breaker").is_none(), "{pool}");
+}

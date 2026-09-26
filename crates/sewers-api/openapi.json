@@ -1015,7 +1015,7 @@
         "tags": [
           "pools"
         ],
-        "summary": "Create a pool, or change its size or description.",
+        "summary": "Create a pool, or change its size, description or breaker.",
         "operationId": "set_pool",
         "parameters": [
           {
@@ -1049,7 +1049,7 @@
             }
           },
           "400": {
-            "description": "An invalid name",
+            "description": "An invalid name or breaker",
             "content": {
               "application/json": {
                 "schema": {
@@ -1850,6 +1850,137 @@
             ]
           }
         }
+      },
+      "BreakerConfig": {
+        "type": "object",
+        "description": "A pool's circuit breaker. It trips after `failures` failures pointing\nat what the pool guards (each external error, and timeouts once per\nDAG) within `window_secs`; then the pool hands out no slots for\n`cooldown_secs`, after which one probe (the waiting task that usually\nfinishes soonest) has `probe_timeout_secs` to succeed and close it.\nA failed probe opens it again for twice as long (up to an hour).",
+        "required": [
+          "failures",
+          "window_secs",
+          "cooldown_secs",
+          "probe_timeout_secs"
+        ],
+        "properties": {
+          "cooldown_secs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "failures": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "probe_timeout_secs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "window_secs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "BreakerInfo": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/BreakerConfig"
+          },
+          {
+            "type": "object",
+            "required": [
+              "state"
+            ],
+            "properties": {
+              "state": {
+                "$ref": "#/components/schemas/BreakerStatus"
+              }
+            }
+          }
+        ],
+        "description": "A breaker's settings and where it is."
+      },
+      "BreakerStatus": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Slots are handed out as usual.",
+            "required": [
+              "state"
+            ],
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "closed"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "No slots until `until`.",
+            "required": [
+              "until",
+              "cooldown_secs",
+              "state"
+            ],
+            "properties": {
+              "cooldown_secs": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "open"
+                ]
+              },
+              "until": {
+                "type": "string",
+                "format": "date-time"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Only the probe gets a slot; it must succeed by `deadline`.",
+            "required": [
+              "probe_run",
+              "probe_task",
+              "deadline",
+              "cooldown_secs",
+              "state"
+            ],
+            "properties": {
+              "cooldown_secs": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              },
+              "deadline": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "probe_run": {
+                "type": "string"
+              },
+              "probe_task": {
+                "type": "string"
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "half_open"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "Where a breaker is."
       },
       "ChangeData": {
         "oneOf": [
@@ -2789,6 +2920,17 @@
           "waiting"
         ],
         "properties": {
+          "breaker": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BreakerInfo",
+                "description": "Its circuit breaker, if it has one."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "description": {
             "type": [
               "string",
@@ -2838,6 +2980,17 @@
           "slots"
         ],
         "properties": {
+          "breaker": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BreakerConfig",
+                "description": "A circuit breaker; leaving it out removes the pool's."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "description": {
             "type": [
               "string",

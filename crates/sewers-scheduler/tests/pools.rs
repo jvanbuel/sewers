@@ -7,7 +7,7 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::{Entry, Env};
-use sewers_core::{MetadataStore, Pool, RunState, TaskState};
+use sewers_core::{BreakerSettings, BreakerState, MetadataStore, Pool, RunState, TaskState};
 
 impl Env {
     async fn pool(&self, name: &str, slots: u32) {
@@ -16,6 +16,7 @@ impl Env {
                 name: name.into(),
                 slots,
                 description: None,
+                breaker: None,
             })
             .await
             .unwrap();
@@ -198,4 +199,101 @@ async fn a_closed_pool_holds_tasks_until_it_opens() {
     };
     let (states, ()) = tokio::join!(run, open);
     assert_eq!(states, [RunState::Success]);
+}
+
+impl Env {
+    /// A pool of 5 slots whose breaker trips after 2 failures and cools
+    /// down for a second.
+    async fn guarded_pool(&self, name: &str) {
+        self.store()
+            .set_pool(&Pool {
+                name: name.into(),
+                slots: 5,
+                description: None,
+                breaker: Some(BreakerSettings {
+                    failures: 2,
+                    window_secs: 60,
+                    cooldown_secs: 1,
+                    probe_timeout_secs: 30,
+                }),
+            })
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_tripped_breaker_holds_tasks_back_until_a_probe_succeeds() {
+    let env = Env::new();
+    env.guarded_pool("p").await;
+    // Both fail once with an outage, which trips the breaker; their
+    // retries wait out the cooldown, then go one at a time: the probe,
+    // then the other once the probe has closed the breaker.
+    let yaml = "name: flaky\ntasks:\n\
+        - { id: a, pool: p, retries: 1, retry_delay_secs: 0, run: { type: fake, sleep_ms: 200, fail_times: 1, fail_as: external } }\n\
+        - { id: b, pool: p, retries: 1, retry_delay_secs: 0, run: { type: fake, sleep_ms: 200, fail_times: 1, fail_as: external } }\n";
+    let started = Instant::now();
+    let states = tokio::time::timeout(Duration::from_secs(10), env.drive_runs(yaml, 1))
+        .await
+        .expect("the run waits out the cooldown, not forever");
+    assert_eq!(states, [RunState::Success]);
+    let retries: Vec<Instant> = env
+        .probe
+        .start_times()
+        .into_iter()
+        .filter(|(_, try_number, _)| *try_number == 2)
+        .map(|(_, _, at)| at)
+        .collect();
+    assert_eq!(retries.len(), 2);
+    let (probe, other) = (retries[0].min(retries[1]), retries[0].max(retries[1]));
+    assert!(
+        probe - started >= Duration::from_millis(1000),
+        "the probe waited for the cooldown"
+    );
+    assert!(
+        other - probe >= Duration::from_millis(200),
+        "the other waited for the probe to succeed"
+    );
+    let pool = &env.store().pools().await.unwrap()[0];
+    assert_eq!(pool.breaker, BreakerState::Closed);
+}
+
+#[tokio::test]
+async fn the_probe_is_the_task_that_usually_finishes_soonest() {
+    let env = Env::new();
+    env.guarded_pool("p").await;
+    let slow = "name: slow\ntasks:\n  - { id: t, pool: p, run: { type: fake, sleep_ms: 1100 } }\n";
+    let quick = "name: quick\ntasks:\n  - { id: t, pool: p, run: { type: fake, sleep_ms: 10 } }\n";
+    // Their history: slow takes a second, quick next to nothing.
+    env.drive_runs(slow, 1).await;
+    env.drive_runs(quick, 1).await;
+    // Trip the breaker.
+    let trip = "name: trip\ntasks:\n\
+        - { id: a, pool: p, run: { type: fake, fail_times: 1, fail_as: external } }\n\
+        - { id: b, pool: p, run: { type: fake, fail_times: 1, fail_as: external } }\n";
+    assert_eq!(env.drive_runs(trip, 1).await, [RunState::Failed]);
+    assert!(matches!(
+        env.store().pools().await.unwrap()[0].breaker,
+        BreakerState::Open { .. }
+    ));
+
+    // Slow gets in line first; quick still probes.
+    let first = env.drive_runs(slow, 1);
+    let second = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        env.drive_runs(quick, 1).await
+    };
+    let (a, b) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(first, second)
+    })
+    .await
+    .unwrap();
+    assert_eq!((a, b), (vec![RunState::Success], vec![RunState::Success]));
+    let starts = env.probe.contexts();
+    let mut last_two = Vec::new();
+    for c in &starts[starts.len() - 2..] {
+        let run = env.store().get_run(&c.run_id).await.unwrap().unwrap();
+        last_two.push(run.dag_name);
+    }
+    assert_eq!(last_two, ["quick", "slow"]);
 }

@@ -6,10 +6,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::dag::{Dag, DagSpec};
-use crate::runner::RunnerRegistry;
+use crate::runner::{FailureKind, RunnerRegistry};
 use crate::state::{RunState, TaskState};
 use crate::store::{
-    ChangeKind, MetadataStore, Pool, PoolStatus, SlotGrant, SlotRequest, StoreError, TaskInstance,
+    BreakerSettings, BreakerState, ChangeKind, MetadataStore, Pool, PoolStatus, SlotGrant,
+    SlotRequest, StoreError, TaskInstance,
 };
 
 use super::{LONG, all_changes, kinds};
@@ -29,6 +30,12 @@ where
     reports_unknown_pools(fresh().await).await;
     claims_need_the_lease_and_queued_tasks(fresh().await).await;
     finished_runs_give_up_slots_and_places(fresh().await).await;
+    breakers_trip_on_failures_of_what_the_pool_guards(fresh().await).await;
+    timeouts_trip_a_breaker_only_across_dags(fresh().await).await;
+    breakers_forget_failures_outside_their_window(fresh().await).await;
+    after_the_cooldown_the_quickest_task_probes(fresh().await).await;
+    a_failed_or_slow_probe_reopens_the_breaker_for_longer(fresh().await).await;
+    pools_without_a_breaker_never_trip(fresh().await).await;
 }
 
 fn pool(name: &str, slots: u32) -> Pool {
@@ -36,6 +43,7 @@ fn pool(name: &str, slots: u32) -> Pool {
         name: name.into(),
         slots,
         description: None,
+        breaker: None,
     }
 }
 
@@ -59,7 +67,11 @@ fn with_state(task: &str, state: TaskState) -> TaskInstance {
 
 /// A run of `n` tasks, all queued, leased by `run_id`'s own owner.
 async fn queued_run(store: &impl MetadataStore, run_id: &str, n: usize) {
-    store.create_run(run_id, &wide_dag("d", n)).await.unwrap();
+    queued_run_of(store, run_id, "d", n).await;
+}
+
+async fn queued_run_of(store: &impl MetadataStore, run_id: &str, dag: &str, n: usize) {
+    store.create_run(run_id, &wide_dag(dag, n)).await.unwrap();
     store.acquire_lease(run_id, run_id, LONG).await.unwrap();
     let writes = (0..n)
         .map(|i| {
@@ -79,6 +91,7 @@ fn ask(tasks: &[&str], pool: &str, priority: i32) -> Vec<SlotRequest> {
             task_id: (*t).to_owned(),
             pool: pool.to_owned(),
             priority,
+            expected_secs: None,
         })
         .collect()
 }
@@ -122,6 +135,7 @@ async fn sets_lists_and_deletes_pools(store: impl MetadataStore) {
     store
         .set_pool(&Pool {
             description: Some("the API everyone shares".into()),
+            breaker: None,
             ..pool("api", 2)
         })
         .await
@@ -135,15 +149,18 @@ async fn sets_lists_and_deletes_pools(store: impl MetadataStore) {
             PoolStatus {
                 pool: Pool {
                     description: Some("the API everyone shares".into()),
+                    breaker: None,
                     ..pool("api", 2)
                 },
                 running: 0,
                 waiting: 0,
+                breaker: BreakerState::Closed,
             },
             PoolStatus {
                 pool: pool("warehouse", 10),
                 running: 0,
                 waiting: 0,
+                breaker: BreakerState::Closed,
             },
         ]
     );
@@ -415,4 +432,274 @@ async fn finished_runs_give_up_slots_and_places(store: impl MetadataStore) {
         kinds(&all_changes(&store, head.as_ref()).await)
             .contains(&ChangeKind::PoolChanged { pool: "p".into() })
     );
+}
+
+fn breaker(failures: u32, window_secs: u64) -> Option<BreakerSettings> {
+    Some(BreakerSettings {
+        failures,
+        window_secs,
+        cooldown_secs: 1,
+        probe_timeout_secs: 1,
+    })
+}
+
+fn guarded(name: &str, slots: u32, settings: Option<BreakerSettings>) -> Pool {
+    Pool {
+        breaker: settings,
+        ..pool(name, slots)
+    }
+}
+
+/// Runs a granted task of `run_id` and fails it with `kind`.
+async fn fail(store: &impl MetadataStore, run_id: &str, task: &str, kind: FailureKind) {
+    set(store, run_id, task, TaskState::Queued, TaskState::Running).await;
+    let mut ti = with_state(task, TaskState::UpForRetry);
+    ti.try_number = 1;
+    ti.failure = Some(kind);
+    store
+        .commit_batch(run_id, vec![(TaskState::Running, ti)])
+        .await
+        .unwrap();
+}
+
+async fn breaker_state(store: &impl MetadataStore, name: &str) -> BreakerState {
+    status(store, name).await.breaker
+}
+
+fn is_open(state: &BreakerState) -> bool {
+    matches!(state, BreakerState::Open { .. })
+}
+
+fn ask_expecting(task: &str, pool: &str, secs: Option<u64>) -> Vec<SlotRequest> {
+    vec![SlotRequest {
+        task_id: task.to_owned(),
+        pool: pool.to_owned(),
+        priority: 0,
+        expected_secs: secs,
+    }]
+}
+
+async fn breakers_trip_on_failures_of_what_the_pool_guards(store: impl MetadataStore) {
+    store
+        .set_pool(&guarded("p", 5, breaker(2, 60)))
+        .await
+        .unwrap();
+    queued_run(&store, "r1", 4).await;
+    use SlotGrant::*;
+    assert_eq!(
+        claim(&store, "r1", ask(&["t0", "t1", "t2"], "p", 0)).await,
+        grants(&[("t0", Granted), ("t1", Granted), ("t2", Granted)])
+    );
+    fail(&store, "r1", "t0", FailureKind::External).await;
+    assert_eq!(breaker_state(&store, "p").await, BreakerState::Closed);
+    // The task's own fault says nothing about what the pool guards.
+    fail(&store, "r1", "t1", FailureKind::User).await;
+    assert_eq!(breaker_state(&store, "p").await, BreakerState::Closed);
+    let head = store.change_head().await.unwrap();
+    fail(&store, "r1", "t2", FailureKind::External).await;
+    let state = breaker_state(&store, "p").await;
+    assert!(
+        matches!(
+            state,
+            BreakerState::Open {
+                cooldown_secs: 1,
+                ..
+            }
+        ),
+        "{state:?}"
+    );
+    assert!(
+        kinds(&all_changes(&store, head.as_ref()).await)
+            .contains(&ChangeKind::PoolChanged { pool: "p".into() })
+    );
+    // Open: nothing gets a slot, though there are free ones.
+    assert_eq!(
+        claim(&store, "r1", ask(&["t3"], "p", 0)).await["t3"],
+        Waiting
+    );
+}
+
+async fn timeouts_trip_a_breaker_only_across_dags(store: impl MetadataStore) {
+    store
+        .set_pool(&guarded("p", 5, breaker(2, 60)))
+        .await
+        .unwrap();
+    queued_run_of(&store, "a1", "a", 3).await;
+    queued_run_of(&store, "b1", "b", 1).await;
+    claim(&store, "a1", ask(&["t0", "t1", "t2"], "p", 0)).await;
+    claim(&store, "b1", ask(&["t0"], "p", 0)).await;
+    // One DAG timing out over and over may just be slow itself.
+    fail(&store, "a1", "t0", FailureKind::Timeout).await;
+    fail(&store, "a1", "t1", FailureKind::Timeout).await;
+    fail(&store, "a1", "t2", FailureKind::Timeout).await;
+    assert_eq!(breaker_state(&store, "p").await, BreakerState::Closed);
+    // Unrelated DAGs timing out together point at what they share.
+    fail(&store, "b1", "t0", FailureKind::Timeout).await;
+    assert!(is_open(&breaker_state(&store, "p").await));
+}
+
+async fn breakers_forget_failures_outside_their_window(store: impl MetadataStore) {
+    store
+        .set_pool(&guarded("p", 5, breaker(2, 1)))
+        .await
+        .unwrap();
+    queued_run(&store, "r1", 2).await;
+    claim(&store, "r1", ask(&["t0", "t1"], "p", 0)).await;
+    fail(&store, "r1", "t0", FailureKind::External).await;
+    std::thread::sleep(Duration::from_millis(1300));
+    fail(&store, "r1", "t1", FailureKind::External).await;
+    assert_eq!(breaker_state(&store, "p").await, BreakerState::Closed);
+}
+
+/// Trips `p` (2 failures) with run `tripper`'s tasks.
+async fn trip(store: &impl MetadataStore) {
+    store
+        .set_pool(&guarded("p", 5, breaker(2, 60)))
+        .await
+        .unwrap();
+    queued_run(store, "tripper", 2).await;
+    claim(store, "tripper", ask(&["t0", "t1"], "p", 0)).await;
+    fail(store, "tripper", "t0", FailureKind::External).await;
+    fail(store, "tripper", "t1", FailureKind::External).await;
+    assert!(is_open(&breaker_state(store, "p").await));
+}
+
+async fn after_the_cooldown_the_quickest_task_probes(store: impl MetadataStore) {
+    trip(&store).await;
+    for run in ["slow", "quick", "unknown"] {
+        queued_run(&store, run, 1).await;
+    }
+    use SlotGrant::*;
+    // While open, they all wait.
+    assert_eq!(
+        claim(&store, "slow", ask_expecting("t0", "p", Some(300))).await["t0"],
+        Waiting
+    );
+    assert_eq!(
+        claim(&store, "quick", ask_expecting("t0", "p", Some(20))).await["t0"],
+        Waiting
+    );
+    assert_eq!(
+        claim(&store, "unknown", ask_expecting("t0", "p", None)).await["t0"],
+        Waiting
+    );
+    std::thread::sleep(Duration::from_millis(1200));
+
+    // After the cooldown, the task expected to finish soonest probes,
+    // whoever asks first.
+    assert_eq!(
+        claim(&store, "slow", ask_expecting("t0", "p", Some(300))).await["t0"],
+        Waiting
+    );
+    let state = breaker_state(&store, "p").await;
+    assert!(
+        matches!(&state, BreakerState::HalfOpen { probe_run, probe_task, .. }
+            if probe_run == "quick" && probe_task == "t0"),
+        "{state:?}"
+    );
+    assert_eq!(
+        claim(&store, "unknown", ask_expecting("t0", "p", None)).await["t0"],
+        Waiting
+    );
+    assert_eq!(
+        claim(&store, "quick", ask_expecting("t0", "p", Some(20))).await["t0"],
+        Granted
+    );
+
+    // It succeeds: the breaker closes and the others get slots.
+    let head = store.change_head().await.unwrap();
+    set(&store, "quick", "t0", TaskState::Queued, TaskState::Running).await;
+    set(
+        &store,
+        "quick",
+        "t0",
+        TaskState::Running,
+        TaskState::Success,
+    )
+    .await;
+    assert_eq!(breaker_state(&store, "p").await, BreakerState::Closed);
+    assert!(
+        kinds(&all_changes(&store, head.as_ref()).await)
+            .contains(&ChangeKind::PoolChanged { pool: "p".into() })
+    );
+    assert_eq!(
+        claim(&store, "slow", ask_expecting("t0", "p", Some(300))).await["t0"],
+        Granted
+    );
+}
+
+async fn a_failed_or_slow_probe_reopens_the_breaker_for_longer(store: impl MetadataStore) {
+    trip(&store).await;
+    queued_run(&store, "probe", 2).await;
+    std::thread::sleep(Duration::from_millis(1200));
+    use SlotGrant::*;
+    assert_eq!(
+        claim(&store, "probe", ask_expecting("t0", "p", Some(5))).await["t0"],
+        Granted
+    );
+    fail(&store, "probe", "t0", FailureKind::External).await;
+    let state = breaker_state(&store, "p").await;
+    assert!(
+        matches!(
+            state,
+            BreakerState::Open {
+                cooldown_secs: 2,
+                ..
+            }
+        ),
+        "a failed probe doubles the cooldown: {state:?}"
+    );
+
+    // A probe that doesn't succeed in time counts as failed too.
+    std::thread::sleep(Duration::from_millis(2200));
+    assert_eq!(
+        claim(&store, "probe", ask_expecting("t1", "p", Some(5))).await["t1"],
+        Granted
+    );
+    set(&store, "probe", "t1", TaskState::Queued, TaskState::Running).await;
+    std::thread::sleep(Duration::from_millis(1200));
+    queued_run(&store, "next", 1).await;
+    assert_eq!(
+        claim(&store, "next", ask(&["t0"], "p", 0)).await["t0"],
+        Waiting
+    );
+    let state = breaker_state(&store, "p").await;
+    assert!(
+        matches!(
+            state,
+            BreakerState::Open {
+                cooldown_secs: 4,
+                ..
+            }
+        ),
+        "{state:?}"
+    );
+    // It still runs, but its success comes too late to count.
+    set(
+        &store,
+        "probe",
+        "t1",
+        TaskState::Running,
+        TaskState::Success,
+    )
+    .await;
+    assert!(is_open(&breaker_state(&store, "p").await));
+}
+
+async fn pools_without_a_breaker_never_trip(store: impl MetadataStore) {
+    store.set_pool(&pool("p", 5)).await.unwrap();
+    queued_run(&store, "r1", 4).await;
+    claim(&store, "r1", ask(&["t0", "t1", "t2"], "p", 0)).await;
+    for t in ["t0", "t1", "t2"] {
+        fail(&store, "r1", t, FailureKind::External).await;
+    }
+    assert_eq!(breaker_state(&store, "p").await, BreakerState::Closed);
+    assert_eq!(
+        claim(&store, "r1", ask(&["t3"], "p", 0)).await["t3"],
+        SlotGrant::Granted
+    );
+    // Removing a breaker closes it.
+    trip(&store).await;
+    store.set_pool(&pool("p", 5)).await.unwrap();
+    assert_eq!(breaker_state(&store, "p").await, BreakerState::Closed);
 }

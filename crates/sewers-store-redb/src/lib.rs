@@ -13,12 +13,14 @@ use chrono::{DateTime, Utc};
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use sewers_core::breaker;
 use sewers_core::{
-    AssetDef, AssetRecord, Change, ChangeCursor, ChangeKind, ChangeSignal, CommandRecord,
-    DagRecord, DagSpec, Fence, Lease, Materialization, MaterializationQuery, MetadataStore,
-    NewMaterialization, NewRun, PolicyRule, Pool, PoolStatus, Producer, RunCommand, RunPage,
-    RunQuery, RunRecord, RunState, SlotGrant, SlotRequest, StoreError, TaskInstance, TaskProducer,
-    TaskState, User, check_materializations, dag_outputs, lease_expiry,
+    AssetDef, AssetRecord, Breaker, BreakerSettings, BreakerState, Change, ChangeCursor,
+    ChangeKind, ChangeSignal, CommandRecord, DagRecord, DagSpec, Fence, Lease, Materialization,
+    MaterializationQuery, MetadataStore, NewMaterialization, NewRun, PolicyRule, Pool, PoolStatus,
+    Producer, RunCommand, RunPage, RunQuery, RunRecord, RunState, SlotGrant, SlotRequest,
+    StoreError, TaskInstance, TaskProducer, TaskState, User, check_materializations, dag_outputs,
+    lease_expiry,
 };
 
 /// run_id -> JSON [`RunRecord`]
@@ -72,6 +74,9 @@ const POOL_SLOTS: TableDefinition<(&str, &str), &str> = TableDefinition::new("po
 /// reads scan it.
 const POOL_WAITERS: TableDefinition<(&str, &str), &str> = TableDefinition::new("pool_waiters");
 const LAST_WAITER_SEQ: &str = "last_waiter_seq";
+/// pool name -> JSON [`Breaker`], for pools with a breaker that has been
+/// used.
+const BREAKERS: TableDefinition<&str, &str> = TableDefinition::new("pool_breakers");
 /// run_id -> JSON [`LeaseRow`]
 const LEASES: TableDefinition<&str, &str> = TableDefinition::new("leases");
 
@@ -91,6 +96,8 @@ struct LeaseRow {
 struct WaiterRow {
     pool: String,
     priority: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_secs: Option<u64>,
     /// When it joined the line.
     seq: u64,
 }
@@ -162,7 +169,78 @@ fn release_task(
     {
         pools.push(de::<WaiterRow>(raw.value())?.pool);
     }
+    let now = Utc::now();
+    for pool in &pools {
+        update_breaker(txn, pool, |b| b.on_release(run_id, task_id, now))?;
+    }
     Ok(pools)
+}
+
+/// The breaker of `pool`: its settings and state, if it has one.
+fn load_breaker(
+    txn: &redb::WriteTransaction,
+    pool: &str,
+) -> Result<Option<(BreakerSettings, Breaker)>, StoreError> {
+    let settings = match db!(db!(txn.open_table(POOLS))?.get(pool))? {
+        Some(raw) => de::<Pool>(raw.value())?.breaker,
+        None => None,
+    };
+    let Some(settings) = settings else {
+        return Ok(None);
+    };
+    let breaker = match db!(db!(txn.open_table(BREAKERS))?.get(pool))? {
+        Some(raw) => de(raw.value())?,
+        None => Breaker::default(),
+    };
+    Ok(Some((settings, breaker)))
+}
+
+/// Applies `f` to `pool`'s breaker, if it has one, and saves it. Returns
+/// what `f` does: whether the breaker's state changed.
+fn update_breaker(
+    txn: &redb::WriteTransaction,
+    pool: &str,
+    f: impl FnOnce(&mut Breaker) -> bool,
+) -> Result<bool, StoreError> {
+    let Some((_, mut breaker)) = load_breaker(txn, pool)? else {
+        return Ok(false);
+    };
+    let before = breaker.clone();
+    let changed = f(&mut breaker);
+    if breaker != before {
+        db!(db!(txn.open_table(BREAKERS))?.insert(pool, ser(&breaker)?.as_str()))?;
+    }
+    Ok(changed)
+}
+
+/// Tells the breaker of the pool `ti` holds a slot of how its attempt
+/// ended, if it did. Returns the pool if its breaker changed.
+fn attempt_ended(
+    txn: &redb::WriteTransaction,
+    run_id: &str,
+    dag: &str,
+    expected: TaskState,
+    ti: &TaskInstance,
+) -> Result<Option<String>, StoreError> {
+    if expected != TaskState::Running {
+        return Ok(None);
+    }
+    let pool = match db!(db!(txn.open_table(POOL_SLOTS))?.get((run_id, ti.task_id.as_str())))? {
+        Some(pool) => pool.value().to_owned(),
+        None => return Ok(None),
+    };
+    let Some((settings, _)) = load_breaker(txn, &pool)? else {
+        return Ok(None);
+    };
+    let now = Utc::now();
+    let changed = update_breaker(txn, &pool, |b| match (ti.state, ti.failure) {
+        (TaskState::Success, _) => b.on_success(&settings, run_id, &ti.task_id, now),
+        (TaskState::UpForRetry | TaskState::Failed, Some(kind)) => {
+            b.on_failure(&settings, run_id, &ti.task_id, dag, kind, now)
+        }
+        _ => false,
+    })?;
+    Ok(changed.then_some(pool))
 }
 
 /// Releases every slot and place in line of a finished run.
@@ -201,6 +279,28 @@ fn release_run(txn: &redb::WriteTransaction, run_id: &str) -> Result<Vec<String>
     for (task, pool) in waiting {
         db!(waiters.remove((run_id, task.as_str())))?;
         pools.push(pool);
+    }
+    drop((slots, waiters));
+    let probes: Vec<(String, String)> = {
+        let breakers = db!(txn.open_table(BREAKERS))?;
+        let mut probes = Vec::new();
+        for entry in db!(breakers.iter())? {
+            let (k, v) = db!(entry)?;
+            if let BreakerState::HalfOpen {
+                probe_run,
+                probe_task,
+                ..
+            } = de::<Breaker>(v.value())?.state
+                && probe_run == run_id
+            {
+                probes.push((k.value().to_owned(), probe_task));
+            }
+        }
+        probes
+    };
+    let now = Utc::now();
+    for (pool, task) in probes {
+        update_breaker(txn, &pool, |b| b.on_release(run_id, &task, now))?;
     }
     Ok(pools)
 }
@@ -318,6 +418,7 @@ impl RedbStore {
         db!(txn.open_table(POOLS))?;
         db!(txn.open_table(POOL_SLOTS))?;
         db!(txn.open_table(POOL_WAITERS))?;
+        db!(txn.open_table(BREAKERS))?;
         migrate_producers(&txn)?;
         // Files written before the indexes existed: build them once.
         let (runs, indexed) = (
@@ -963,6 +1064,7 @@ impl Inner {
                         actual,
                     });
                 }
+                released.extend(attempt_ended(&txn, run_id, &dag, *expected, ti)?);
                 db!(tasks.insert(key, ser(ti)?.as_str()))?;
                 released.extend(release_task(&txn, run_id, &ti.task_id, ti.state)?);
                 kinds.push(ChangeKind::TaskState {
@@ -1066,6 +1168,9 @@ impl Inner {
     fn set_pool(&self, pool: &Pool) -> Result<(), StoreError> {
         let txn = db!(self.db.begin_write())?;
         db!(db!(txn.open_table(POOLS))?.insert(pool.name.as_str(), ser(pool)?.as_str()))?;
+        if pool.breaker.is_none() {
+            db!(db!(txn.open_table(BREAKERS))?.remove(pool.name.as_str()))?;
+        }
         let change = ChangeKind::PoolChanged {
             pool: pool.name.clone(),
         };
@@ -1077,6 +1182,7 @@ impl Inner {
         if db!(db!(txn.open_table(POOLS))?.remove(name))?.is_none() {
             return Ok(false);
         }
+        db!(db!(txn.open_table(BREAKERS))?.remove(name))?;
         {
             let mut waiters = db!(txn.open_table(POOL_WAITERS))?;
             let mut gone = Vec::new();
@@ -1122,11 +1228,23 @@ impl Inner {
                     *waiting.entry(w.pool).or_default() += 1;
                 }
             }
-            for entry in db!(db!(txn.open_table(POOLS))?.iter())? {
-                let pool: Pool = de(db!(entry)?.1.value())?;
+            let pools: Vec<Pool> = {
+                let table = db!(txn.open_table(POOLS))?;
+                let mut pools = Vec::new();
+                for entry in db!(table.iter())? {
+                    pools.push(de(db!(entry)?.1.value())?);
+                }
+                pools
+            };
+            for pool in pools {
+                let breaker = match load_breaker(&txn, &pool.name)? {
+                    Some((_, b)) => b.state,
+                    None => BreakerState::Closed,
+                };
                 out.push(PoolStatus {
                     running: running.get(&pool.name).copied().unwrap_or(0),
                     waiting: waiting.get(&pool.name).copied().unwrap_or(0),
+                    breaker,
                     pool,
                 });
             }
@@ -1198,6 +1316,7 @@ impl Inner {
                 let row = WaiterRow {
                     pool: r.pool.clone(),
                     priority: r.priority,
+                    expected_secs: r.expected_secs,
                     seq: kept.unwrap_or_else(|| {
                         seq += 1;
                         seq
@@ -1210,6 +1329,7 @@ impl Inner {
             db!(meta.insert(LAST_WAITER_SEQ, seq))?;
         }
         let now = Utc::now();
+        let mut changed = Vec::new();
         for pool in asked {
             let size = match db!(db!(txn.open_table(POOLS))?.get(pool.as_str()))? {
                 Some(raw) => de::<Pool>(raw.value())?.slots,
@@ -1233,12 +1353,38 @@ impl Inner {
                 }
                 rows
             };
-            let mut line = Vec::new();
+            let mut live = Vec::new();
             for (run, task, w) in rows {
                 if lease_live(&txn, &run, Some(run_id), now)? {
-                    line.push((-w.priority, w.seq, run, task));
+                    live.push((run, task, w));
                 }
             }
+            let breaker = match load_breaker(&txn, &pool)? {
+                Some((settings, mut b)) => {
+                    let before = b.state.clone();
+                    b.tick(&settings, now);
+                    if b.wants_probe(now)
+                        && let Some((run, task, _)) = live.iter().min_by_key(|(_, _, w)| {
+                            breaker::probe_order(w.expected_secs, w.priority, w.seq)
+                        })
+                    {
+                        b.start_probe(&settings, run, task, now);
+                    }
+                    if b.state != before {
+                        db!(
+                            db!(txn.open_table(BREAKERS))?.insert(pool.as_str(), ser(&b)?.as_str())
+                        )?;
+                        changed.push(pool.clone());
+                    }
+                    Some(b)
+                }
+                None => None,
+            };
+            let mut line: Vec<_> = live
+                .into_iter()
+                .filter(|(run, task, _)| breaker.as_ref().is_none_or(|b| b.admits(run, task)))
+                .map(|(run, task, w)| (-w.priority, w.seq, run, task))
+                .collect();
             line.sort();
             let free = size.saturating_sub(held) as usize;
             let mut slots = db!(txn.open_table(POOL_SLOTS))?;
@@ -1251,7 +1397,7 @@ impl Inner {
                 }
             }
         }
-        self.commit_recording(txn, Vec::new())?;
+        self.commit_recording(txn, pool_changes(changed).collect())?;
         Ok(grants)
     }
 

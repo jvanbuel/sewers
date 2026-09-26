@@ -638,6 +638,47 @@ pub struct Pool {
     pub slots: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// Stop handing out slots while what the pool guards is failing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breaker: Option<BreakerSettings>,
+}
+
+/// A pool's circuit breaker. It trips (opens) after `failures` failures of
+/// the pool's tasks that point at what the pool guards, within
+/// `window_secs`: each `external` failure counts, `timeout`s once per DAG
+/// (one slow task shouldn't trip it). While open, the pool grants no
+/// slots: its tasks wait instead of failing. After the cooldown it lets
+/// one probe through, the waiting task expected to finish soonest; if the
+/// probe succeeds within `probe_timeout_secs` the breaker closes,
+/// otherwise it opens again for twice as long.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BreakerSettings {
+    pub failures: u32,
+    pub window_secs: u64,
+    pub cooldown_secs: u64,
+    pub probe_timeout_secs: u64,
+}
+
+/// Where a pool's breaker is.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum BreakerState {
+    /// Slots are handed out as usual.
+    #[default]
+    Closed,
+    /// No slots until `until`; `cooldown_secs` is how long this opening
+    /// lasts (it doubles each time a probe fails).
+    Open {
+        until: DateTime<Utc>,
+        cooldown_secs: u64,
+    },
+    /// Only the probe gets a slot; it must succeed by `deadline`.
+    HalfOpen {
+        probe_run: String,
+        probe_task: String,
+        deadline: DateTime<Utc>,
+        cooldown_secs: u64,
+    },
 }
 
 /// A pool and how it is used right now.
@@ -648,6 +689,9 @@ pub struct PoolStatus {
     pub running: u32,
     /// Tasks waiting for a slot, of runs whose scheduler is alive.
     pub waiting: u32,
+    /// Always `Closed` for a pool without a breaker.
+    #[serde(default)]
+    pub breaker: BreakerState,
 }
 
 /// A queued task of a run asking for a slot of its pool.
@@ -657,6 +701,10 @@ pub struct SlotRequest {
     pub pool: String,
     /// Higher goes first; equal priorities go in the order they asked.
     pub priority: i32,
+    /// How long the task usually takes, if known (for choosing a
+    /// breaker's probe: the one expected to finish soonest).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_secs: Option<u64>,
 }
 
 /// The answer to a [`SlotRequest`].

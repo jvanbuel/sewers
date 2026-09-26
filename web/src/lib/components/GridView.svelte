@@ -57,8 +57,9 @@
 </div>
 
 <style>
-	/* A plan-view drawing: each task is a pipe, each run a manhole cover
-	   on it, painted by state. */
+	/* A logbook: a row per task, a column per run, and a cover per task
+	   in each run, painted by state. (The pipes are in the graph view:
+	   they join different tasks, not one task's runs.) */
 	.scroll {
 		overflow-x: auto;
 		background: var(--surface);
@@ -93,20 +94,6 @@
 		text-align: center;
 		padding: 0.35rem 0.55rem;
 		position: relative;
-	}
-	/* The pipe running through each task's row. */
-	.grid tbody td::before {
-		content: '';
-		position: absolute;
-		left: 0;
-		right: 0;
-		top: 50%;
-		height: 4px;
-		margin-top: -2px;
-		background: var(--pipe);
-	}
-	.grid tbody td:last-child::before {
-		right: 50%;
 	}
 	.grid th.col a {
 		display: grid;

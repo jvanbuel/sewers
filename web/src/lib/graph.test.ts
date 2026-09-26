@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { layout } from './graph';
+import { COVER_Y, layout } from './graph';
 
 const node = (id: string) => ({ id, runner: 'empty' });
 
@@ -44,14 +44,17 @@ describe('layout', () => {
 		}
 	});
 
-	it('gives each edge endpoints on its nodes', () => {
+	it('runs each pipe between the covers of the tasks it joins', () => {
+		// A plan drawing: every task is a manhole cover (centred at the top
+		// of its box, its name underneath), and a dependency is a pipe from
+		// one cover to the next.
 		const l = layout(['a', 'b'].map(node), [{ from: 'a', to: 'b' }]);
 		const [a, b] = l.nodes;
 		const [e] = l.edges;
-		expect(e.x1).toBe(a.x + a.width);
-		expect(e.y1).toBe(a.y + a.height / 2);
-		expect(e.x2).toBe(b.x);
-		expect(e.y2).toBe(b.y + b.height / 2);
+		expect([e.x1, e.y1]).toEqual([a.x + a.width / 2, a.y + COVER_Y]);
+		expect([e.x2, e.y2]).toEqual([b.x + b.width / 2, b.y + COVER_Y]);
+		// Room for the name below the cover.
+		expect(a.height - COVER_Y).toBeGreaterThanOrEqual(24);
 	});
 
 	it('handles an empty graph', () => {

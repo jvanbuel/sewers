@@ -26,11 +26,17 @@ export interface Layout {
 	height: number;
 }
 
-const NODE_W = 160;
-const NODE_H = 36;
-const GAP_X = 64;
-const GAP_Y = 16;
+const NODE_W = 150;
+const NODE_H = 62;
+const GAP_X = 36;
+const GAP_Y = 10;
 const PAD = 16;
+
+/** Distance between the centres of adjacent layers. */
+export const LAYER_STEP = NODE_W + GAP_X;
+
+/** Where a task's cover sits within its box, from the top. */
+export const COVER_Y = 18;
 
 /**
  * Lays a DAG out left to right in layers: a task sits one layer after its
@@ -91,7 +97,13 @@ export function layout(nodes: GraphNode[], edges: GraphEdge[]): Layout {
 		const b = byId.get(e.to);
 		if (!a || !b) return [];
 		return [
-			{ ...e, x1: a.x + a.width, y1: a.y + a.height / 2, x2: b.x, y2: b.y + b.height / 2 }
+			{
+				...e,
+				x1: a.x + a.width / 2,
+				y1: a.y + COVER_Y,
+				x2: b.x + b.width / 2,
+				y2: b.y + COVER_Y
+			}
 		];
 	});
 	const rows = Math.max(0, ...layers.map((l) => l?.length ?? 0));

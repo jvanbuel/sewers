@@ -193,6 +193,10 @@ describe("GraphView", () => {
       "running",
     );
     expect(container.querySelectorAll("path[data-edge]")).toHaveLength(1);
+    // Each task is a manhole cover with its name.
+    const a = container.querySelector('[data-task="a"]')!;
+    expect(a.querySelector("circle.cover")).not.toBeNull();
+    expect(a).toHaveTextContent("a");
   });
 });
 

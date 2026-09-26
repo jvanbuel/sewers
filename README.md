@@ -217,6 +217,46 @@ memory and unusable images are the task's fault and aren't retried, an
 image that keeps failing to pull is external. See
 `docs/design/plugins.md` for the design.
 
+### Portable tasks: `type: container`, bound by the deployment
+
+A task that says *where* it runs (`type: k8s`, `namespace: data`) can only
+run there. A **portable** task says only *what* it runs:
+
+```yaml
+tasks:
+  - id: load
+    run:
+      type: container
+      image: ghcr.io/acme/etl:1.4
+      command: [python, load.py]
+      env: { REGION: eu }
+      resources: { cpu: 500m, memory: 2Gi }   # Kubernetes quantities
+```
+
+and a **deployment file** says which backend runs containers here, and
+with what settings:
+
+```yaml
+# deploy/laptop.yaml                     # deploy/prod.yaml
+bind:                                    bind:
+  container:                               container:
+    backend: docker                          backend: k8s
+    settings: { network: host }              settings: { namespace: data, service_account: etl }
+```
+
+```sh
+sewers --plugin-dir plugins --deployment deploy/prod.yaml serve dags/
+```
+
+Loading the DAG *lowers* each container task to the bound backend's own
+settings (resources become a Job's requests and memory limit, or
+`--cpus`/`--memory`), so the same DAG runs on a laptop and in production
+unchanged. The stored snapshot records the lowered task, so a run is
+re-run where it ran, and a DAG whose binding changed counts as changed.
+The deployment's settings can't override the task's image, command or
+resources; its `env` is a default the task's own variables win over. A
+container task with nothing bound to `container` is refused, saying so.
+
 ### Trigger rules
 
 `trigger_rule` decides when a task may run from its direct upstreams' states.

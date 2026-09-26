@@ -54,7 +54,13 @@ struct Watched {
     attempt: Attempt,
     cursor: Option<String>,
     events: mpsc::UnboundedSender<Event>,
+    /// Which registration this is: a poll's answers only go to the
+    /// registrations it asked about, not to a later watcher of the same
+    /// attempt (a reattach), whose log starts from the beginning.
+    generation: u64,
 }
+
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 type Registry = Arc<Mutex<HashMap<String, Watched>>>;
 
@@ -201,6 +207,7 @@ impl Watching {
                 attempt,
                 cursor: None,
                 events,
+                generation: GENERATION.fetch_add(1, Ordering::Relaxed),
             },
         );
         Self {
@@ -226,12 +233,13 @@ async fn poll<B: Backend>(
         let Some(watched) = watched.upgrade() else {
             return;
         };
-        let attempts: Vec<Attempt> = watched
-            .lock()
-            .unwrap()
-            .values()
-            .map(|w| w.attempt.clone())
-            .collect();
+        let (attempts, asked): (Vec<Attempt>, HashMap<String, u64>) = {
+            let w = watched.lock().unwrap();
+            (
+                w.values().map(|w| w.attempt.clone()).collect(),
+                w.iter().map(|(id, w)| (id.clone(), w.generation)).collect(),
+            )
+        };
         if attempts.is_empty() {
             continue;
         }
@@ -274,6 +282,9 @@ async fn poll<B: Backend>(
         };
         let mut w = watched.lock().unwrap();
         for (id, entry) in w.iter_mut() {
+            if asked.get(id) != Some(&entry.generation) {
+                continue;
+            }
             match &logs {
                 Ok(logs) => {
                     if let Some(chunk) = logs.get(id) {
@@ -291,11 +302,8 @@ async fn poll<B: Backend>(
                         .send(Event::Trouble(format!("cannot read logs: {e}")));
                 }
             }
-            // Only attempts that were asked about get an answer.
-            if attempts.iter().any(|a| &a.context.attempt_id == id) {
-                let status = statuses.get(id).cloned().unwrap_or(AttemptStatus::Missing);
-                let _ = entry.events.send(Event::Status(status));
-            }
+            let status = statuses.get(id).cloned().unwrap_or(AttemptStatus::Missing);
+            let _ = entry.events.send(Event::Status(status));
         }
     }
 }
@@ -311,4 +319,108 @@ fn broadcast(watched: &Registry, event: impl Fn(&str) -> Option<Event>) {
 /// A line in the attempt's log from sewers itself.
 fn note(log: &mut File, msg: String) {
     let _ = writeln!(log, "sewers: {msg}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    /// One attempt, running forever, whose log is `line N` per `logs` call
+    /// since the cursor; `logs` waits for `release` when `hold` is set.
+    #[derive(Default)]
+    struct Slow {
+        hold: AtomicBool,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        calls: AtomicUsize,
+    }
+
+    impl Backend for Slow {
+        fn submit<'a>(&'a self, _: &'a Attempt) -> BoxFuture<'a, Result<SubmitResult, String>> {
+            Box::pin(async { Ok(SubmitResult::Submitted { existed: false }) })
+        }
+        fn status<'a>(
+            &'a self,
+            attempts: &'a [Attempt],
+        ) -> BoxFuture<'a, Result<BTreeMap<String, AttemptStatus>, String>> {
+            Box::pin(async move {
+                Ok(attempts
+                    .iter()
+                    .map(|a| (a.context.attempt_id.clone(), AttemptStatus::Running))
+                    .collect())
+            })
+        }
+        fn logs<'a>(
+            &'a self,
+            requests: &'a [LogRequest],
+        ) -> BoxFuture<'a, Result<BTreeMap<String, LogChunk>, String>> {
+            Box::pin(async move {
+                if self.hold.swap(false, Ordering::SeqCst) {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(requests
+                    .iter()
+                    .map(|r| {
+                        let seen: usize = r.cursor.as_deref().map_or(0, |c| c.parse().unwrap());
+                        let chunk = LogChunk {
+                            text: format!("line {}\n", seen + 1),
+                            cursor: Some((seen + 1).to_string()),
+                        };
+                        (r.attempt.context.attempt_id.clone(), chunk)
+                    })
+                    .collect())
+            })
+        }
+        fn cancel<'a>(&'a self, _: &'a Attempt) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_watcher_doesnt_get_the_old_ones_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = RemoteRunner::new(Slow::default(), Duration::from_millis(10));
+        let ctx = TaskContext {
+            run_id: "r".into(),
+            task_id: "t".into(),
+            try_number: 1,
+            started_at: chrono::Utc::now(),
+            logical_time: chrono::Utc::now(),
+            timeout: None,
+            log_path: dir.path().join("t.log"),
+            partition: None,
+        };
+        let config = RunConfig::new();
+        let slow = runner.backend();
+        // The first watcher reads a few lines...
+        let mut first = Box::pin(runner.run(&config, &ctx));
+        tokio::select! {
+            _ = &mut first => unreachable!(),
+            _ = tokio::time::sleep(Duration::from_millis(60)) => {}
+        }
+        // ...a poll for it gets under way...
+        slow.hold.store(true, Ordering::SeqCst);
+        tokio::select! {
+            _ = &mut first => unreachable!(),
+            _ = slow.entered.notified() => {}
+        }
+        // ...and it goes, and a second watcher of the attempt arrives.
+        drop(first);
+        let second = runner.run(&config, &ctx);
+        tokio::pin!(second);
+        tokio::select! {
+            _ = &mut second => unreachable!(),
+            _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+        }
+        slow.release.notify_one();
+        let _ = tokio::time::timeout(Duration::from_millis(100), &mut second).await;
+        let log = std::fs::read_to_string(&ctx.log_path).unwrap();
+        assert!(
+            log.starts_with("line 1\n"),
+            "the second watcher reads from the start: {log}"
+        );
+    }
 }

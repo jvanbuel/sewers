@@ -262,7 +262,8 @@ async fn a_timeout_removes_the_container() {
 
 #[tokio::test]
 async fn finished_containers_are_cleaned_up_after_a_while() {
-    let Some(d) = Docker::new("gc", Some(0)) else {
+    // Not 0: other tests' containers, just finished, must survive a sweep.
+    let Some(d) = Docker::new("gc", Some(2)) else {
         return;
     };
     let first = d.ctx("a", None);
@@ -271,7 +272,8 @@ async fn finished_containers_are_cleaned_up_after_a_while() {
         TaskOutcome::Success
     );
     assert_eq!(containers(&first.attempt_id()), 1);
-    // Submitting the next attempt sweeps up the finished one.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    // Submitting the next attempt sweeps up the one finished long enough.
     let second = d.ctx("b", None);
     assert_eq!(
         d.plugin.run(&d.config("true"), &second).await,
@@ -343,4 +345,55 @@ async fn a_scheduler_taking_over_reattaches_to_the_container() {
     assert_eq!(log.matches("done\n").count(), 1, "{log}");
     // Cleaned up with the test's other containers (by run id label).
     let _ = Command::new("docker").args(["rm", "-f", &attempt]).output();
+}
+
+/// `type: container`, bound to Docker by the deployment, through the
+/// scheduler: the snapshot says docker, and the resources arrive.
+#[tokio::test(flavor = "multi_thread")]
+async fn container_payloads_run_on_docker_when_bound_to_it() {
+    let Some(d) = Docker::new("payload", None) else {
+        return;
+    };
+    assert_eq!(d.plugin.payloads(), ["container"]);
+    let mut registry = RunnerRegistry::new();
+    registry.register(d.plugin.clone());
+    registry
+        .apply(&serde_json::from_value(serde_json::json!({
+            "bind": {"container": {"backend": "docker", "settings": {"pull": "never", "network": "none"}}}
+        })).unwrap())
+        .unwrap();
+    let registry = Arc::new(registry);
+    let yaml = format!(
+        "name: {}\ntasks:\n  - {{ id: t, run: {{ type: container, image: {IMAGE}, command: [sh, -c, 'echo hi from a container'], resources: {{ cpu: 500m, memory: 64Mi }} }} }}\n",
+        d.run_id
+    );
+    let dag = Dag::from_yaml_str(&yaml, d.dir.path(), &registry).unwrap();
+    assert_eq!(dag.spec().tasks[0].run.kind, "docker");
+    let store = MemoryStore::new();
+    let sched = Scheduler::new(store.clone(), registry.clone(), d.dir.path().join("logs"));
+    let (run_id, state) = sched.trigger(&dag).await.unwrap();
+    assert_eq!(state, RunState::Success);
+    let ti = &store.task_instances(&run_id).await.unwrap()["t"];
+    let log = std::fs::read_to_string(ti.log_path.as_ref().unwrap()).unwrap();
+    assert_eq!(log, "hi from a container\n");
+    let ctx = TaskContext {
+        run_id: run_id.clone(),
+        ..d.ctx("t", None)
+    };
+    let out = Command::new("docker")
+        .args([
+            "inspect",
+            "--format",
+            "{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}} {{.HostConfig.NetworkMode}}",
+            &ctx.attempt_id(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        format!("500000000 {} none", 64 << 20)
+    );
+    let _ = Command::new("docker")
+        .args(["rm", "-f", &ctx.attempt_id()])
+        .output();
 }

@@ -55,9 +55,14 @@ def status(job, now):
 
 
 if call == "describe":
-    print(json.dumps({"protocol": 2, "poll_ms": 50}))
+    print(json.dumps({"protocol": 2, "poll_ms": 50, "payloads": ["container"]}))
 elif call == "prepare":
-    print(json.dumps({"config": req["config"]}))
+    if req.get("payload") == "container":
+        # A container becomes an `ok` attempt, run where the settings say.
+        print(json.dumps({"config": {"mode": "ok", "image": req["config"]["image"],
+                                     "where": req.get("settings", {}).get("where")}}))
+    else:
+        print(json.dumps({"config": req["config"]}))
 elif call == "submit":
     a = req["context"]["attempt_id"]
     record([a])

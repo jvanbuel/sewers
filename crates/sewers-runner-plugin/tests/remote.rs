@@ -245,3 +245,19 @@ async fn a_timeout_cancels_the_attempt() {
     );
     assert!(!f.state(&format!("{}.json", ctx.attempt_id())).exists());
 }
+
+#[test]
+fn plugins_lower_the_payloads_they_run() {
+    let f = Fake::new();
+    assert_eq!(f.plugin.payloads(), ["container"]);
+    let payload: RunConfig = serde_json::from_str(r#"{"image":"etl:1"}"#).unwrap();
+    let settings: RunConfig = serde_json::from_str(r#"{"where":"eu"}"#).unwrap();
+    let lowered = f
+        .plugin
+        .lower("container", payload, &settings, f.dir.path())
+        .unwrap();
+    assert_eq!(
+        serde_json::Value::Object(lowered),
+        serde_json::json!({"mode": "ok", "image": "etl:1", "where": "eu"})
+    );
+}

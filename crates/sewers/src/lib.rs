@@ -39,6 +39,8 @@ pub struct DefaultRunnerOptions {
     /// Directories holding plugins: executables named
     /// `sewers-runner-<type>` (see `sewers_runner_plugin::protocol`).
     pub plugin_dirs: Vec<PathBuf>,
+    /// Which backend runs each portable payload type (`type: container`).
+    pub deployment: Option<Deployment>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -50,6 +52,8 @@ pub enum RunnerSetupError {
     Plugin(#[from] sewers_runner_plugin::PluginError),
     #[error("plugin {} would replace the built-in `{kind}` type", path.display())]
     PluginShadows { kind: String, path: PathBuf },
+    #[error("deployment: {0}")]
+    Deployment(ConfigError),
 }
 
 /// A registry with every runner compiled into this build (always `empty`,
@@ -72,6 +76,9 @@ pub fn default_runners(options: DefaultRunnerOptions) -> Result<RunnerRegistry, 
             });
         }
         registry.register(plugin);
+    }
+    if let Some(d) = &options.deployment {
+        registry.apply(d).map_err(RunnerSetupError::Deployment)?;
     }
     Ok(registry)
 }

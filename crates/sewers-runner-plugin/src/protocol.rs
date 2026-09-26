@@ -66,6 +66,10 @@ pub struct Describe {
     /// How often to poll, in milliseconds (version 2; default 2000).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub poll_ms: Option<u64>,
+    /// Portable payload types it runs (e.g. `container`): a deployment can
+    /// bind them to it, and `prepare` then gets such payloads to lower.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub payloads: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -74,6 +78,13 @@ pub struct PrepareRequest {
     pub config: RunConfig,
     /// The DAG file's directory, to resolve relative paths against.
     pub base_dir: PathBuf,
+    /// Set when `config` is a portable payload of this type (one of
+    /// `Describe::payloads`), to turn into the plugin's own settings,
+    /// together with the deployment's `settings` for this plugin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<String>,
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub settings: RunConfig,
 }
 
 /// Either the normalised config or why it is invalid.

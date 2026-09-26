@@ -314,6 +314,11 @@ pub enum DagError {
         kind: String,
         known: String,
     },
+    #[error(
+        "task `{task}` is a `{payload}`, but no backend runs `{payload}` tasks here \
+         (bind one in the deployment file: `bind: {{ {payload}: {{ backend: … }} }}`)"
+    )]
+    UnboundPayload { task: String, payload: String },
     #[error("task `{task}` has an invalid `{kind}` config: {reason}")]
     InvalidRunConfig {
         task: String,

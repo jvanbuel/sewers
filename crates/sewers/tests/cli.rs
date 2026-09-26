@@ -954,3 +954,86 @@ fn files_under(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     }
     out
 }
+
+#[cfg(unix)]
+#[test]
+fn a_deployment_file_decides_where_containers_run() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let plugins = dir.path().join("plugins");
+    std::fs::create_dir(&plugins).unwrap();
+    // A backend that "runs" containers by saying where it would.
+    let plugin = plugins.join("sewers-runner-fakepod");
+    std::fs::write(
+        &plugin,
+        r#"#!/usr/bin/env python3
+import json, sys
+call = sys.argv[1]
+if call == "describe":
+    print(json.dumps({"protocol": 1, "payloads": ["container"]}))
+elif call == "prepare":
+    req = json.load(sys.stdin)
+    config = req["config"]
+    if req.get("payload") == "container":
+        config = {"image": config["image"], "zone": req["settings"]["zone"]}
+    print(json.dumps({"config": config}))
+elif call == "run":
+    req = json.load(sys.stdin)
+    c = req["config"]
+    sys.stderr.write("ran %s in %s\n" % (c["image"], c["zone"]))
+    print(json.dumps({"outcome": "success"}))
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        dir.path().join("etl.yaml"),
+        "name: etl\ntasks:\n  - { id: load, run: { type: container, image: etl:1.4 } }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("deploy.yaml"),
+        "bind:\n  container: { backend: fakepod, settings: { zone: eu-west } }\n",
+    )
+    .unwrap();
+
+    // Without a deployment, nothing runs containers.
+    let out = sewers(dir.path())
+        .env("SEWERS_PLUGIN_DIR", &plugins)
+        .args(["validate", "etl.yaml"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("no backend runs `container` tasks"), "{err}");
+
+    let out = sewers(dir.path())
+        .env("SEWERS_PLUGIN_DIR", &plugins)
+        .env("SEWERS_DEPLOYMENT", dir.path().join("deploy.yaml"))
+        .args(["run", "etl.yaml"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let logs = files_under(&dir.path().join("logs"));
+    let log = std::fs::read_to_string(logs.iter().find(|p| p.ends_with("attempt-1.log")).unwrap())
+        .unwrap();
+    assert_eq!(log.trim(), "ran etl:1.4 in eu-west");
+
+    // A binding to a backend that doesn't exist stops sewers at once.
+    std::fs::write(
+        dir.path().join("bad.yaml"),
+        "bind:\n  container: { backend: nomad }\n",
+    )
+    .unwrap();
+    let out = sewers(dir.path())
+        .env("SEWERS_PLUGIN_DIR", &plugins)
+        .args(["--deployment", "bad.yaml", "validate", "etl.yaml"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("nomad"));
+}

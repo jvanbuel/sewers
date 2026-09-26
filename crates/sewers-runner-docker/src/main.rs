@@ -78,6 +78,7 @@ fn main() {
         "describe" => answer(&Describe {
             protocol: 2,
             reattach: true,
+            payloads: vec![sewers_core::payload::CONTAINER.into()],
             poll_ms: std::env::var("SEWERS_DOCKER_POLL_MS")
                 .ok()
                 .and_then(|v| v.parse().ok()),
@@ -124,7 +125,16 @@ fn parse_config(config: &sewers_core::RunConfig) -> Result<Config, String> {
 
 fn prepare(req: PrepareRequest) -> PrepareResponse {
     let check = || -> Result<Config, String> {
-        let mut c = parse_config(&req.config)?;
+        let config = match req.payload.as_deref() {
+            None => req.config.clone(),
+            Some(sewers_core::payload::CONTAINER) => {
+                let payload = serde_json::from_value(Value::Object(req.config.clone()))
+                    .map_err(|e| e.to_string())?;
+                lower_container(payload, &req.settings)?
+            }
+            Some(other) => return Err(format!("can't run `{other}` tasks")),
+        };
+        let mut c = parse_config(&config)?;
         if c.image.trim().is_empty() {
             return Err("`image` must not be empty".into());
         }
@@ -155,6 +165,53 @@ fn prepare(req: PrepareRequest) -> PrepareResponse {
         },
         Err(error) => PrepareResponse::Error { error },
     }
+}
+
+/// A portable container, run with the deployment's `settings` for Docker
+/// (e.g. `network`, `volumes`, `pull`).
+fn lower_container(
+    p: sewers_core::payload::Container,
+    settings: &sewers_core::RunConfig,
+) -> Result<sewers_core::RunConfig, String> {
+    let mut c = settings.clone();
+    c.insert("image".into(), p.image.into());
+    if !p.command.is_empty() {
+        c.insert(
+            "command".into(),
+            serde_json::to_value(p.command).expect("strings"),
+        );
+    }
+    if !p.args.is_empty() {
+        c.insert(
+            "args".into(),
+            serde_json::to_value(p.args).expect("strings"),
+        );
+    }
+    // The deployment's variables, then the task's.
+    let mut env: BTreeMap<String, String> = match settings.get("env") {
+        Some(e) => serde_json::from_value(e.clone()).map_err(|e| format!("settings `env`: {e}"))?,
+        None => BTreeMap::new(),
+    };
+    env.extend(p.env);
+    if !env.is_empty() {
+        c.insert("env".into(), serde_json::to_value(env).expect("strings"));
+    }
+    if let Some(r) = p.resources {
+        if let Some(cpu) = r.cpu {
+            let millis = sewers_core::payload::cpu_millis(&cpu)?;
+            c.insert("cpus".into(), (millis as f64 / 1000.0).into());
+        }
+        if let Some(memory) = r.memory {
+            // Plain bytes, which docker takes as they are.
+            c.insert(
+                "memory".into(),
+                sewers_core::payload::memory_bytes(&memory)?
+                    .to_string()
+                    .into(),
+            );
+        }
+    }
+    Ok(c)
 }
 
 /// `docker run -d` arguments for the attempt.

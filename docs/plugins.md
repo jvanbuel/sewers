@@ -55,6 +55,22 @@ Validates and normalises one task's settings, when its DAG is loaded
 {"config": {"image": "busybox"}, "base_dir": "/srv/dags"}
 ```
 
+**Payloads.** A plugin that lists payload types in `describe`
+(`"payloads": ["container"]`) can be bound to them by a deployment file.
+For such tasks `prepare` gets the task's portable payload, the payload
+type, and the deployment's settings for the plugin, and answers with its
+own settings (which are then `prepare`d again, like any task's):
+
+```json
+{"config": {"image": "etl:1.4", "resources": {"cpu": "500m", "memory": "2Gi"}},
+ "base_dir": "/srv/dags", "payload": "container",
+ "settings": {"namespace": "data"}}
+```
+
+The `container` payload is defined in `sewers_core::payload::Container`
+(`image`, `command`, `args`, `env`, and `resources` in Kubernetes
+quantities; sewers checks it before the plugin sees it).
+
 `base_dir` is the DAG file's directory, to resolve relative paths against.
 Answer either the normalised settings, which are what `run` will get (and
 what is stored with the run), or why they are wrong, which fails the DAG:
@@ -114,8 +130,9 @@ exit 0.
 
 ## Version 2
 
-`describe` answers `{"protocol": 2, "poll_ms": 2000}` (`poll_ms`: how
-often sewers polls; optional). Version-2 attempts always outlive the
+`describe` answers `{"protocol": 2, "poll_ms": 2000, "payloads": ["container"]}`
+(`poll_ms`: how often sewers polls; `payloads`: see `prepare`; both
+optional). Version-2 attempts always outlive the
 scheduler, so the rules of [reattaching](#work-that-outlives-the-scheduler-reattach)
 apply: name the work after `attempt_id`, and make `submit` find what is
 already there.

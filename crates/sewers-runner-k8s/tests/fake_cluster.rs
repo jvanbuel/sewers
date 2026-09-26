@@ -333,3 +333,47 @@ async fn futures_all<F: std::future::Future + Unpin>(mut futs: Vec<F>) -> Vec<F:
     .await;
     results.into_iter().map(Option::unwrap).collect()
 }
+
+#[tokio::test]
+async fn container_payloads_become_jobs_where_the_deployment_says() {
+    let c = Cluster::new();
+    assert_eq!(c.plugin.payloads(), ["container"]);
+    let payload: RunConfig = serde_json::from_str(
+        r#"{"image":"fake/ok","command":["./load"],"env":{"REGION":"eu"},
+            "resources":{"cpu":"500m","memory":"1Gi"}}"#,
+    )
+    .unwrap();
+    let settings: RunConfig = serde_json::from_str(
+        r#"{"namespace":"data","service_account":"etl","env":{"REGION":"us","TIER":"batch"}}"#,
+    )
+    .unwrap();
+    let mut config = c
+        .plugin
+        .lower("container", payload, &settings, c.dir.path())
+        .unwrap();
+    c.plugin.prepare(&mut config, c.dir.path()).unwrap();
+    let ctx = c.ctx(None);
+    assert_eq!(c.plugin.run(&config, &ctx).await, TaskOutcome::Success);
+    let job = c.job(&ctx).unwrap();
+    assert_eq!(job["namespace"], "data");
+    let pod = &job["manifest"]["spec"]["template"]["spec"];
+    assert_eq!(pod["serviceAccountName"], "etl");
+    let container = &pod["containers"][0];
+    assert_eq!(container["image"], "fake/ok");
+    assert_eq!(
+        container["resources"],
+        serde_json::json!({"requests": {"cpu": "500m", "memory": "1Gi"}, "limits": {"memory": "1Gi"}})
+    );
+    let env = container["env"].to_string();
+    // The task's variables win over the deployment's.
+    assert!(env.contains(r#"{"name":"REGION","value":"eu"}"#), "{env}");
+    assert!(env.contains(r#"{"name":"TIER","value":"batch"}"#), "{env}");
+    // Settings that make no sense for a Job are refused.
+    let bad: RunConfig = serde_json::from_str(r#"{"namespce":"data"}"#).unwrap();
+    let payload: RunConfig = serde_json::from_str(r#"{"image":"x"}"#).unwrap();
+    let err = c
+        .plugin
+        .lower("container", payload, &bad, c.dir.path())
+        .unwrap_err();
+    assert!(err.0.contains("namespce"), "{err}");
+}

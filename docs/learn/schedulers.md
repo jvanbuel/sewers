@@ -311,6 +311,12 @@ the pool's row (`claim_pool_slots`, `docs/design/pools.md`).
   number; sewers names the Job after a hash of run, task and try, and
   relies on "create fails if it exists"). The same idea underlies
   idempotency keys in payment APIs.
+- **What vs where**: keep the task's *what* (an image and a command) apart
+  from the deployment's *where* (a Kubernetes namespace, a Docker network),
+  and bind them per environment, as Dagster's resources and Terraform's
+  providers do. The question is *when* to bind: at load time (the record
+  says where it ran; sewers) or at dispatch (portable records, but "what
+  did it do?" depends on today's config).
 - **Detach vs cancel**: when a scheduler stops watching, it must let remote
   work run on (someone will reattach); when a user cancels, it must stop
   it. Conflating the two either kills work on every restart or leaks it on

@@ -92,6 +92,37 @@ submit. Its tests run against the real daemon (`SEWERS_TEST_DOCKER`),
 including a scheduler dying mid-task and another reattaching to the
 container.
 
+## Payloads and bindings: what, apart from where
+
+Airflow's executors decide where a task's *Python* runs, while its
+operators often decide where the *work* runs (a pod, a Databricks
+cluster): "where" ends up in the DAG, and a DAG written for Kubernetes
+doesn't run on a laptop.
+
+- A **payload** is what to run, as data with a schema sewers owns
+  (`sewers_core::payload`; today `container`: image, command, args, env,
+  resources in Kubernetes quantities).
+- A **backend** is a runner that declares which payloads it runs
+  (`TaskRunner::payloads`, a plugin's `describe`) and **lowers** them into
+  its own settings (`TaskRunner::lower`, a plugin's `prepare` with
+  `payload`).
+- A **deployment file** binds each payload type to a backend with
+  settings (namespace, network). Bindings are checked at startup: the
+  backend exists, runs that payload, and its settings don't set the
+  payload's own fields.
+- **Lowering happens when the DAG is loaded**, not when a task starts. The
+  prepared spec, and so the stored snapshot and its hash, names the
+  concrete backend: a run is re-run where it ran (or fails clearly if that
+  backend is gone), and changing a binding changes the DAG's version. The
+  alternative, resolving at dispatch, would keep snapshots portable but
+  make "what did this run do?" depend on today's configuration.
+
+Costs: resources are what both Docker and Kubernetes can express (no
+GPUs, no tolerations yet): the rest goes in the binding's settings, the
+same for every task. One binding per payload type: routing some container
+tasks elsewhere (a GPU cluster) means a concrete `type:` for now; named
+bindings (`runs_on: gpu`) would be the next step.
+
 ## The Kubernetes plugin
 
 `sewers-runner-k8s` runs each attempt as a Job named after the attempt.

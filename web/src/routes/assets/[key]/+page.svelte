@@ -55,9 +55,11 @@
 
 {#if error}<p class="error" role="alert">{error}</p>{/if}
 {#if asset}
-	<h1>{asset.key}</h1>
-	{#if asset.description}<p class="muted">{asset.description}</p>{/if}
-	<p class="small muted">
+	<header class="page-head">
+		<span class="eyebrow">Asset</span>
+		<h1>{asset.key}</h1>
+		{#if asset.description}<p>{asset.description}</p>{/if}
+		<p class="small muted">
 		Written by
 		{#if asset.producer}<a href="/dags/{encodeURIComponent(asset.producer)}">{asset.producer}</a>
 		{:else}a system outside sewers{/if}.
@@ -69,6 +71,7 @@
 				>{/each}.
 		{/if}
 	</p>
+	</header>
 
 	<h2>Partitions</h2>
 	{#if asset.partitions}

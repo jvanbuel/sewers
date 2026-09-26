@@ -48,11 +48,17 @@
 <style>
 	.scroll {
 		overflow: auto;
+		background: var(--surface);
+		border: 1px solid var(--border);
+		border-radius: 8px;
+		padding: 0.5rem;
 	}
+	/* Pipes between chambers. */
 	.edge {
 		fill: none;
-		stroke: var(--border-strong);
-		stroke-width: 1.5;
+		stroke: var(--pipe);
+		stroke-width: 4;
+		stroke-linecap: round;
 	}
 	.node {
 		cursor: pointer;
@@ -60,13 +66,26 @@
 	.node rect {
 		fill: var(--state-bg);
 		stroke: var(--state-border);
+		stroke-width: 2;
+	}
+	.node:hover rect,
+	.node:focus-visible rect {
+		stroke: var(--text);
+	}
+	.node:focus-visible {
+		outline: none;
 	}
 	.node text {
-		fill: var(--text);
-		font-size: 13px;
+		fill: var(--state-fg);
+		font-family: var(--font-mono);
+		font-size: 12.5px;
+		font-weight: 500;
 	}
 	.node .runner {
 		fill: var(--muted);
-		font-size: 11px;
+		font-family: var(--font-body);
+		font-size: 10px;
+		text-transform: uppercase;
+		letter-spacing: 0.08em;
 	}
 </style>

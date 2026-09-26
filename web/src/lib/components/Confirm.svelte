@@ -6,7 +6,8 @@
 		action,
 		onDone,
 		disabled = false,
-		danger = false
+		danger = false,
+		primary = false
 	}: {
 		label: string;
 		prompt: string;
@@ -14,6 +15,8 @@
 		onDone?: (result: unknown) => void;
 		disabled?: boolean;
 		danger?: boolean;
+		/** The page's main action. */
+		primary?: boolean;
 	} = $props();
 
 	let asking = $state(false);
@@ -38,11 +41,14 @@
 <span class="confirm">
 	{#if asking}
 		<span class="prompt">{prompt}</span>
-		<button class:danger onclick={go} disabled={busy}>Yes, {label.toLowerCase()}</button>
+		<button class:danger class:primary={!danger} onclick={go} disabled={busy}
+			>Yes, {label.toLowerCase()}</button
+		>
 		<button onclick={() => (asking = false)} disabled={busy}>Never mind</button>
 	{:else}
 		<button
 			class:danger
+			class:primary
 			{disabled}
 			onclick={() => {
 				asking = true;

@@ -46,12 +46,14 @@
 {#if error}
 	<p class="error" role="alert">{error}</p>
 {:else if dag}
-	<h1>
-		{dag.name}
-		{#if dag.paused}<span class="tag">paused</span>{/if}
-	</h1>
-	{#if dag.description}<p class="muted">{dag.description}</p>{/if}
-	<p class="small muted">
+	<header class="page-head">
+		<span class="eyebrow">DAG</span>
+		<h1>
+			{dag.name}
+			{#if dag.paused}<span class="tag">paused</span>{/if}
+		</h1>
+		{#if dag.description}<p>{dag.description}</p>{/if}
+		<p class="small muted">
 		{#if dag.schedule}Schedule <code>{dag.schedule}</code> (UTC){#if dag.next_fire && !dag.paused},
 				next {formatTime(dag.next_fire, prefs.tz)}{/if}.
 		{:else}No schedule.{/if}
@@ -66,7 +68,8 @@
 				>{/each}
 			{dag.inputs.length === 1 ? 'is' : 'are'} materialized.
 		{/if}
-	</p>
+		</p>
+	</header>
 	<DagActions {dag} actions={api} onChange={() => load(name)} />
 	<div class="tabs" role="tablist">
 		<button role="tab" aria-selected={tab === 'grid'} onclick={() => (tab = 'grid')}>Grid</button>
@@ -85,12 +88,30 @@
 <style>
 	.tabs {
 		display: flex;
-		gap: 0.5rem;
-		align-items: center;
-		margin: 1rem 0;
+		gap: 0.25rem;
+		align-items: flex-end;
+		margin: 1.5rem 0 0.75rem;
+		border-bottom: 2px solid var(--border);
+	}
+	.tabs button {
+		border: 0;
+		border-bottom: 3px solid transparent;
+		border-radius: 0;
+		background: none;
+		color: var(--muted);
+		padding: 0.4rem 0.8rem;
+		margin-bottom: -2px;
+	}
+	.tabs button:hover:not(:disabled) {
+		color: var(--text);
 	}
 	.tabs [aria-selected='true'] {
-		border-color: var(--accent);
-		color: var(--accent);
+		border-bottom-color: var(--accent);
+		color: var(--text);
+	}
+	.tabs a {
+		margin-left: auto;
+		padding: 0.4rem 0;
+		font-size: 0.88rem;
 	}
 </style>

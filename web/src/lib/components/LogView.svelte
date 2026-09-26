@@ -50,13 +50,15 @@
 
 <style>
 	.log {
-		background: var(--surface-2);
-		border: 1px solid var(--border);
-		border-radius: 6px;
-		padding: 0.75rem;
+		background: var(--iron);
+		color: var(--iron-text);
+		border-radius: 8px;
+		padding: 0.9rem 1rem;
 		max-height: 60vh;
 		overflow: auto;
 		white-space: pre-wrap;
 		margin: 0;
+		font-size: 0.82rem;
+		line-height: 1.6;
 	}
 </style>

@@ -57,29 +57,90 @@
 </div>
 
 <style>
+	/* A plan-view drawing: each task is a pipe, each run a manhole cover
+	   on it, painted by state. */
 	.scroll {
 		overflow-x: auto;
+		background: var(--surface);
+		border: 1px solid var(--border);
+		border-radius: 8px;
+		padding: 0.5rem 0.75rem 0.75rem;
+	}
+	.grid {
+		width: auto;
+		border-collapse: separate;
+		border-spacing: 0;
+	}
+	.grid tbody tr:hover {
+		background: none;
+	}
+	.grid th,
+	.grid td {
+		border: 0;
+	}
+	.grid tbody th {
+		font-family: var(--font-mono);
+		font-size: 0.82rem;
+		font-weight: 500;
+		color: var(--text);
+		text-transform: none;
+		letter-spacing: 0;
+		padding: 0.35rem 1rem 0.35rem 0.25rem;
+		white-space: nowrap;
 	}
 	.grid td,
 	.grid th.col {
 		text-align: center;
-		padding: 0.2rem;
+		padding: 0.35rem 0.55rem;
+		position: relative;
+	}
+	/* The pipe running through each task's row. */
+	.grid tbody td::before {
+		content: '';
+		position: absolute;
+		left: 0;
+		right: 0;
+		top: 50%;
+		height: 4px;
+		margin-top: -2px;
+		background: var(--pipe);
+	}
+	.grid tbody td:last-child::before {
+		right: 50%;
 	}
 	.grid th.col a {
 		display: grid;
 		justify-items: center;
-		gap: 0.2rem;
+		gap: 0.3rem;
+		text-decoration: none;
 	}
 	.label {
 		white-space: nowrap;
-		font-variant-numeric: tabular-nums;
+		font-family: var(--font-mono);
+		font-size: 0.72rem;
+		font-weight: 500;
+		color: var(--muted);
+		text-transform: none;
+		letter-spacing: 0;
+	}
+	a:hover .label {
+		color: var(--accent);
 	}
 	.cell {
+		position: relative;
 		display: inline-block;
-		width: 1.1rem;
-		height: 1.1rem;
-		border-radius: 4px;
+		width: 1.25rem;
+		height: 1.25rem;
+		border-radius: 50%;
 		background: var(--state-bg);
-		border: 1px solid var(--state-border);
+		border: 2px solid var(--state-border);
+		/* The cover's inner ring. */
+		box-shadow: inset 0 0 0 2px var(--state-bg), inset 0 0 0 3px var(--state-border);
+		vertical-align: middle;
+		transition: transform 0.12s;
+	}
+	td a:hover .cell,
+	th a:hover .cell {
+		transform: scale(1.18);
 	}
 </style>

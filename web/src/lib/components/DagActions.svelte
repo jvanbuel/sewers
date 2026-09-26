@@ -52,6 +52,7 @@
 				<label>Partition <input bind:value={partition} placeholder="e.g. 2026-09-23" /></label>
 			{/if}
 			<Confirm
+				primary
 				label="Trigger run"
 				prompt={partitioned
 					? `Queue a run of ${dag.name} for ${partition}?`

@@ -64,14 +64,16 @@
 {#if error}
 	<p class="error" role="alert">{error}</p>
 {:else if run}
-	<h1>{run.run_id} <span class="run-state"><StateBadge state={run.state} /></span></h1>
+	<header class="page-head">
+		<span class="eyebrow">Run of <a href="/dags/{encodeURIComponent(run.dag)}">{run.dag}</a></span>
+		<h1 class="run-id">{run.run_id} <span class="run-state"><StateBadge state={run.state} /></span></h1>
+		<p class="small muted">
+			for {formatTime(run.logical_time, prefs.tz)} · {run.trigger}
+			{#if run.partition}· partition <code>{run.partition}</code>{/if}
+			{#if run.started_at}· took {duration(run.started_at, run.ended_at ?? null)}{/if}
+		</p>
+	</header>
 	<RunActions {run} {allowed} cancel={api.cancel} onChange={() => load(runId)} />
-	<p class="small muted">
-		<a href="/dags/{encodeURIComponent(run.dag)}">{run.dag}</a> · for
-		{formatTime(run.logical_time, prefs.tz)} · {run.trigger}
-		{#if run.partition}· partition <code>{run.partition}</code>{/if}
-		{#if run.started_at}· {duration(run.started_at, run.ended_at ?? null)}{/if}
-	</p>
 	{#if graph}<GraphView {graph} {states} onSelect={select} />{/if}
 	<h2>Tasks</h2>
 	<TaskList {tasks} {selected} onSelect={select} />
@@ -98,3 +100,22 @@
 {:else}
 	<p class="muted">Loading…</p>
 {/if}
+
+<style>
+	/* Run ids are identifiers: set them like the rest of the data. */
+	.run-id {
+		font-family: var(--font-mono);
+		font-weight: 500;
+		font-size: 1.35rem;
+		letter-spacing: 0;
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.6rem;
+	}
+	.eyebrow a {
+		color: inherit;
+		text-decoration: underline;
+		text-underline-offset: 2px;
+	}
+</style>

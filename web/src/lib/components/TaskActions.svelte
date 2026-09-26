@@ -27,8 +27,8 @@
 </script>
 
 {#if canClear || canMark}
-<fieldset class="task-actions">
-	<legend class="small muted">Task {task.task_id}</legend>
+<div class="task-actions" role="group" aria-label="Task {task.task_id}">
+	<span class="caption">Task <code>{task.task_id}</code></span>
 	{#if finished}
 		{#if canClear}
 		<Confirm
@@ -62,17 +62,29 @@
 	{:else}
 		<p class="small muted">Clear or mark tasks once the run has finished.</p>
 	{/if}
-</fieldset>
+</div>
 {/if}
 
 <style>
+	.caption {
+		font-size: 0.7rem;
+		font-weight: 700;
+		text-transform: uppercase;
+		letter-spacing: 0.1em;
+		color: var(--muted);
+		margin-right: 0.25rem;
+	}
+	.caption code {
+		text-transform: none;
+		letter-spacing: 0;
+		color: var(--text);
+		font-size: 0.8rem;
+	}
 	.task-actions {
-		border: 0;
-		padding: 0;
 		display: flex;
 		gap: 0.5rem;
 		flex-wrap: wrap;
 		align-items: center;
-		margin: 0.5rem 0;
+		margin: 0.9rem 0 0.5rem;
 	}
 </style>

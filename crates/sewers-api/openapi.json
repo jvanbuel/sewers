@@ -644,6 +644,15 @@
             }
           },
           {
+            "name": "failure",
+            "in": "query",
+            "description": "Only runs with a task whose last failure was of this kind.",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/FailureKind"
+            }
+          },
+          {
             "name": "cursor",
             "in": "query",
             "description": "From the previous page's `next`.",
@@ -1134,6 +1143,15 @@
             "required": false,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "failure",
+            "in": "query",
+            "description": "Only runs with a task whose last failure was of this kind.",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/FailureKind"
             }
           },
           {
@@ -2030,6 +2048,25 @@
                 "type": "string",
                 "enum": [
                   "materialized"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A pool was created, resized or deleted, or its slots or waiting\nline changed.",
+            "required": [
+              "pool",
+              "type"
+            ],
+            "properties": {
+              "pool": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "pool_changed"
                 ]
               }
             }
@@ -3028,6 +3065,14 @@
               "null"
             ],
             "description": "Where the latest attempt's log is (on the scheduler's host for now)."
+          },
+          "retry_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "For a task waiting to retry: when it will."
           },
           "started_at": {
             "type": [

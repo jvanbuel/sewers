@@ -127,6 +127,8 @@ pub(crate) struct RunsParams {
     /// Comma-separated run states, e.g. `running,queued`.
     state: Option<String>,
     partition: Option<String>,
+    /// Only runs with a task whose last failure was of this kind.
+    failure: Option<crate::dto::FailureKind>,
     /// From the previous page's `next`.
     cursor: Option<String>,
     /// Page size (default 50, at most 500).
@@ -140,6 +142,8 @@ pub(crate) struct DagRunsParams {
     /// Comma-separated run states, e.g. `running,queued`.
     state: Option<String>,
     partition: Option<String>,
+    /// Only runs with a task whose last failure was of this kind.
+    failure: Option<crate::dto::FailureKind>,
     /// From the previous page's `next`.
     cursor: Option<String>,
     /// Page size (default 50, at most 500).
@@ -158,6 +162,7 @@ async fn list(state: &AppState, params: RunsParams) -> ApiResult<RunList> {
         dag: params.dag,
         states: parse_states(params.state.as_deref())?,
         partition: params.partition,
+        failure: params.failure.map(Into::into),
         after: params.cursor.as_deref().map(decode_cursor).transpose()?,
         limit: params.limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT),
     };
@@ -183,6 +188,7 @@ async fn list_readable(
         dag: None,
         states: parse_states(params.state.as_deref())?,
         partition: params.partition,
+        failure: params.failure.map(Into::into),
         after: params.cursor.as_deref().map(decode_cursor).transpose()?,
         limit,
     };
@@ -385,6 +391,7 @@ pub(crate) async fn list_dag_runs(
         dag: Some(name),
         state: params.state,
         partition: params.partition,
+        failure: params.failure,
         cursor: params.cursor,
         limit: params.limit,
     };
@@ -452,10 +459,25 @@ pub(crate) async fn get_run_tasks(
     )?;
     let dag = state.snapshot(&run.dag_hash).await?;
     let mut instances = state.store.task_instances(&run_id).await?;
+    let spec = dag.spec();
     let tasks = dag
         .topological_order()
         .filter_map(|id| instances.remove(id))
-        .map(TaskRun::from)
+        .map(|ti| {
+            // When a task waiting to retry will (the same time every
+            // scheduler computes).
+            let retry_at = (ti.state == sewers_core::TaskState::UpForRetry)
+                .then(|| {
+                    let task = dag.task(&ti.task_id)?;
+                    let delay = task.retry_delay(&spec.defaults, &run.run_id, ti.try_number);
+                    Some(ti.ended_at? + chrono::TimeDelta::from_std(delay).ok()?)
+                })
+                .flatten();
+            TaskRun {
+                retry_at,
+                ..TaskRun::from(ti)
+            }
+        })
         .collect();
     Ok(Json(TaskRunList { tasks }))
 }

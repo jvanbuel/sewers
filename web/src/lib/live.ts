@@ -6,15 +6,22 @@ export interface EventSourceLike {
 	close(): void;
 }
 
-/** Event names of the change feed (`ChangeEvent.type`). */
-const KINDS = [
-	'run_created',
-	'run_state',
-	'task_state',
-	'dag_registered',
-	'dag_paused',
-	'command'
-] as const;
+/**
+ * Every event name of the change feed (`ChangeEvent.type`). A record, not a
+ * list, so that a kind added to the API fails type-checking until it is
+ * listed here (a listener missing for a kind silently drops its events).
+ */
+const KIND_SET: Record<ChangeEvent['type'], true> = {
+	run_created: true,
+	run_state: true,
+	task_state: true,
+	dag_registered: true,
+	dag_paused: true,
+	command: true,
+	materialized: true,
+	pool_changed: true
+};
+const KINDS = Object.keys(KIND_SET);
 
 /**
  * One connection to `/api/v1/events`, shared by every subscriber and

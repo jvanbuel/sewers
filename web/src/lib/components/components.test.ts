@@ -27,6 +27,7 @@ import PartitionStrip from "./PartitionStrip.svelte";
 import RunActions from "./RunActions.svelte";
 import TaskActions from "./TaskActions.svelte";
 import TimeZoneToggle from "./TimeZoneToggle.svelte";
+import PoolTable from "./PoolTable.svelte";
 import { prefs } from "../prefs.svelte";
 
 const run = (id: string, state: Run["state"]): Run => ({
@@ -227,6 +228,73 @@ describe("TaskList", () => {
     expect(screen.getByText("upstream failed")).toBeInTheDocument();
     await fireEvent.click(screen.getByRole("button", { name: "extract" }));
     expect(onSelect).toHaveBeenCalledWith("extract");
+  });
+});
+
+describe("TaskList, retries", () => {
+  it("says when a task waiting to retry will", () => {
+    prefs.tz = "utc";
+    render(TaskList, {
+      tasks: [
+        {
+          task_id: "flaky",
+          state: "up_for_retry",
+          try_number: 1,
+          last_error: "exit status 75",
+          failure: "external",
+          retry_at: "2026-09-26T10:01:30Z",
+        },
+      ],
+      selected: null,
+      onSelect: vi.fn(),
+    });
+    expect(screen.getByText(/retries at 2026-09-26 10:01:30 UTC/)).toBeInTheDocument();
+  });
+});
+
+describe("PoolTable", () => {
+  const pools = [
+    { name: "warehouse", slots: 4, running: 4, waiting: 7, description: "the DW" },
+    { name: "api", slots: 1, running: 0, waiting: 0 },
+  ];
+  const actions = () => ({
+    setPool: vi.fn(async (name: string, slots: number) => ({
+      name,
+      slots,
+      running: 0,
+      waiting: 0,
+    })),
+    deletePool: vi.fn(async () => undefined),
+  });
+
+  it("shows how full each pool is", () => {
+    render(PoolTable, { pools, admin: false, actions: actions() });
+    const row = screen.getByRole("row", { name: /warehouse/ });
+    expect(row).toHaveTextContent("4 / 4");
+    expect(row).toHaveTextContent("7 waiting");
+    expect(row).toHaveTextContent("the DW");
+    // Only admins change pools.
+    expect(screen.queryByRole("button")).not.toBeInTheDocument();
+  });
+
+  it("lets admins resize, create and delete pools", async () => {
+    const a = actions();
+    const onChange = vi.fn();
+    render(PoolTable, { pools, admin: true, actions: a, onChange });
+    await fireEvent.input(screen.getByLabelText("Slots of warehouse"), {
+      target: { value: "10" },
+    });
+    await fireEvent.click(screen.getByRole("button", { name: "Save warehouse" }));
+    await waitFor(() => expect(a.setPool).toHaveBeenCalledWith("warehouse", 10, "the DW"));
+
+    await fireEvent.input(screen.getByLabelText("New pool"), { target: { value: "gpu" } });
+    await fireEvent.input(screen.getByLabelText("Slots"), { target: { value: "2" } });
+    await fireEvent.click(screen.getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(a.setPool).toHaveBeenCalledWith("gpu", 2, undefined));
+
+    await confirm("Delete api");
+    await waitFor(() => expect(a.deletePool).toHaveBeenCalledWith("api"));
+    expect(onChange).toHaveBeenCalled();
   });
 });
 

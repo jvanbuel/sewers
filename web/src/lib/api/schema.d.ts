@@ -587,6 +587,10 @@ export interface components {
             partition?: string | null;
             /** @enum {string} */
             type: "materialized";
+        } | {
+            pool: string;
+            /** @enum {string} */
+            type: "pool_changed";
         };
         /**
          * @description One entry of the change feed (`GET /api/v1/events`). The SSE event
@@ -922,6 +926,11 @@ export interface components {
             last_error?: string | null;
             /** @description Where the latest attempt's log is (on the scheduler's host for now). */
             log_path?: string | null;
+            /**
+             * Format: date-time
+             * @description For a task waiting to retry: when it will.
+             */
+            retry_at?: string | null;
             /** Format: date-time */
             started_at?: string | null;
             state: components["schemas"]["TaskState"];
@@ -1402,6 +1411,8 @@ export interface operations {
                 /** @description Comma-separated run states, e.g. `running,queued`. */
                 state?: string;
                 partition?: string;
+                /** @description Only runs with a task whose last failure was of this kind. */
+                failure?: components["schemas"]["FailureKind"];
                 /** @description From the previous page's `next`. */
                 cursor?: string;
                 /** @description Page size (default 50, at most 500). */
@@ -1792,6 +1803,8 @@ export interface operations {
                 /** @description Comma-separated run states, e.g. `running,queued`. */
                 state?: string;
                 partition?: string;
+                /** @description Only runs with a task whose last failure was of this kind. */
+                failure?: components["schemas"]["FailureKind"];
                 /** @description From the previous page's `next`. */
                 cursor?: string;
                 /** @description Page size (default 50, at most 500). */

@@ -230,6 +230,9 @@ pub struct RunQuery {
     /// Any of these states; all states when empty.
     pub states: Vec<RunState>,
     pub partition: Option<String>,
+    /// Only runs with a task whose last failure was of this kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<crate::runner::FailureKind>,
     /// Continue after this position (from a previous page's `next`).
     pub after: Option<RunCursor>,
     /// Page size; `0` returns nothing.

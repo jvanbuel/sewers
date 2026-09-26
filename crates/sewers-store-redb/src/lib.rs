@@ -1513,12 +1513,29 @@ impl Inner {
     fn query_runs(&self, query: &RunQuery) -> Result<RunPage, StoreError> {
         let txn = db!(self.db.begin_read())?;
         let runs = db!(txn.open_table(RUNS))?;
+        let tasks = db!(txn.open_table(TASKS))?;
         let want = query.limit.saturating_add(1);
         let mut out = Vec::new();
+        // Whether a task of the run last failed with `query.failure`.
+        let has_failure = |run_id: &str| -> Result<bool, StoreError> {
+            let Some(kind) = query.failure else {
+                return Ok(true);
+            };
+            for entry in db!(tasks.range((run_id, "")..))? {
+                let (key, raw) = db!(entry)?;
+                if key.value().0 != run_id {
+                    break;
+                }
+                if de::<TaskInstance>(raw.value())?.failure == Some(kind) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
         let mut take = |run_id: &str| -> Result<bool, StoreError> {
             if let Some(raw) = db!(runs.get(run_id))? {
                 let run: RunRecord = de(raw.value())?;
-                if query.matches(&run) {
+                if query.matches(&run) && has_failure(run_id)? {
                     out.push(run);
                 }
             }

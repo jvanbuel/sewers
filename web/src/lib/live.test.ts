@@ -47,6 +47,16 @@ describe('Live', () => {
 		expect(FakeSource.opened[0].closed).toBe(true);
 	});
 
+	it('passes on every kind of change, including materializations and pools', () => {
+		FakeSource.opened = [];
+		const live = new Live((url) => new FakeSource(url));
+		const got: string[] = [];
+		live.subscribe((c) => got.push(c.type));
+		const kinds = ['materialized', 'pool_changed', 'dag_paused'] as const;
+		for (const kind of kinds) FakeSource.opened[0].emit(kind, change({ type: kind }), '1');
+		expect(got).toEqual(kinds);
+	});
+
 	it('takes the starting cursor from hello', () => {
 		FakeSource.opened = [];
 		const live = new Live((url) => new FakeSource(url));

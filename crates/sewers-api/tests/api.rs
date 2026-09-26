@@ -475,6 +475,25 @@ async fn shows_a_run_and_its_tasks() {
     let failed = api.get_ok("/api/v1/runs/r2/tasks").await;
     assert_eq!(failed["tasks"][0]["last_error"], "boom");
     assert_eq!(failed["tasks"][0]["failure"], "external");
+    // Runs can be found by the kind of their tasks' failures.
+    let by_kind = api.get_ok("/api/v1/runs?failure=external").await;
+    let ids: Vec<&str> = by_kind["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["run_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["r2"]);
+    assert!(
+        api.get_ok("/api/v1/runs?failure=user").await["runs"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        api.get("/api/v1/runs?failure=sideways").await.status,
+        StatusCode::BAD_REQUEST
+    );
 
     assert_problem(&api.get("/api/v1/runs/nope").await, StatusCode::NOT_FOUND);
     assert_problem(
@@ -576,4 +595,28 @@ async fn unknown_routes_are_problems_too() {
         )
         .await;
     assert_eq!(res.status, StatusCode::METHOD_NOT_ALLOWED);
+}
+
+#[tokio::test]
+async fn tasks_waiting_to_retry_say_when() {
+    let api = Api::new();
+    let spec = dag(
+        "name: flaky\ntasks:\n  - { id: t, retries: 2, retry_delay_secs: 90, run: { type: empty } }\n  - { id: u, run: { type: empty } }\n",
+    );
+    api.store.register_dag(&spec, "s").await.unwrap();
+    api.store.create_run("f1", &spec).await.unwrap();
+    let ended = chrono::DateTime::parse_from_rfc3339("2026-09-26T10:00:00Z")
+        .unwrap()
+        .to_utc();
+    let mut t = TaskInstance::new("t");
+    t.state = TaskState::UpForRetry;
+    t.try_number = 1;
+    t.ended_at = Some(ended);
+    api.store
+        .commit_batch("f1", vec![(TaskState::Pending, t)])
+        .await
+        .unwrap();
+    let tasks = api.get_ok("/api/v1/runs/f1/tasks").await;
+    assert_eq!(tasks["tasks"][0]["retry_at"], "2026-09-26T10:01:30Z");
+    assert_eq!(tasks["tasks"][1]["retry_at"], Value::Null);
 }

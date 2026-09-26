@@ -402,6 +402,13 @@ impl MetadataStore for MemoryStore {
             .values()
             .filter(|r| query.matches(r))
             .filter(|r| query.after.as_ref().is_none_or(|c| c.precedes(r)))
+            .filter(|r| {
+                query.failure.is_none_or(|kind| {
+                    db.tasks
+                        .get(&r.run_id)
+                        .is_some_and(|tis| tis.values().any(|ti| ti.failure == Some(kind)))
+                })
+            })
             .cloned()
             .collect();
         runs.sort_by(|a, b| (b.created_at, &b.run_id).cmp(&(a.created_at, &a.run_id)));

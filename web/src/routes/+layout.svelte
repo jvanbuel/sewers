@@ -4,13 +4,12 @@
 	import TimeZoneToggle from '$lib/components/TimeZoneToggle.svelte';
 	import { api, session } from '$lib/app.svelte';
 
-	import type { Me } from '$lib/api';
 
 	let { children } = $props();
 
-	let me = $state<Me | null>(null);
+	const me = $derived(session.me);
 	$effect(() => {
-		if (!session.needsLogin) api.me().then((m) => (me = m), () => {});
+		if (!session.needsLogin) api.me().then((m) => (session.me = m), () => {});
 	});
 
 	async function logout() {
@@ -28,6 +27,7 @@
 			<a href="/">DAGs</a>
 			<a href="/runs">Runs</a>
 			<a href="/assets">Assets</a>
+			<a href="/pools">Pools</a>
 			<a href="/api/v1/docs" rel="external">API</a>
 		</nav>
 		{#if me}

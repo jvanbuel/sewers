@@ -190,6 +190,27 @@ async fn materializations_are_streamed() {
 }
 
 #[tokio::test]
+async fn pool_changes_are_streamed() {
+    let store = MemoryStore::new();
+    let head = store.change_head().await.unwrap();
+    store
+        .set_pool(&sewers_core::Pool {
+            name: "warehouse".into(),
+            slots: 4,
+            description: None,
+        })
+        .await
+        .unwrap();
+    let uri = match head {
+        Some(h) => format!("/api/v1/events?after={h}"),
+        None => "/api/v1/events?after=0".into(),
+    };
+    let mut reader = Reader::open(&store, get(&uri).body(Body::empty()).unwrap()).await;
+    let text = reader.until("event: pool_changed").await.to_owned();
+    assert_eq!(events(&text, "pool_changed")[0]["pool"], "warehouse");
+}
+
+#[tokio::test]
 async fn rejects_bad_cursors_and_anonymous_callers() {
     let store = MemoryStore::new();
     let res = app(&store)

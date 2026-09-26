@@ -57,12 +57,14 @@ describe("api", () => {
     await api.runs({
       dag: "etl",
       states: ["running", "failed"],
+      failure: "user",
       cursor: "abc",
       limit: 10,
     });
     const url = new URL(BASE + calls[0].url);
     expect(url.searchParams.get("dag")).toBe("etl");
     expect(url.searchParams.get("state")).toBe("running,failed");
+    expect(url.searchParams.get("failure")).toBe("user");
     expect(url.searchParams.get("cursor")).toBe("abc");
     expect(url.searchParams.get("limit")).toBe("10");
   });
@@ -119,6 +121,21 @@ describe("api", () => {
     });
     expect(await createApi({ fetch, baseUrl: BASE }).me()).toEqual(me);
     expect(calls[0].url).toBe("/api/v1/me");
+  });
+
+  it("reads and manages pools", async () => {
+    const warehouse = { name: "warehouse", slots: 4, running: 1, waiting: 2 };
+    const { fetch, calls } = fakeFetch({
+      "GET /api/v1/pools": () => json({ pools: [warehouse] }),
+      "PUT /api/v1/pools/warehouse": () => json({ ...warehouse, slots: 6 }),
+      "DELETE /api/v1/pools/warehouse": () => new Response(null, { status: 204 }),
+    });
+    const api = createApi({ fetch, baseUrl: BASE });
+    expect(await api.pools()).toEqual([warehouse]);
+    expect((await api.setPool("warehouse", 6, "the DW")).slots).toBe(6);
+    expect(JSON.parse(calls[1].body!)).toEqual({ slots: 6, description: "the DW" });
+    await api.deletePool("warehouse");
+    expect(calls[2].method).toBe("DELETE");
   });
 
   it("a wrong token is an error, not a logout", async () => {

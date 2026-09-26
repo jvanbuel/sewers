@@ -1,6 +1,7 @@
 <script lang="ts">
 	import type { TaskRun } from '../api';
-	import { duration } from '../format';
+	import { duration, formatTime } from '../format';
+	import { prefs } from '../prefs.svelte';
 	import StateBadge from './StateBadge.svelte';
 
 	let {
@@ -32,6 +33,9 @@
 				<td class="error small">
 					{#if t.failure && kinds[t.failure]}<span class="kind">{kinds[t.failure]}</span>{/if}
 					{t.last_error ?? ''}
+					{#if t.state === 'up_for_retry' && t.retry_at}
+						<div class="muted">retries at {formatTime(t.retry_at, prefs.tz)}</div>
+					{/if}
 				</td>
 			</tr>
 		{/each}

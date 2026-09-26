@@ -843,6 +843,33 @@ async fn filters_run_queries(store: impl MetadataStore) {
         ["a2"]
     );
     assert!(run_ids(q(|q| q.dag = Some("nope".into()))).await.is_empty());
+    // By the kind of a task's failure: a3's `b` was a user error, a1's `a`
+    // an outage it recovered from (the kind stays until cleared).
+    let failed = |task: &str, kind| {
+        let mut ti = with_state(task, TaskState::Failed, 1);
+        ti.failure = Some(kind);
+        (TaskState::Pending, ti)
+    };
+    use crate::runner::FailureKind::{External, Timeout, User};
+    store
+        .commit_batch("a3", vec![failed("b", User)])
+        .await
+        .unwrap();
+    store
+        .commit_batch("a1", vec![failed("a", External)])
+        .await
+        .unwrap();
+    assert_eq!(run_ids(q(|q| q.failure = Some(User))).await, ["a3"]);
+    assert_eq!(run_ids(q(|q| q.failure = Some(External))).await, ["a1"]);
+    assert!(run_ids(q(|q| q.failure = Some(Timeout))).await.is_empty());
+    assert!(
+        run_ids(q(|q| {
+            q.failure = Some(User);
+            q.dag = Some("b".into());
+        }))
+        .await
+        .is_empty()
+    );
     // Paging within a filter.
     let mut first = q(|q| q.dag = Some("a".into()));
     first.limit = 2;

@@ -42,7 +42,11 @@ Open <http://localhost:8080> and log in with the token: a list of DAGs, a
 grid of recent runs by task that fills in live, the task graph, and each
 attempt's log. From there you can pause a DAG, trigger or backfill runs,
 cancel a run, and clear or mark tasks of a finished one; asset pages show
-each partition as missing, materialized or stale. Interactive API docs are at
+each partition as missing, materialized or stale. Runs can be filtered by
+DAG, state, partition and kind of failure (the filters are in the URL, to
+share); tasks waiting to retry say when they will; the pools page shows
+each pool's slots in use and tasks waiting, and lets admins change them.
+Times are in UTC unless you switch to local time in the header. Interactive API docs are at
 <http://localhost:8080/api/v1/docs>. To try
 several schedulers on PostgreSQL with a separate API process (still no
 cloud storage: logs go to a shared volume), use

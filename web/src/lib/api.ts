@@ -18,6 +18,8 @@ export type Backfill = S["Backfill"];
 export type Materialization = S["Materialization"];
 export type PartitionStatus = S["PartitionStatus"];
 export type Me = S["Me"];
+export type PoolInfo = S["PoolInfo"];
+export type FailureKind = S["FailureKind"];
 
 export interface BackfillRequest {
   from?: string;
@@ -47,6 +49,8 @@ export interface RunFilter {
   dag?: string;
   states?: RunState[];
   partition?: string;
+  /** Runs with a task whose last failure was of this kind. */
+  failure?: FailureKind;
   cursor?: string;
   limit?: number;
 }
@@ -105,6 +109,7 @@ export function createApi(opts: ApiOptions = {}) {
               dag: f.dag,
               state: f.states?.join(","),
               partition: f.partition,
+              failure: f.failure,
               cursor: f.cursor,
               limit: f.limit,
             },
@@ -189,6 +194,19 @@ export function createApi(opts: ApiOptions = {}) {
           body: { state },
         }),
       ),
+    pools: async () => (await ok(client.GET("/api/v1/pools"))).pools,
+    setPool: (name: string, slots: number, description?: string) =>
+      ok(
+        client.PUT("/api/v1/pools/{name}", {
+          params: { path: { name } },
+          body: { slots, description },
+        }),
+      ),
+    async deletePool(name: string): Promise<void> {
+      await ok(
+        client.DELETE("/api/v1/pools/{name}", { params: { path: { name } } }),
+      );
+    },
     assets: async () => (await ok(client.GET("/api/v1/assets"))).assets,
     asset: (key: string) =>
       ok(client.GET("/api/v1/assets/{key}", { params: { path: { key } } })),

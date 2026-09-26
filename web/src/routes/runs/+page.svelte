@@ -2,7 +2,7 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { api, live } from '$lib/app.svelte';
-	import type { Run, RunState } from '$lib/api';
+	import type { FailureKind, Run, RunState } from '$lib/api';
 	import StateBadge from '$lib/components/StateBadge.svelte';
 	import { duration, formatTime, stateLabel } from '$lib/format';
 	import { prefs } from '$lib/prefs.svelte';
@@ -13,6 +13,14 @@
 	const dag = $derived(page.url.searchParams.get('dag') ?? '');
 	const stateFilter = $derived((page.url.searchParams.get('state') ?? '') as RunState | '');
 	const partition = $derived(page.url.searchParams.get('partition') ?? '');
+	const failure = $derived((page.url.searchParams.get('failure') ?? '') as FailureKind | '');
+	const FAILURES: [FailureKind, string][] = [
+		['user', 'user error'],
+		['external', 'external error'],
+		['timeout', 'timeout'],
+		['task', 'task error'],
+		['unknown', 'other error']
+	];
 
 	let dags = $state<string[]>([]);
 	let runs = $state<Run[]>([]);
@@ -33,6 +41,7 @@
 				dag: dag || undefined,
 				states: stateFilter ? [stateFilter] : undefined,
 				partition: partition || undefined,
+				failure: failure || undefined,
 				cursor: more ? (next ?? undefined) : undefined,
 				limit: 50
 			});
@@ -52,7 +61,7 @@
 	});
 
 	$effect(() => {
-		void [dag, stateFilter, partition];
+		void [dag, stateFilter, partition, failure];
 		partitionInput = partition;
 		load();
 		return live.subscribe((c) => {
@@ -79,6 +88,13 @@
 		<select value={stateFilter} onchange={(e) => setFilter('state', e.currentTarget.value)}>
 			<option value="">all</option>
 			{#each STATES as s (s)}<option value={s}>{stateLabel(s)}</option>{/each}
+		</select>
+	</label>
+	<label
+		>Failure
+		<select value={failure} onchange={(e) => setFilter('failure', e.currentTarget.value)}>
+			<option value="">any</option>
+			{#each FAILURES as [kind, label] (kind)}<option value={kind}>{label}</option>{/each}
 		</select>
 	</label>
 	<label

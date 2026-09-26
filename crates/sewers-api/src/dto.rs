@@ -98,6 +98,18 @@ pub enum FailureKind {
     Unknown,
 }
 
+impl From<FailureKind> for sewers_core::FailureKind {
+    fn from(k: FailureKind) -> Self {
+        match k {
+            FailureKind::User => Self::User,
+            FailureKind::External => Self::External,
+            FailureKind::Timeout => Self::Timeout,
+            FailureKind::Task => Self::Task,
+            FailureKind::Unknown => Self::Unknown,
+        }
+    }
+}
+
 impl From<sewers_core::FailureKind> for FailureKind {
     fn from(k: sewers_core::FailureKind) -> Self {
         use sewers_core::FailureKind as K;
@@ -353,6 +365,8 @@ pub struct TaskRun {
     pub last_error: Option<String>,
     /// What kind of failure `last_error` was.
     pub failure: Option<FailureKind>,
+    /// For a task waiting to retry: when it will.
+    pub retry_at: Option<DateTime<Utc>>,
     /// Where the latest attempt's log is (on the scheduler's host for now).
     pub log_path: Option<String>,
 }
@@ -367,6 +381,7 @@ impl From<TaskInstance> for TaskRun {
             ended_at: ti.ended_at,
             last_error: ti.last_error,
             failure: ti.failure.map(Into::into),
+            retry_at: None,
             log_path: ti.log_path.map(|p| p.to_string_lossy().into_owned()),
         }
     }
@@ -697,6 +712,11 @@ pub enum ChangeData {
         dag: Option<String>,
         id: u64,
     },
+    /// A pool was created, resized or deleted, or its slots or waiting
+    /// line changed.
+    PoolChanged {
+        pool: String,
+    },
 }
 
 impl ChangeData {
@@ -741,6 +761,7 @@ impl ChangeData {
                 dag,
                 id,
             },
+            K::PoolChanged { pool } => Self::PoolChanged { pool },
             _ => return None,
         })
     }
@@ -750,6 +771,8 @@ impl ChangeData {
         use crate::auth::Resource;
         match self {
             Self::Materialized { asset, .. } => Resource::Asset(asset.clone()),
+            // Pools are shared by every DAG.
+            Self::PoolChanged { .. } => Resource::All,
             Self::RunCreated { dag, .. }
             | Self::RunState { dag, .. }
             | Self::TaskState { dag, .. }
@@ -769,6 +792,7 @@ impl ChangeData {
             Self::DagPaused { .. } => "dag_paused",
             Self::Command { .. } => "command",
             Self::Materialized { .. } => "materialized",
+            Self::PoolChanged { .. } => "pool_changed",
         }
     }
 }

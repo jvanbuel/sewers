@@ -135,3 +135,18 @@ test("a viewer sees DAGs and runs but no actions", async ({
   );
   await expect(page.getByRole("button", { name: "Pause" })).toHaveCount(0);
 });
+
+test('an admin creates and resizes a pool, and sees it fill', async ({ page }) => {
+	await logIn(page);
+	await page.getByRole('link', { name: 'Pools' }).click();
+	await expect(page.getByRole('heading', { name: 'Pools' })).toBeVisible();
+	const name = `e2e-${Date.now()}`;
+	await page.getByLabel('New pool').fill(name);
+	await page.getByLabel('Slots', { exact: true }).fill('3');
+	await page.getByRole('button', { name: 'Create' }).click();
+	const row = page.getByRole('row', { name: new RegExp(name) });
+	await expect(row).toContainText('0 / 3');
+	await page.getByLabel(`Slots of ${name}`).fill('5');
+	await page.getByRole('button', { name: `Save ${name}` }).click();
+	await expect(row).toContainText('0 / 5');
+});

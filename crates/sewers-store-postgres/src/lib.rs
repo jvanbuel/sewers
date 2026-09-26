@@ -939,6 +939,9 @@ impl MetadataStore for PgStore {
                AND ($3::text IS NULL OR partition_key = $3)
                AND ($4::timestamptz IS NULL
                     OR (created_at, run_id COLLATE \"C\") < ($4, $5::text COLLATE \"C\"))
+               AND ($7::text IS NULL OR EXISTS (
+                    SELECT 1 FROM task_instances t
+                    WHERE t.run_id = runs.run_id AND t.failure = $7))
              ORDER BY created_at DESC, run_id COLLATE \"C\" DESC
              LIMIT $6"
         )))
@@ -948,6 +951,7 @@ impl MetadataStore for PgStore {
         .bind(after_at)
         .bind(after_id)
         .bind(i64::try_from(query.limit.saturating_add(1)).unwrap_or(i64::MAX))
+        .bind(query.failure.map(enum_name))
         .fetch_all(&self.pool)
         .await
         .map_err(backend)?

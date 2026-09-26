@@ -21,6 +21,9 @@ forbid sewers-scheduler 'redb|wasmtime|libc|clap|object_store' || status=1
 for runner in sewers-runner-process sewers-runner-wasm sewers-runner-plugin sewers-store-redb sewers-store-postgres sewers-logs; do
     forbid "$runner" 'sewers-scheduler|clap' || status=1
 done
+# A plugin is its own program: it speaks the protocol, and needs no runtime
+# from sewers.
+forbid sewers-runner-k8s 'sewers-scheduler|sewers-api|tokio|clap' || status=1
 # The API only talks to the store through the MetadataStore trait.
 forbid sewers-api 'sewers-scheduler|sewers-store-redb|sewers-store-postgres|sewers-runner-process|sewers-runner-wasm|sewers-logs|redb|sqlx|wasmtime|object_store|clap' || status=1
 exit $status

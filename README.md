@@ -172,6 +172,47 @@ tasks:
     run: { type: empty }                      # no-op; handy as a join point
 ```
 
+### More task types: plugins
+
+Beyond `empty`, `process` and `wasm`, a task type can come from a
+**plugin**: an executable named `sewers-runner-<type>` in a plugin
+directory (`--plugin-dir`, or `SEWERS_PLUGIN_DIR=/a:/b`). It speaks a
+small JSON protocol over stdin and stdout, so it can be written in
+anything, even shell; see [`docs/plugins.md`](docs/plugins.md).
+
+sewers ships one: **`sewers-runner-k8s`** runs each attempt as a
+Kubernetes Job, through `kubectl` (so it uses your kubeconfig context, or
+the pod's service account when sewers runs in the cluster):
+
+```yaml
+tasks:
+  - id: load
+    timeout_secs: 3600
+    retries: 2
+    run:
+      type: k8s
+      image: ghcr.io/acme/etl:1.4
+      command: [python, load.py]
+      namespace: data
+      resources: { requests: { cpu: 500m }, limits: { memory: 2Gi } }
+```
+
+```sh
+cargo build --release -p sewers-runner-k8s
+sewers --plugin-dir target/release serve dags/
+```
+
+The Job is named after the attempt, and the plugin creates it or, if it
+already exists, attaches to it. So when a scheduler dies mid-task, the
+Job keeps running, and the scheduler that takes the run over *reattaches*
+to it (same attempt, same log) instead of counting it as failed and
+starting a second one. Cancelling the task or running past `timeout_secs`
+deletes the Job. Kubernetes doesn't retry; sewers does, by the kind of
+failure: the container's exit code (read by `sysexits.h`), running out of
+memory and unusable images are the task's fault and aren't retried, an
+image that keeps failing to pull is external. See
+`docs/design/plugins.md` for the design.
+
 ### Trigger rules
 
 `trigger_rule` decides when a task may run from its direct upstreams' states.
@@ -569,6 +610,8 @@ storage backend or runner (enforced by `scripts/check-layering.sh`).
 | `sewers-api` | REST API (axum, OpenAPI via utoipa) over any `MetadataStore` |
 | `sewers-logs` | Log stores: local attempt files, object stores (S3, GCS, Azure, `file://`) |
 | `sewers` | Re-exports, `default_runners()`, and the `sewers` CLI |
+| `sewers-runner-plugin` | The plugin protocol, and the runner that finds and runs plugins |
+| `sewers-runner-k8s` | A plugin (its own binary) running tasks as Kubernetes Jobs |
 | `web/` | The web UI (SvelteKit, TypeScript), embedded into the binary (feature `ui`) |
 
 ### Embedding and extending
@@ -590,6 +633,10 @@ to `run()` for each attempt. A store implementation should pass
 `sewers_core::conformance::run_all` (feature `testing`).
 
 ## Not yet implemented
+
+- The container image doesn't include `sewers-runner-k8s` and `kubectl`
+  yet; build it with `cargo build -p sewers-runner-k8s` and point
+  `--plugin-dir` at it.
 
 - Clearing or marking tasks of a run that is still running (only finished
   runs, for now), and a record of each backfill (its runs are tagged with

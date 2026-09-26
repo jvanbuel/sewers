@@ -298,6 +298,23 @@ the pool's row (`claim_pool_slots`, `docs/design/pools.md`).
   Pull scales out easily and lets workers live in other networks.
 - **Logs**: where does task output go when workers are elsewhere? Ship it
   to shared storage (object stores), as sewers does with `--log-store`.
+- **Executor vs operator**: Airflow separates *where* a task runs (the
+  executor: local, Celery, Kubernetes) from *what* it does (the operator:
+  SQL, Python, a pod). sewers' runner is both at once; a plugin like
+  `sewers-runner-k8s` decides the "where" for its tasks.
+- **Remote work outlives its scheduler.** A subprocess dies with the
+  scheduler; a Kubernetes Job doesn't. A new scheduler must then
+  **reattach** rather than resubmit, or two copies run. That needs an
+  identity for the attempt that both schedulers agree on *before* the work
+  is submitted: storing a handle after submitting leaves a crash window
+  (Airflow's `reattach_on_restart` finds pods by labels holding the try
+  number; sewers names the Job after a hash of run, task and try, and
+  relies on "create fails if it exists"). The same idea underlies
+  idempotency keys in payment APIs.
+- **Detach vs cancel**: when a scheduler stops watching, it must let remote
+  work run on (someone will reattach); when a user cancels, it must stop
+  it. Conflating the two either kills work on every restart or leaks it on
+  every cancel.
 
 ## 9. Paradigms
 
@@ -499,6 +516,8 @@ it, "who may press which button" matters as much as scheduling.
 - **Priority / fair share**: who goes first when capacity is short; strict
   priority can starve low-priority work, fair sharing gives each tenant a
   share.
+- **Reattach**: a new scheduler resuming watch over work a previous one
+  started, instead of starting it again.
 - **Run / DAG run**: one execution of a DAG.
 - **Sensor**: a task that waits for something external (a file, a
   partition). Event-driven triggers are replacing polling sensors.

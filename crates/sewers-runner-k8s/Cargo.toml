@@ -1,0 +1,24 @@
+[package]
+name = "sewers-runner-k8s"
+description = "A sewers plugin that runs tasks as Kubernetes Jobs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "sewers-runner-k8s"
+path = "src/main.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sewers-core = { path = "../sewers-core" }
+sewers-runner-plugin = { path = "../sewers-runner-plugin", default-features = false }
+
+[dev-dependencies]
+chrono.workspace = true
+sewers-runner-plugin = { path = "../sewers-runner-plugin" }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt", "macros", "time"] }

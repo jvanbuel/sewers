@@ -146,6 +146,10 @@ pub struct TaskDefaults {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_exponential_backoff: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_retry_delay_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool: Option<String>,
 }
 
@@ -161,6 +165,13 @@ pub struct TaskSpec {
     pub retry_delay_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
+    /// Double the retry delay after each failed attempt (up to
+    /// `max_retry_delay_secs`), waiting between half and all of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_exponential_backoff: Option<bool>,
+    /// Upper bound on a backed-off retry delay (default one day).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_retry_delay_secs: Option<u64>,
     /// When the task may run given its upstreams' outcomes.
     #[serde(default, skip_serializing_if = "is_default")]
     pub trigger_rule: TriggerRule,
@@ -209,6 +220,48 @@ impl TaskSpec {
         self.retry_delay_secs
             .or(defaults.retry_delay_secs)
             .unwrap_or(0)
+    }
+
+    /// How long after attempt `try_number` of this task in `run_id` failed
+    /// its next attempt starts. Fixed delays are exact. With exponential
+    /// backoff the delay `d` doubles per attempt (capped), and the wait is
+    /// `d/2` plus a jitter in `[0, d/2)` derived from the run, task and
+    /// attempt ("equal jitter"): tasks that failed together retry spread
+    /// out, and any scheduler computes the same time for a task.
+    pub fn retry_delay(
+        &self,
+        defaults: &TaskDefaults,
+        run_id: &str,
+        try_number: u32,
+    ) -> std::time::Duration {
+        use sha2::{Digest, Sha256};
+        use std::time::Duration;
+        let base_ms = self
+            .effective_retry_delay_secs(defaults)
+            .saturating_mul(1000);
+        let backoff = self
+            .retry_exponential_backoff
+            .or(defaults.retry_exponential_backoff)
+            .unwrap_or(false);
+        if !backoff {
+            return Duration::from_millis(base_ms);
+        }
+        let max_ms = self
+            .max_retry_delay_secs
+            .or(defaults.max_retry_delay_secs)
+            .unwrap_or(24 * 3600)
+            .saturating_mul(1000);
+        let doublings = try_number.saturating_sub(1);
+        let full_ms = 1u64
+            .checked_shl(doublings)
+            .map_or(u64::MAX, |factor| base_ms.saturating_mul(factor))
+            .min(max_ms);
+        // A stable pseudo-random fraction of the second half.
+        let digest = Sha256::digest(format!("{run_id}\0{}\0{try_number}", self.id));
+        let r = u64::from_be_bytes(digest[..8].try_into().expect("8 bytes"));
+        let half = full_ms / 2;
+        let jitter = ((u128::from(r) * u128::from(full_ms - half)) >> 64) as u64;
+        Duration::from_millis(half + jitter)
     }
 
     pub fn effective_timeout_secs(&self, defaults: &TaskDefaults) -> Option<u64> {
@@ -1053,6 +1106,56 @@ tasks:
             Some(utc("2026-01-01T12:00:10Z"))
         );
         assert_eq!(parse(DIAMOND).unwrap().next_fire_after(Utc::now()), None);
+    }
+
+    #[test]
+    fn retries_back_off_exponentially_with_equal_jitter() {
+        use std::time::Duration;
+        let yaml = "name: r\ndefaults: { retry_delay_secs: 10, retry_exponential_backoff: true, max_retry_delay_secs: 60 }\ntasks:\n  - { id: t, run: { type: empty } }\n  - { id: fixed, retry_delay_secs: 10, retry_exponential_backoff: false, run: { type: empty } }\n";
+        let dag = Dag::from_yaml_str(yaml, Path::new("."), &registry()).unwrap();
+        let spec = dag.spec();
+        let (t, fixed) = (&spec.tasks[0], &spec.tasks[1]);
+        for try_number in 1..=8 {
+            let full = Duration::from_secs((10u64 << (try_number - 1)).min(60));
+            let wait = t.retry_delay(&spec.defaults, "run-1", try_number);
+            assert!(
+                full / 2 <= wait && wait <= full,
+                "try {try_number}: {wait:?} outside [{:?}, {full:?}]",
+                full / 2
+            );
+            // The same for every scheduler that computes it.
+            assert_eq!(wait, t.retry_delay(&spec.defaults, "run-1", try_number));
+            // Fixed delays stay exact.
+            assert_eq!(
+                fixed.retry_delay(&spec.defaults, "run-1", try_number),
+                Duration::from_secs(10)
+            );
+        }
+        // Tasks of different runs that failed together spread out over
+        // the second half of the delay.
+        let waits: Vec<Duration> = (0..200)
+            .map(|i| t.retry_delay(&spec.defaults, &format!("run-{i}"), 1))
+            .collect();
+        let (low, high) = (
+            waits
+                .iter()
+                .filter(|w| **w < Duration::from_millis(7500))
+                .count(),
+            waits
+                .iter()
+                .filter(|w| **w >= Duration::from_millis(7500))
+                .count(),
+        );
+        assert!(low > 60 && high > 60, "{low} early, {high} late");
+        // Huge attempt numbers don't overflow; the cap holds.
+        assert!(t.retry_delay(&spec.defaults, "r", 200) <= Duration::from_secs(60));
+        // No backoff by default.
+        let plain = parse(DIAMOND).unwrap();
+        let p = &plain.spec().tasks[0];
+        assert_eq!(
+            p.retry_delay(&plain.spec().defaults, "r", 3),
+            Duration::ZERO
+        );
     }
 
     #[test]

@@ -138,6 +138,8 @@ priority: 0                  # who gets a pool slot first (higher first; default
 defaults:                    # inherited unless a task overrides them
   retries: 1
   retry_delay_secs: 1
+  retry_exponential_backoff: true   # 1 s, 2 s, 4 s… each waited for half to all of
+  max_retry_delay_secs: 300         #   it, so tasks failing together retry spread out
   timeout_secs: 60
 
 tasks:

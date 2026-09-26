@@ -187,6 +187,18 @@ Things fail: tasks crash, machines die, networks partition. The vocabulary:
 
 - **Retries** with a **delay** (often exponential **backoff**). In sewers:
   `retries` and `retry_delay_secs`, state `up_for_retry`.
+- **The thundering herd**: when many tasks fail together (the warehouse
+  went down), a fixed retry delay makes them all come back together, and
+  knock it over again. *Backoff* lowers the rate over time; *jitter*
+  (randomising each wait) breaks up the herd; you want both (Marc
+  Brooker, "Exponential Backoff and Jitter"). sewers'
+  `retry_exponential_backoff` waits half the backed-off delay for sure
+  and a random part of the rest ("equal jitter"), so no retry comes back
+  almost at once. The "random" part is derived from the run, task and
+  attempt, and the wait is counted from when the attempt ended, which is
+  stored: so a scheduler that restarts, or takes a run over, retries each
+  task when the first one would have, instead of all at once
+  (`TaskSpec::retry_delay`).
 - **Timeouts** so a hung task doesn't hold a slot forever.
 - **Delivery semantics**:
   - *at-most-once*: never run twice, but maybe not at all (fire and forget);
@@ -444,6 +456,8 @@ it, "who may press which button" matters as much as scheduling.
   holder's writes can be rejected.
 - **Heartbeat**: a periodic "I'm alive" (lease renewal is one).
 - **Idempotent**: safe to repeat.
+- **Jitter**: randomness added to a delay so that many waiters don't act
+  in lockstep.
 - **Lease**: a lock that expires unless renewed.
 - **Lineage**: which data was derived from which.
 - **Logical date/time**: the moment a run is about.
@@ -465,6 +479,8 @@ it, "who may press which button" matters as much as scheduling.
 - **Task instance**: one task in one run.
 - **Starvation**: work that never gets to run because other work always
   goes first.
+- **Thundering herd**: many clients retrying or waking at the same moment
+  and overloading what they wait for; jitter spreads them out.
 - **Topological order**: an order in which every task comes after its
   dependencies.
 - **Trigger rule**: when a task may run given its upstreams' outcomes.

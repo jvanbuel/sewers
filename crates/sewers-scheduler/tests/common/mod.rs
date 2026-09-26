@@ -46,6 +46,8 @@ pub struct Probe {
     peak: Arc<AtomicUsize>,
     attempts: Arc<Mutex<HashMap<(String, String), u32>>>,
     contexts: Arc<Mutex<Vec<TaskContext>>>,
+    /// When each attempt started: (task, try number, when).
+    starts: Arc<Mutex<Vec<(String, u32, std::time::Instant)>>>,
 }
 
 impl Probe {
@@ -67,6 +69,10 @@ impl Probe {
     pub fn contexts(&self) -> Vec<TaskContext> {
         self.contexts.lock().unwrap().clone()
     }
+
+    pub fn start_times(&self) -> Vec<(String, u32, std::time::Instant)> {
+        self.starts.lock().unwrap().clone()
+    }
 }
 
 pub struct FakeRunner(pub Probe);
@@ -85,6 +91,11 @@ impl TaskRunner for FakeRunner {
             let cfg: FakeConfig = parse_config(config).expect("validated by prepare");
             let p = &self.0;
             p.contexts.lock().unwrap().push(ctx.clone());
+            p.starts.lock().unwrap().push((
+                ctx.task_id.clone(),
+                ctx.try_number,
+                std::time::Instant::now(),
+            ));
             p.journal
                 .lock()
                 .unwrap()

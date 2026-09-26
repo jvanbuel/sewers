@@ -587,12 +587,20 @@ impl<S: MetadataStore> RunDriver<S> {
                         TaskOutcome::Failed("scheduler stopped while the task was running".into()),
                     )?;
                 }
-                // The retry timer died with the old process; fire it now.
+                // The retry timer died with the old process; restart it for
+                // what is left of the delay (every scheduler computes the
+                // same one), so a restart doesn't retry everything at once.
                 TaskState::UpForRetry => {
-                    self.retries_pending += 1;
-                    self.tx
-                        .send(Event::RetryDue { pos })
-                        .expect("receiver is owned by self");
+                    let ti = &self.instances[pos];
+                    let delay = self.dag.spec().tasks[pos].retry_delay(
+                        &self.dag.spec().defaults,
+                        &self.run_id,
+                        ti.try_number,
+                    );
+                    let due = ti.ended_at.unwrap_or_else(Utc::now)
+                        + chrono::TimeDelta::from_std(delay).unwrap_or(chrono::TimeDelta::MAX);
+                    let left = (due - Utc::now()).to_std().unwrap_or(Duration::ZERO);
+                    self.retry_after(pos, left);
                 }
                 _ => {}
             }
@@ -1023,8 +1031,8 @@ impl<S: MetadataStore> RunDriver<S> {
         let spec = &self.dag.spec().tasks[pos];
         let defaults = &self.dag.spec().defaults;
         let max_retries = spec.effective_retries(defaults);
-        let delay = Duration::from_secs(spec.effective_retry_delay_secs(defaults));
         let try_number = self.instances[pos].try_number;
+        let delay = spec.retry_delay(defaults, &self.run_id, try_number);
         let now = Utc::now();
 
         match outcome {
@@ -1050,12 +1058,7 @@ impl<S: MetadataStore> RunDriver<S> {
                     ti.ended_at = Some(now);
                     ti.last_error = Some(reason);
                 })?;
-                self.retries_pending += 1;
-                let tx = self.tx.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(delay).await;
-                    let _ = tx.send(Event::RetryDue { pos });
-                });
+                self.retry_after(pos, delay);
                 Ok(())
             }
             TaskOutcome::Failed(reason) => {
@@ -1066,6 +1069,16 @@ impl<S: MetadataStore> RunDriver<S> {
                 })
             }
         }
+    }
+
+    /// Requeues a task waiting to retry once `delay` has passed.
+    fn retry_after(&mut self, pos: usize, delay: Duration) {
+        self.retries_pending += 1;
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let _ = tx.send(Event::RetryDue { pos });
+        });
     }
 
     async fn finalize(&mut self) -> Result<RunState, SchedulerError> {

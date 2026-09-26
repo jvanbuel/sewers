@@ -44,3 +44,16 @@ pub enum SchedulerError {
     #[error("DAG `{0}` is not scheduled by assets")]
     NotAssetScheduled(String),
 }
+
+impl From<sewers_core::ops::OpsError> for SchedulerError {
+    fn from(e: sewers_core::ops::OpsError) -> Self {
+        use sewers_core::ops::OpsError as E;
+        match e {
+            E::Store(e) => Self::Store(e),
+            E::Partition(e) => Self::Partition(e),
+            E::NotPartitioned(dag) => Self::NotPartitioned(dag),
+            E::PartitionRequired(dag) => Self::PartitionRequired(dag),
+            E::NoOutputs(dag) => Self::NoOutputs(dag),
+        }
+    }
+}

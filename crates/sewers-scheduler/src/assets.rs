@@ -32,17 +32,7 @@ pub enum Evaluation {
     Incompatible(String),
 }
 
-/// Whether a partition of an asset exists and is up to date.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PartitionStatus {
-    /// Never materialized.
-    Missing,
-    /// Its latest materialization (`id`) is current.
-    Materialized { id: u64 },
-    /// Some inputs the run that built it consumed (`changed`) have been
-    /// materialized again since.
-    Stale { id: u64, changed: Vec<String> },
-}
+pub use sewers_core::ops::PartitionStatus;
 
 impl<S: MetadataStore> Scheduler<S> {
     /// The partitions of asset-scheduled `dag` a new materialization of
@@ -290,60 +280,6 @@ impl<S: MetadataStore> Scheduler<S> {
         asset: &str,
         partition: Option<&str>,
     ) -> Result<PartitionStatus, SchedulerError> {
-        let Some(latest) = self.latest_of(asset, partition).await? else {
-            return Ok(PartitionStatus::Missing);
-        };
-        let id = latest.id;
-        let Some(task) = latest.task() else {
-            return Ok(PartitionStatus::Materialized { id });
-        };
-        let Some(run) = self.store().get_run(&task.run_id).await? else {
-            return Ok(PartitionStatus::Materialized { id });
-        };
-        let mut changed = BTreeSet::new();
-        for input in &run.inputs {
-            // An unpartitioned run consumed the latest of each input,
-            // whatever its partition; a partitioned one, specific partitions.
-            let key = if run.partition.is_some() {
-                input.partition.as_deref()
-            } else {
-                None
-            };
-            if let Some(now) = self.latest_of(&input.asset, key).await?
-                && now.id > input.materialization
-            {
-                changed.insert(input.asset.clone());
-            }
-        }
-        Ok(if changed.is_empty() {
-            PartitionStatus::Materialized { id }
-        } else {
-            PartitionStatus::Stale {
-                id,
-                changed: changed.into_iter().collect(),
-            }
-        })
-    }
-
-    /// The latest materialization of `partition` of `asset`, or of any
-    /// partition when `None`.
-    async fn latest_of(
-        &self,
-        asset: &str,
-        partition: Option<&str>,
-    ) -> Result<Option<Materialization>, SchedulerError> {
-        Ok(match partition {
-            Some(key) => self
-                .store()
-                .latest_materializations(asset, &[key.to_owned()])
-                .await?
-                .remove(key),
-            None => self
-                .store()
-                .materializations(MaterializationQuery::asset(asset).limit(1))
-                .await?
-                .into_iter()
-                .next(),
-        })
+        Ok(sewers_core::ops::partition_status(self.store(), asset, partition).await?)
     }
 }

@@ -13,8 +13,8 @@ use std::time::Duration;
 use chrono::Utc;
 use sewers_core::{
     AttemptRef, Dag, Fence, LogStore, MetadataStore, NewMaterialization, NewRun, Partition,
-    PartitionError, Readiness, RunCommand, RunRecord, RunState, RunTrigger, RunnerRegistry,
-    StoreError, TaskContext, TaskInstance, TaskOutcome, TaskState, UpstreamCounts, dag_outputs,
+    Readiness, RunCommand, RunRecord, RunState, RunTrigger, RunnerRegistry, StoreError,
+    TaskContext, TaskInstance, TaskOutcome, TaskState, UpstreamCounts,
 };
 use tokio::sync::mpsc;
 
@@ -44,59 +44,12 @@ pub struct RunReport {
 
 const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(30);
 
-/// What [`Scheduler::backfill`] did.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Backfill {
-    /// Recorded in each run's trigger ([`RunTrigger::Backfill`]).
-    pub id: String,
-    /// Ids of the runs it queued, in partition order.
-    pub queued: Vec<String>,
-    /// Partitions it left alone, and why.
-    pub skipped: Vec<(String, BackfillSkip)>,
-}
-
-/// A run id suffix for "now", unique per microsecond.
-fn stamp(t: chrono::DateTime<Utc>) -> String {
-    t.format("%Y%m%dT%H%M%S%.6fZ").to_string()
-}
-
-/// Partition `key` of `dag`.
-fn partition_of(dag: &Dag, key: &str) -> Result<Partition, SchedulerError> {
-    let partitions = dag
-        .partitions()
-        .ok_or_else(|| SchedulerError::NotPartitioned(dag.name().to_owned()))?;
-    Ok(partitions.partition(key)?)
-}
-
-fn unpartitioned(dag: &Dag) -> Result<(), SchedulerError> {
-    match dag.partitions() {
-        Some(_) => Err(SchedulerError::PartitionRequired(dag.name().to_owned())),
-        None => Ok(()),
-    }
-}
-
-/// A new run of `dag` for partition `p`, its logical time the window start.
-fn partition_run<'a>(run_id: &'a str, dag: &'a Dag, p: &Partition) -> NewRun<'a> {
-    let new = NewRun::new(run_id, dag.spec()).partition(p.key.clone());
-    match p.window {
-        Some(w) => new.at(w.start),
-        None => new,
-    }
-}
+pub use sewers_core::ops::{Backfill, BackfillSkip};
+use sewers_core::ops::{partition_of, partition_run, stamp, unpartitioned};
 
 /// The id of the scheduled run of partition `key` of `dag`.
 pub fn scheduled_partition_run_id(dag: &Dag, key: &str) -> String {
     format!("{}__{}", dag.name(), key)
-}
-
-/// Why a backfill skipped a partition.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BackfillSkip {
-    /// This run of it is queued or running.
-    Active(String),
-    /// Every output of the DAG has been materialised for it (with
-    /// `missing_only`).
-    Materialized,
 }
 
 /// Creates and drives runs against any [`MetadataStore`], dispatching tasks
@@ -339,70 +292,7 @@ impl<S: MetadataStore> Scheduler<S> {
         to: Option<&str>,
         missing_only: bool,
     ) -> Result<Backfill, SchedulerError> {
-        let partitions = dag
-            .partitions()
-            .ok_or_else(|| SchedulerError::NotPartitioned(dag.name().to_owned()))?;
-        let range = match (from, to) {
-            (Some(from), Some(to)) => partitions.range(from, to)?,
-            (None, None) => partitions.all().ok_or(PartitionError::RangeNeeded)?,
-            _ => return Err(PartitionError::RangeNeeded.into()),
-        };
-        let outputs = dag_outputs(dag.spec());
-        if missing_only && outputs.is_empty() {
-            return Err(SchedulerError::NoOutputs(dag.name().to_owned()));
-        }
-
-        // Partitions with a queued or running run.
-        let mut active: HashMap<String, String> = HashMap::new();
-        for run in self.store.active_runs().await? {
-            if run.dag_name == dag.name()
-                && let Some(p) = run.partition
-            {
-                active.entry(p).or_insert(run.run_id);
-            }
-        }
-        // Partitions every output has been materialised for.
-        let keys: Vec<String> = range.iter().map(|p| p.key.clone()).collect();
-        let mut complete: Option<std::collections::HashSet<String>> = None;
-        if missing_only {
-            for asset in &outputs {
-                let done = self.store.latest_materializations(asset, &keys).await?;
-                let done: std::collections::HashSet<String> = done.into_keys().collect();
-                complete = Some(match complete {
-                    None => done,
-                    Some(c) => c.intersection(&done).cloned().collect(),
-                });
-            }
-        }
-
-        let id = Utc::now().format("%Y%m%dT%H%M%S%.3fZ").to_string();
-        let mut backfill = Backfill {
-            id: id.clone(),
-            queued: Vec::new(),
-            skipped: Vec::new(),
-        };
-        for p in range {
-            if let Some(run_id) = active.get(&p.key) {
-                backfill
-                    .skipped
-                    .push((p.key, BackfillSkip::Active(run_id.clone())));
-                continue;
-            }
-            if complete.as_ref().is_some_and(|c| c.contains(&p.key)) {
-                backfill.skipped.push((p.key, BackfillSkip::Materialized));
-                continue;
-            }
-            let run_id = format!("{}__{}__backfill-{id}", dag.name(), p.key);
-            self.store
-                .create_run_with(
-                    partition_run(&run_id, dag, &p)
-                        .trigger(RunTrigger::Backfill { id: id.clone() })
-                        .queued(),
-                )
-                .await?;
-            backfill.queued.push(run_id);
-        }
-        Ok(backfill)
+        Ok(sewers_core::ops::backfill(&self.store, dag, from, to, missing_only).await?)
     }
 
     /// Creates a run and drives it to completion.

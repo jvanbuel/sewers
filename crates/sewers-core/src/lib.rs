@@ -15,6 +15,7 @@ pub mod asset;
 pub mod dag;
 pub mod logs;
 mod memory;
+pub mod ops;
 pub mod partition;
 pub mod runner;
 mod signal;

@@ -12,6 +12,8 @@ axum.workspace = true
 mime_guess = { version = "2", optional = true }
 rust-embed = { version = "8", optional = true, features = ["debug-embed", "interpolate-folder-path"] }
 base64.workspace = true
+casbin = "2.20.0"
+getrandom = "0.3"
 chrono.workspace = true
 futures-util.workspace = true
 hmac.workspace = true

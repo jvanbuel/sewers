@@ -826,6 +826,152 @@
         ]
       }
     },
+    "/api/v1/me": {
+      "get": {
+        "tags": [
+          "access"
+        ],
+        "summary": "Who the caller is and which roles they have.",
+        "operationId": "me",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Me"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/policies": {
+      "get": {
+        "tags": [
+          "access"
+        ],
+        "summary": "Access policy rules (the built-in roles' rules are not listed).",
+        "operationId": "list_policies",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PolicyList"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "access"
+        ],
+        "summary": "Add a rule; it applies at once here and within a second or so in other\nAPI processes.",
+        "operationId": "add_policy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Policy"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Policy"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Not a valid rule",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "access"
+        ],
+        "summary": "Remove a rule.",
+        "operationId": "remove_policy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Policy"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Removed"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such rule",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/runs": {
       "get": {
         "tags": [
@@ -1280,6 +1426,135 @@
           }
         }
       }
+    },
+    "/api/v1/users": {
+      "get": {
+        "tags": [
+          "access"
+        ],
+        "summary": "Users, by name.",
+        "operationId": "list_users",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserList"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "access"
+        ],
+        "summary": "Create a user with a new token (returned only this once) and grant\nthem roles.",
+        "operationId": "create_user",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewUser"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreatedUser"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "An invalid name or role",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The user exists",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/users/{name}": {
+      "delete": {
+        "tags": [
+          "access"
+        ],
+        "summary": "Delete a user, their rules and their sessions.",
+        "operationId": "delete_user",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "User name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -1684,6 +1959,22 @@
           }
         }
       },
+      "CreatedUser": {
+        "type": "object",
+        "description": "A new user and their token, shown only this once.",
+        "required": [
+          "name",
+          "token"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "token": {
+            "type": "string"
+          }
+        }
+      },
       "DagDetail": {
         "type": "object",
         "description": "A DAG's current definition and settings.",
@@ -1694,9 +1985,17 @@
           "max_active_tasks",
           "dag_hash",
           "inputs",
-          "tasks"
+          "tasks",
+          "allowed"
         ],
         "properties": {
+          "allowed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "What the caller may do to this DAG (`read`, `trigger`, `pause`, …),\nso a UI can hide the rest."
+          },
           "dag_hash": {
             "type": "string"
           },
@@ -2113,6 +2412,34 @@
           }
         }
       },
+      "Me": {
+        "type": "object",
+        "description": "Who the caller is.",
+        "required": [
+          "admin",
+          "roles"
+        ],
+        "properties": {
+          "admin": {
+            "type": "boolean",
+            "description": "Whether the caller may manage users and policies."
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The user's roles, directly or through other roles."
+          },
+          "user": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The user; null for the root token (and when auth is off)."
+          }
+        }
+      },
       "NewBackfill": {
         "type": "object",
         "description": "`POST /dags/{dag}/backfills`: a run per partition from `from` to `to`\n(both included; every static partition when both are absent).",
@@ -2171,6 +2498,25 @@
         },
         "additionalProperties": false
       },
+      "NewUser": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Letters, digits and `_ . @ -`; not a built-in role's name."
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Roles to grant, e.g. `[\"viewer\"]`."
+          }
+        }
+      },
       "PartitionStatus": {
         "type": "object",
         "required": [
@@ -2219,6 +2565,39 @@
               "$ref": "#/components/schemas/PartitionStatus"
             },
             "description": "In partition order."
+          }
+        }
+      },
+      "Policy": {
+        "type": "object",
+        "description": "An access policy rule: `p` = `[subject, object, action]` (a user or role\nmay do `action` to `object`, e.g. `[\"team-a\", \"dag/team_a_*\", \"trigger\"]`),\n`g` = `[user or role, role]` (membership).",
+        "required": [
+          "ptype",
+          "values"
+        ],
+        "properties": {
+          "ptype": {
+            "type": "string"
+          },
+          "values": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "PolicyList": {
+        "type": "object",
+        "required": [
+          "rules"
+        ],
+        "properties": {
+          "rules": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Policy"
+            }
           }
         }
       },
@@ -2473,6 +2852,45 @@
           "upstream_failed",
           "skipped"
         ]
+      },
+      "UserInfo": {
+        "type": "object",
+        "description": "A user (never their token).",
+        "required": [
+          "name",
+          "roles",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "name": {
+            "type": "string"
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Roles granted directly (`g` rules)."
+          }
+        }
+      },
+      "UserList": {
+        "type": "object",
+        "required": [
+          "users"
+        ],
+        "properties": {
+          "users": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UserInfo"
+            }
+          }
+        }
       }
     },
     "securitySchemes": {
@@ -2519,6 +2937,10 @@
     {
       "name": "assets",
       "description": "Assets and their materializations"
+    },
+    {
+      "name": "access",
+      "description": "Users and access policies"
     }
   ]
 }

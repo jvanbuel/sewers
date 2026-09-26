@@ -8,8 +8,8 @@ use std::pin::Pin;
 use sewers_core::ops::{Backfill, OpsError, PartitionStatus};
 use sewers_core::{
     AssetRecord, Change, ChangeCursor, CommandRecord, Dag, DagRecord, DagSpec, Materialization,
-    MaterializationQuery, MetadataStore, RunCommand, RunPage, RunQuery, RunRecord, StoreError,
-    TaskInstance, TaskState,
+    MaterializationQuery, MetadataStore, PolicyRule, RunCommand, RunPage, RunQuery, RunRecord,
+    StoreError, TaskInstance, TaskState, User,
 };
 
 pub(crate) type StoreFuture<'a, T> =
@@ -84,6 +84,13 @@ pub(crate) trait DynStore: Send + Sync + 'static {
         to: Option<&'a str>,
         missing_only: bool,
     ) -> OpsFuture<'a, Backfill>;
+    fn create_user<'a>(&'a self, user: &'a User) -> StoreFuture<'a, ()>;
+    fn delete_user<'a>(&'a self, name: &'a str) -> StoreFuture<'a, bool>;
+    fn list_users(&self) -> StoreFuture<'_, Vec<User>>;
+    fn user_by_token_hash<'a>(&'a self, hash: &'a str) -> StoreFuture<'a, Option<User>>;
+    fn policy_rules(&self) -> StoreFuture<'_, Vec<PolicyRule>>;
+    fn add_policy_rule<'a>(&'a self, rule: &'a PolicyRule) -> StoreFuture<'a, bool>;
+    fn remove_policy_rule<'a>(&'a self, rule: &'a PolicyRule) -> StoreFuture<'a, bool>;
 }
 
 impl<S: MetadataStore> DynStore for S {
@@ -200,5 +207,26 @@ impl<S: MetadataStore> DynStore for S {
             to,
             missing_only,
         ))
+    }
+    fn create_user<'a>(&'a self, user: &'a User) -> StoreFuture<'a, ()> {
+        Box::pin(MetadataStore::create_user(self, user))
+    }
+    fn delete_user<'a>(&'a self, name: &'a str) -> StoreFuture<'a, bool> {
+        Box::pin(MetadataStore::delete_user(self, name))
+    }
+    fn list_users(&self) -> StoreFuture<'_, Vec<User>> {
+        Box::pin(MetadataStore::list_users(self))
+    }
+    fn user_by_token_hash<'a>(&'a self, hash: &'a str) -> StoreFuture<'a, Option<User>> {
+        Box::pin(MetadataStore::user_by_token_hash(self, hash))
+    }
+    fn policy_rules(&self) -> StoreFuture<'_, Vec<PolicyRule>> {
+        Box::pin(MetadataStore::policy_rules(self))
+    }
+    fn add_policy_rule<'a>(&'a self, rule: &'a PolicyRule) -> StoreFuture<'a, bool> {
+        Box::pin(MetadataStore::add_policy_rule(self, rule))
+    }
+    fn remove_policy_rule<'a>(&'a self, rule: &'a PolicyRule) -> StoreFuture<'a, bool> {
+        Box::pin(MetadataStore::remove_policy_rule(self, rule))
     }
 }

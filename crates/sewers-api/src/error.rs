@@ -61,6 +61,7 @@ impl From<StoreError> for ApiError {
             | StoreError::RunActive(_)
             | StoreError::RunFinished(_)
             | StoreError::ExternalAsset(_)
+            | StoreError::DuplicateUser(_)
             | StoreError::AssetProducedElsewhere { .. } => StatusCode::CONFLICT,
             _ => {
                 tracing::error!("store error: {e}");

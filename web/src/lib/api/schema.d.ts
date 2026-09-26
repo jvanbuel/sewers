@@ -248,6 +248,45 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/me": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Who the caller is and which roles they have. */
+        get: operations["me"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/policies": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Access policy rules (the built-in roles' rules are not listed). */
+        get: operations["list_policies"];
+        put?: never;
+        /**
+         * Add a rule; it applies at once here and within a second or so in other
+         *     API processes.
+         */
+        post: operations["add_policy"];
+        /** Remove a rule. */
+        delete: operations["remove_policy"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/runs": {
         parameters: {
             query?: never;
@@ -380,6 +419,44 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/users": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Users, by name. */
+        get: operations["list_users"];
+        put?: never;
+        /**
+         * Create a user with a new token (returned only this once) and grant
+         *     them roles.
+         */
+        post: operations["create_user"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/users/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Delete a user, their rules and their sessions. */
+        delete: operations["delete_user"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -494,8 +571,18 @@ export interface components {
             id: number;
             run_id: string;
         };
+        /** @description A new user and their token, shown only this once. */
+        CreatedUser: {
+            name: string;
+            token: string;
+        };
         /** @description A DAG's current definition and settings. */
         DagDetail: {
+            /**
+             * @description What the caller may do to this DAG (`read`, `trigger`, `pause`, …),
+             *     so a UI can hide the rest.
+             */
+            allowed: string[];
             dag_hash: string;
             description?: string | null;
             /** @description Assets whose materializations trigger it (`schedule: { assets }`). */
@@ -633,6 +720,15 @@ export interface components {
             /** @description Pass as `cursor` for the next page; absent on the last page. */
             next?: string | null;
         };
+        /** @description Who the caller is. */
+        Me: {
+            /** @description Whether the caller may manage users and policies. */
+            admin: boolean;
+            /** @description The user's roles, directly or through other roles. */
+            roles: string[];
+            /** @description The user; null for the root token (and when auth is off). */
+            user?: string | null;
+        };
         /**
          * @description `POST /dags/{dag}/backfills`: a run per partition from `from` to `to`
          *     (both included; every static partition when both are absent).
@@ -655,6 +751,12 @@ export interface components {
             /** @description Required for partitioned DAGs. */
             partition?: string | null;
         };
+        NewUser: {
+            /** @description Letters, digits and `_ . @ -`; not a built-in role's name. */
+            name: string;
+            /** @description Roles to grant, e.g. `["viewer"]`. */
+            roles?: string[];
+        };
         PartitionStatus: {
             /** @description For stale partitions: the inputs written again since. */
             changed: string[];
@@ -671,6 +773,18 @@ export interface components {
         PartitionStatusList: {
             /** @description In partition order. */
             partitions: components["schemas"]["PartitionStatus"][];
+        };
+        /**
+         * @description An access policy rule: `p` = `[subject, object, action]` (a user or role
+         *     may do `action` to `object`, e.g. `["team-a", "dag/team_a_*", "trigger"]`),
+         *     `g` = `[user or role, role]` (membership).
+         */
+        Policy: {
+            ptype: string;
+            values: string[];
+        };
+        PolicyList: {
+            rules: components["schemas"]["Policy"][];
         };
         /** @description An RFC 9457 problem document. */
         Problem: {
@@ -749,6 +863,17 @@ export interface components {
         };
         /** @enum {string} */
         TaskState: "pending" | "queued" | "running" | "up_for_retry" | "success" | "failed" | "upstream_failed" | "skipped";
+        /** @description A user (never their token). */
+        UserInfo: {
+            /** Format: date-time */
+            created_at: string;
+            name: string;
+            /** @description Roles granted directly (`g` rules). */
+            roles: string[];
+        };
+        UserList: {
+            users: components["schemas"]["UserInfo"][];
+        };
     };
     responses: never;
     parameters: never;
@@ -1344,6 +1469,139 @@ export interface operations {
             };
         };
     };
+    me: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Me"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_policies: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PolicyList"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    add_policy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Policy"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Policy"];
+                };
+            };
+            /** @description Not a valid rule */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    remove_policy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Policy"];
+            };
+        };
+        responses: {
+            /** @description Removed */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such rule */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     list_runs: {
         parameters: {
             query?: {
@@ -1621,6 +1879,119 @@ export interface operations {
             };
             /** @description The run hasn't finished */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_users: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserList"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    create_user: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NewUser"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CreatedUser"];
+                };
+            };
+            /** @description An invalid name or role */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The user exists */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    delete_user: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description User name */
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

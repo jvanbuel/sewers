@@ -270,6 +270,16 @@ const detail = (over: Partial<DagDetail> = {}): DagDetail => ({
   partitions: null,
   inputs: [],
   tasks: [],
+  allowed: [
+    "read",
+    "materialize",
+    "pause",
+    "trigger",
+    "backfill",
+    "cancel",
+    "clear",
+    "mark",
+  ],
   ...over,
 });
 

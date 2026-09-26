@@ -229,10 +229,13 @@ pub struct DagDetail {
     pub inputs: Vec<String>,
     /// In execution order.
     pub tasks: Vec<TaskDef>,
+    /// What the caller may do to this DAG (`read`, `trigger`, `pause`, …),
+    /// so a UI can hide the rest.
+    pub allowed: Vec<String>,
 }
 
 impl DagDetail {
-    pub(crate) fn new(record: DagRecord, dag: &Dag) -> Self {
+    pub(crate) fn new(record: DagRecord, dag: &Dag, allowed: Vec<String>) -> Self {
         let spec = dag.spec();
         let tasks = dag
             .topological_order()
@@ -261,6 +264,7 @@ impl DagDetail {
                 .map(|a| a.assets.clone())
                 .unwrap_or_default(),
             tasks,
+            allowed,
             name: record.name,
             paused: record.paused,
             max_active_runs: record.max_active_runs,
@@ -712,6 +716,20 @@ impl ChangeData {
         })
     }
 
+    /// What reading this change needs access to.
+    pub(crate) fn resource(&self) -> crate::auth::Resource {
+        use crate::auth::Resource;
+        match self {
+            Self::Materialized { asset, .. } => Resource::Asset(asset.clone()),
+            Self::RunCreated { dag, .. }
+            | Self::RunState { dag, .. }
+            | Self::TaskState { dag, .. }
+            | Self::DagRegistered { dag, .. }
+            | Self::DagPaused { dag, .. }
+            | Self::Command { dag, .. } => Resource::Dag(dag.clone()),
+        }
+    }
+
     /// The SSE event name.
     pub(crate) fn name(&self) -> &'static str {
         match self {
@@ -722,6 +740,79 @@ impl ChangeData {
             Self::DagPaused { .. } => "dag_paused",
             Self::Command { .. } => "command",
             Self::Materialized { .. } => "materialized",
+        }
+    }
+}
+
+/// Who the caller is.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct Me {
+    /// The user; null for the root token (and when auth is off).
+    pub user: Option<String>,
+    /// Whether the caller may manage users and policies.
+    pub admin: bool,
+    /// The user's roles, directly or through other roles.
+    pub roles: Vec<String>,
+}
+
+/// A user (never their token).
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct UserInfo {
+    pub name: String,
+    /// Roles granted directly (`g` rules).
+    pub roles: Vec<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct UserList {
+    pub users: Vec<UserInfo>,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct NewUser {
+    /// Letters, digits and `_ . @ -`; not a built-in role's name.
+    pub name: String,
+    /// Roles to grant, e.g. `["viewer"]`.
+    #[serde(default)]
+    pub roles: Vec<String>,
+}
+
+/// A new user and their token, shown only this once.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct CreatedUser {
+    pub name: String,
+    pub token: String,
+}
+
+/// An access policy rule: `p` = `[subject, object, action]` (a user or role
+/// may do `action` to `object`, e.g. `["team-a", "dag/team_a_*", "trigger"]`),
+/// `g` = `[user or role, role]` (membership).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct Policy {
+    pub ptype: String,
+    pub values: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct PolicyList {
+    pub rules: Vec<Policy>,
+}
+
+impl From<sewers_core::PolicyRule> for Policy {
+    fn from(r: sewers_core::PolicyRule) -> Self {
+        Self {
+            ptype: r.ptype,
+            values: r.values,
+        }
+    }
+}
+
+impl From<Policy> for sewers_core::PolicyRule {
+    fn from(p: Policy) -> Self {
+        Self {
+            ptype: p.ptype,
+            values: p.values,
         }
     }
 }

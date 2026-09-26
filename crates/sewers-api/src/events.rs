@@ -13,7 +13,7 @@ use serde::Deserialize;
 use sewers_core::ChangeCursor;
 use utoipa::IntoParams;
 
-use crate::auth::{Action, Principal, Resource};
+use crate::auth::{Action, Principal};
 use crate::dto::{ChangeData, ChangeEvent, Hello};
 use crate::error::{ApiError, ApiResult, Problem};
 use crate::routes::AppState;
@@ -51,7 +51,6 @@ pub(crate) async fn events(
     headers: HeaderMap,
     Query(params): Query<EventsParams>,
 ) -> ApiResult<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
-    state.authorize(&principal, Action::Read, Resource::All)?;
     let resume = headers
         .get("last-event-id")
         .and_then(|v| v.to_str().ok())
@@ -80,6 +79,8 @@ pub(crate) async fn events(
         }
     };
     let feed = Feed {
+        state: state.clone(),
+        principal: principal.0,
         store: state.store.clone(),
         cursor,
         pending,
@@ -92,6 +93,9 @@ pub(crate) async fn events(
 }
 
 struct Feed {
+    /// To check what the caller may read, as rules change.
+    state: AppState,
+    principal: Principal,
     store: Arc<dyn DynStore>,
     cursor: ChangeCursor,
     pending: VecDeque<Event>,
@@ -100,6 +104,11 @@ struct Feed {
 impl Feed {
     async fn next(&mut self) -> Event {
         loop {
+            if matches!(self.principal, Principal::User(_))
+                && let Err(e) = self.state.auth.refresh(false).await
+            {
+                tracing::warn!("event stream cannot reload the access policy: {}", e.detail);
+            }
             if let Some(event) = self.pending.pop_front() {
                 return event;
             }
@@ -110,6 +119,13 @@ impl Feed {
                         let Some(data) = ChangeData::of(change.kind) else {
                             continue;
                         };
+                        let readable =
+                            self.state
+                                .auth
+                                .allows(&self.principal, Action::Read, &data.resource());
+                        if !readable {
+                            continue;
+                        }
                         let name = data.name();
                         let event = ChangeEvent {
                             cursor: change.cursor.to_string(),

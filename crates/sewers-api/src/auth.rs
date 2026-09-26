@@ -1,11 +1,15 @@
-//! Authentication (API token or session cookie) and the authorisation hook.
+//! Authentication (API token or session cookie) and who may do what.
 //!
-//! API clients send `Authorization: Bearer <token>`. The UI posts the token
-//! once to `/api/v1/auth/session` and gets an HttpOnly session cookie: an
-//! expiry signed with a key derived from the token, so rotating the token
-//! invalidates every session and the server keeps no session state.
+//! API clients send `Authorization: Bearer <token>`: the root token (from
+//! `SEWERS_API_TOKEN`, which may do anything) or a user's token (see
+//! `sewers user add`; only its hash is stored). The UI posts a token once
+//! to `/api/v1/auth/session` and gets an HttpOnly session cookie naming the
+//! caller and an expiry, signed with a key derived from the root token, so
+//! rotating it invalidates every session and the server keeps no session
+//! state. What users may do is decided by [`crate::authz`].
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
@@ -16,7 +20,9 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 
-use crate::error::ApiError;
+use crate::authz::Rbac;
+use crate::error::{ApiError, ApiResult};
+use crate::store::DynStore;
 
 pub(crate) const SESSION_COOKIE: &str = "sewers_session";
 /// How long a session lasts.
@@ -34,13 +40,15 @@ pub enum Auth {
 /// Who is calling, as established by [`authenticate`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Principal {
-    /// Auth is disabled.
+    /// Auth is disabled: may do anything.
     Anonymous,
-    /// Holds the API token (bearer header or session cookie).
-    TokenHolder,
+    /// Holds the root API token: may do anything.
+    Admin,
+    /// A user (see `sewers user add`), limited by the access policy.
+    User(String),
 }
 
-/// What a request wants to do; checked by an [`Authorizer`].
+/// What a request wants to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     /// Read DAGs, runs and task instances.
@@ -59,6 +67,8 @@ pub enum Action {
     Clear,
     /// Set tasks of a finished run to success or failure.
     Mark,
+    /// Manage users and access policies.
+    Admin,
 }
 
 /// What an action applies to.
@@ -70,50 +80,99 @@ pub enum Resource {
     Asset(String),
 }
 
-/// Decides whether a principal may perform an action. Every handler asks,
-/// so role-based access control (phase 8, casbin-rs) only replaces this.
-pub trait Authorizer: Send + Sync + 'static {
-    fn allows(&self, principal: &Principal, action: Action, resource: &Resource) -> bool;
-}
-
-/// Anyone who authenticated may do anything.
-pub struct AllowAll;
-
-impl Authorizer for AllowAll {
-    fn allows(&self, _: &Principal, _: Action, _: &Resource) -> bool {
-        true
-    }
-}
+/// How long access rules loaded from the store are trusted before they
+/// are read again (so changes made elsewhere apply within about this long).
+const RULES_TTL: Duration = Duration::from_secs(1);
 
 pub(crate) struct AuthState {
     pub auth: Auth,
-    /// HMAC key for session cookies, derived from the token.
+    /// HMAC key for session cookies, derived from the root token.
     session_key: [u8; 32],
-    pub authorizer: Arc<dyn Authorizer>,
     pub secure_cookies: bool,
+    store: Arc<dyn DynStore>,
+    rbac: Rbac,
+    /// When the rules were last loaded.
+    loaded: tokio::sync::Mutex<Option<Instant>>,
 }
 
 impl AuthState {
-    pub fn new(auth: Auth, authorizer: Arc<dyn Authorizer>, secure_cookies: bool) -> Self {
+    pub fn new(auth: Auth, store: Arc<dyn DynStore>, secure_cookies: bool) -> Self {
         let token = match &auth {
             Auth::Token(t) => t.as_str(),
             Auth::Disabled => "",
         };
         let session_key = Sha256::new()
-            .chain_update(b"sewers-session-v1\0")
+            .chain_update(b"sewers-session-v2\0")
             .chain_update(token.as_bytes())
             .finalize()
             .into();
         Self {
             auth,
             session_key,
-            authorizer,
             secure_cookies,
+            store,
+            rbac: Rbac::new(),
+            loaded: tokio::sync::Mutex::new(None),
         }
     }
 
-    /// Constant-time token check (compares digests, so lengths don't leak).
-    pub fn token_matches(&self, candidate: &str) -> bool {
+    /// Reloads users and rules from the store if they are older than
+    /// [`RULES_TTL`], or now if `force`.
+    pub async fn refresh(&self, force: bool) -> ApiResult<()> {
+        let mut loaded = self.loaded.lock().await;
+        if !force && loaded.is_some_and(|at| at.elapsed() < RULES_TTL) {
+            return Ok(());
+        }
+        let rules = self.store.policy_rules().await?;
+        let users = self
+            .store
+            .list_users()
+            .await?
+            .into_iter()
+            .map(|u| u.name)
+            .collect();
+        self.rbac.load(&rules, users).await.map_err(|e| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("cannot load the access policy: {e}"),
+            )
+        })?;
+        *loaded = Some(Instant::now());
+        Ok(())
+    }
+
+    /// Whether `principal` may perform `action` on `resource`.
+    pub fn allows(&self, principal: &Principal, action: Action, resource: &Resource) -> bool {
+        match principal {
+            Principal::Anonymous | Principal::Admin => true,
+            Principal::User(name) => self.rbac.allows(name, action, resource),
+        }
+    }
+
+    /// The roles `user` has, directly or through other roles.
+    pub fn roles(&self, user: &str) -> Vec<String> {
+        self.rbac.roles(user)
+    }
+
+    /// Who holds `token`: the root token or a user's; `None` for anyone
+    /// else.
+    pub async fn principal_for_token(&self, token: &str) -> ApiResult<Option<Principal>> {
+        if self.token_matches(token) {
+            return Ok(Some(Principal::Admin));
+        }
+        if matches!(self.auth, Auth::Disabled) {
+            return Ok(None);
+        }
+        let user = self
+            .store
+            .user_by_token_hash(&sewers_core::token_hash(token))
+            .await?;
+        Ok(user.map(|u| Principal::User(u.name)))
+    }
+
+    /// Constant-time root token check (compares digests, so lengths don't
+    /// leak).
+    fn token_matches(&self, candidate: &str) -> bool {
         let Auth::Token(token) = &self.auth else {
             return false;
         };
@@ -122,37 +181,52 @@ impl AuthState {
         a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
     }
 
-    fn mac(&self) -> Hmac<Sha256> {
-        <Hmac<Sha256> as KeyInit>::new_from_slice(&self.session_key).expect("any key length")
+    fn mac(&self, subject: &str, expiry: &str) -> Hmac<Sha256> {
+        <Hmac<Sha256> as KeyInit>::new_from_slice(&self.session_key)
+            .expect("any key length")
+            .chain_update(subject.as_bytes())
+            .chain_update(b"\0")
+            .chain_update(expiry.as_bytes())
     }
 
-    /// A signed session value valid until `expires`.
-    pub fn session_value(&self, expires: chrono::DateTime<chrono::Utc>) -> String {
+    /// A signed session for `principal` valid until `expires`:
+    /// `<subject>.<expiry>.<signature>`, the subject base64url-encoded.
+    pub fn session_value(
+        &self,
+        principal: &Principal,
+        expires: chrono::DateTime<chrono::Utc>,
+    ) -> String {
+        let subject = match principal {
+            Principal::User(name) => format!("user:{name}"),
+            Principal::Admin | Principal::Anonymous => "admin".to_owned(),
+        };
         let expiry = expires.timestamp().to_string();
-        let sig = self
-            .mac()
-            .chain_update(expiry.as_bytes())
-            .finalize()
-            .into_bytes();
-        format!("{expiry}.{}", URL_SAFE_NO_PAD.encode(sig))
+        let sig = self.mac(&subject, &expiry).finalize().into_bytes();
+        format!(
+            "{}.{expiry}.{}",
+            URL_SAFE_NO_PAD.encode(&subject),
+            URL_SAFE_NO_PAD.encode(sig)
+        )
     }
 
-    fn session_is_valid(&self, value: &str) -> bool {
-        let Some((expiry, sig)) = value.split_once('.') else {
-            return false;
-        };
-        let Ok(sig) = URL_SAFE_NO_PAD.decode(sig) else {
-            return false;
-        };
-        let signed = self
-            .mac()
-            .chain_update(expiry.as_bytes())
-            .verify_slice(&sig)
-            .is_ok();
-        signed
-            && expiry
-                .parse::<i64>()
-                .is_ok_and(|t| t > chrono::Utc::now().timestamp())
+    /// The principal a session value names, if it is genuine and current.
+    fn session_principal(&self, value: &str) -> Option<Principal> {
+        let mut parts = value.split('.');
+        let (subject, expiry, sig) = (parts.next()?, parts.next()?, parts.next()?);
+        if parts.next().is_some() {
+            return None;
+        }
+        let subject = String::from_utf8(URL_SAFE_NO_PAD.decode(subject).ok()?).ok()?;
+        let sig = URL_SAFE_NO_PAD.decode(sig).ok()?;
+        self.mac(&subject, expiry).verify_slice(&sig).ok()?;
+        if expiry.parse::<i64>().ok()? <= chrono::Utc::now().timestamp() {
+            return None;
+        }
+        match subject.strip_prefix("user:") {
+            Some(name) => Some(Principal::User(name.to_owned())),
+            None if subject == "admin" => Some(Principal::Admin),
+            None => None,
+        }
     }
 
     pub fn set_cookie(&self, value: &str, max_age: i64) -> String {
@@ -206,14 +280,14 @@ pub(crate) async fn authenticate(
         Auth::Disabled => Principal::Anonymous,
         Auth::Token(_) => {
             let headers = req.headers();
-            if let Some(token) = bearer(headers) {
-                if !auth.token_matches(token) {
-                    return Err(ApiError::unauthorized());
-                }
+            let principal = if let Some(token) = bearer(headers) {
+                auth.principal_for_token(token)
+                    .await?
+                    .ok_or_else(ApiError::unauthorized)?
             } else if let Some(session) = session_cookie(headers) {
-                if !auth.session_is_valid(session) {
-                    return Err(ApiError::unauthorized());
-                }
+                let principal = auth
+                    .session_principal(session)
+                    .ok_or_else(ApiError::unauthorized)?;
                 let reads = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
                 if !reads && !same_origin(headers) {
                     return Err(ApiError::new(
@@ -221,10 +295,18 @@ pub(crate) async fn authenticate(
                         "cross-origin request refused",
                     ));
                 }
+                principal
             } else {
                 return Err(ApiError::unauthorized());
+            };
+            if let Principal::User(name) = &principal {
+                auth.refresh(false).await?;
+                // A deleted user's sessions end with them.
+                if !auth.rbac.has_user(name) {
+                    return Err(ApiError::unauthorized());
+                }
             }
-            Principal::TokenHolder
+            principal
         }
     };
     req.extensions_mut().insert(principal);

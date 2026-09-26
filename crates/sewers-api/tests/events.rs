@@ -207,3 +207,38 @@ async fn rejects_bad_cursors_and_anonymous_callers() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn users_only_hear_about_what_they_may_read() {
+    let store = MemoryStore::new();
+    store
+        .create_user(&sewers_core::User {
+            name: "carol".into(),
+            token_hash: sewers_core::token_hash("carol-token"),
+            created_at: chrono::Utc::now(),
+        })
+        .await
+        .unwrap();
+    store
+        .add_policy_rule(&sewers_core::PolicyRule {
+            ptype: "p".into(),
+            values: vec!["carol".into(), "dag/a".into(), "read".into()],
+        })
+        .await
+        .unwrap();
+    let head = store.change_head().await.unwrap().unwrap();
+    for (run, dag) in [("b1", "b"), ("a1", "a"), ("b2", "b"), ("a2", "a")] {
+        store.create_run(run, &two_task_dag(dag)).await.unwrap();
+    }
+    let req = Request::get(format!("/api/v1/events?after={head}"))
+        .header(header::AUTHORIZATION, "Bearer carol-token")
+        .body(Body::empty())
+        .unwrap();
+    let mut reader = Reader::open(&store, req).await;
+    let text = reader.until("\"a2\"").await.to_owned();
+    let runs: Vec<_> = events(&text, "run_created")
+        .iter()
+        .map(|e| e["run_id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(runs, ["a1", "a2"]);
+}

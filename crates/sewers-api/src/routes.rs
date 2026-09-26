@@ -41,11 +41,21 @@ impl AppState {
         action: Action,
         resource: Resource,
     ) -> ApiResult<()> {
-        if self.auth.authorizer.allows(principal, action, &resource) {
+        if self.auth.allows(principal, action, &resource) {
             Ok(())
         } else {
             Err(ApiError::new(StatusCode::FORBIDDEN, "not allowed"))
         }
+    }
+
+    /// The actions (other than admin) `principal` may perform on DAG `name`.
+    pub(crate) fn allowed_on_dag(&self, principal: &Principal, name: &str) -> Vec<String> {
+        let resource = Resource::Dag(name.to_owned());
+        Action::ALL
+            .into_iter()
+            .filter(|a| *a != Action::Admin && self.auth.allows(principal, *a, &resource))
+            .map(|a| a.name().to_owned())
+            .collect()
     }
 
     /// The registered DAG `name` with its current definition.
@@ -158,6 +168,57 @@ async fn list(state: &AppState, params: RunsParams) -> ApiResult<RunList> {
     })
 }
 
+/// Store pages read at most for one page of runs a caller may partly read
+/// (a page can then be short, with `next` to continue).
+const MAX_FILTERED_PAGES: usize = 10;
+
+/// Like [`list`], keeping only runs of DAGs `principal` may read.
+async fn list_readable(
+    state: &AppState,
+    principal: &Principal,
+    params: RunsParams,
+) -> ApiResult<RunList> {
+    let limit = params.limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
+    let mut query = RunQuery {
+        dag: None,
+        states: parse_states(params.state.as_deref())?,
+        partition: params.partition,
+        after: params.cursor.as_deref().map(decode_cursor).transpose()?,
+        limit,
+    };
+    let mut runs = Vec::new();
+    for _ in 0..MAX_FILTERED_PAGES {
+        let page = state.store.query_runs(query.clone()).await?;
+        let exhausted = page.next.is_none();
+        for run in page.runs {
+            query.after = Some(RunCursor {
+                created_at: run.created_at,
+                run_id: run.run_id.clone(),
+            });
+            if state.auth.allows(
+                principal,
+                Action::Read,
+                &Resource::Dag(run.dag_name.clone()),
+            ) {
+                runs.push(Run::from(run));
+                if runs.len() == limit {
+                    break;
+                }
+            }
+        }
+        if exhausted && runs.len() < limit {
+            return Ok(RunList { runs, next: None });
+        }
+        if runs.len() == limit {
+            break;
+        }
+    }
+    Ok(RunList {
+        next: query.after.as_ref().map(encode_cursor),
+        runs,
+    })
+}
+
 /// Liveness: the API answers and can reach the store.
 #[utoipa::path(get, path = "/api/v1/health", tag = "meta", security(()),
     responses((status = OK, body = Health), (status = INTERNAL_SERVER_ERROR, body = Problem)))]
@@ -179,10 +240,12 @@ pub(crate) async fn login(
     State(state): State<AppState>,
     Json(login): Json<Login>,
 ) -> ApiResult<Response> {
-    if !state.auth.token_matches(&login.token) {
+    let Some(principal) = state.auth.principal_for_token(&login.token).await? else {
         return Err(ApiError::new(StatusCode::UNAUTHORIZED, "wrong token"));
-    }
-    let value = state.auth.session_value(Utc::now() + SESSION_TTL);
+    };
+    let value = state
+        .auth
+        .session_value(&principal, Utc::now() + SESSION_TTL);
     let cookie = state.auth.set_cookie(&value, SESSION_TTL.num_seconds());
     Ok((StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response())
 }
@@ -203,9 +266,12 @@ pub(crate) async fn list_dags(
     State(state): State<AppState>,
     principal: axum::Extension<Principal>,
 ) -> ApiResult<Json<DagList>> {
-    state.authorize(&principal, Action::Read, Resource::All)?;
     let mut dags = Vec::new();
     for record in state.store.list_dags().await? {
+        let resource = Resource::Dag(record.name.clone());
+        if !state.auth.allows(&principal, Action::Read, &resource) {
+            continue;
+        }
         let dag = state.snapshot(&record.dag_hash).await?;
         let latest = state
             .store
@@ -234,7 +300,8 @@ pub(crate) async fn get_dag(
 ) -> ApiResult<Json<DagDetail>> {
     state.authorize(&principal, Action::Read, Resource::Dag(name.clone()))?;
     let (record, dag) = state.dag(&name).await?;
-    Ok(Json(DagDetail::new(record, &dag)))
+    let allowed = state.allowed_on_dag(&principal, &name);
+    Ok(Json(DagDetail::new(record, &dag, allowed)))
 }
 
 /// A DAG's tasks and dependencies.
@@ -332,8 +399,13 @@ pub(crate) async fn list_runs(
     principal: axum::Extension<Principal>,
     Query(params): Query<RunsParams>,
 ) -> ApiResult<Json<RunList>> {
-    let resource = params.dag.clone().map_or(Resource::All, Resource::Dag);
-    state.authorize(&principal, Action::Read, resource)?;
+    match &params.dag {
+        Some(dag) => state.authorize(&principal, Action::Read, Resource::Dag(dag.clone()))?,
+        None if !state.auth.allows(&principal, Action::Read, &Resource::All) => {
+            return Ok(Json(list_readable(&state, &principal, params).await?));
+        }
+        None => {}
+    }
     Ok(Json(list(&state, params).await?))
 }
 
@@ -395,10 +467,16 @@ pub(crate) async fn list_assets(
     State(state): State<AppState>,
     principal: axum::Extension<Principal>,
 ) -> ApiResult<Json<AssetList>> {
-    state.authorize(&principal, Action::Read, Resource::All)?;
     let assets = state.store.list_assets().await?;
     Ok(Json(AssetList {
-        assets: assets.into_iter().map(Asset::from).collect(),
+        assets: assets
+            .into_iter()
+            .filter(|a| {
+                let resource = Resource::Asset(a.key.clone());
+                state.auth.allows(&principal, Action::Read, &resource)
+            })
+            .map(Asset::from)
+            .collect(),
     }))
 }
 
@@ -481,7 +559,8 @@ pub(crate) async fn patch_dag(
         state.store.set_dag_paused(&name, paused).await?;
     }
     let (record, dag) = state.dag(&name).await?;
-    Ok(Json(DagDetail::new(record, &dag)))
+    let allowed = state.allowed_on_dag(&principal, &name);
+    Ok(Json(DagDetail::new(record, &dag, allowed)))
 }
 
 /// Queue a run of a DAG's current definition, for a scheduler to start.

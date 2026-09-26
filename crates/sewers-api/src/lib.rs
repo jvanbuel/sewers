@@ -9,7 +9,9 @@
 //! axum::serve(listener, app).await?;
 //! ```
 
+mod access;
 mod auth;
+pub mod authz;
 pub mod dto;
 mod error;
 mod events;
@@ -31,7 +33,8 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 use utoipa_scalar::{Scalar, Servable};
 
-pub use auth::{Action, AllowAll, Auth, Authorizer, Principal, Resource};
+pub use access::new_token;
+pub use auth::{Action, Auth, Principal, Resource};
 pub use error::{ApiError, Problem};
 
 use crate::auth::AuthState;
@@ -40,7 +43,6 @@ use crate::routes::AppState;
 /// How the API authenticates and authorises callers.
 pub struct ApiConfig {
     pub auth: Auth,
-    pub authorizer: Arc<dyn Authorizer>,
     /// Mark session cookies `Secure` (HTTPS only). On by default; turn off
     /// only for plain-HTTP setups other than localhost.
     pub secure_cookies: bool,
@@ -53,7 +55,6 @@ impl ApiConfig {
     pub fn new(auth: Auth) -> Self {
         Self {
             auth,
-            authorizer: Arc::new(AllowAll),
             secure_cookies: true,
             logs: None,
         }
@@ -77,6 +78,7 @@ impl ApiConfig {
         (name = "runs", description = "Runs and their task instances"),
         (name = "events", description = "Live changes (Server-Sent Events)"),
         (name = "assets", description = "Assets and their materializations"),
+        (name = "access", description = "Users and access policies"),
     )
 )]
 struct ApiDoc;
@@ -124,7 +126,15 @@ fn api_routes() -> (OpenApiRouter<AppState>, OpenApiRouter<AppState>) {
         .routes(routes!(routes::mark_task))
         .routes(routes!(routes::get_asset))
         .routes(routes!(routes::asset_partitions))
-        .routes(routes!(routes::asset_materializations));
+        .routes(routes!(routes::asset_materializations))
+        .routes(routes!(access::me))
+        .routes(routes!(access::list_users, access::create_user))
+        .routes(routes!(access::delete_user))
+        .routes(routes!(
+            access::list_policies,
+            access::add_policy,
+            access::remove_policy
+        ));
     (public, protected)
 }
 
@@ -154,13 +164,14 @@ async fn fallback() -> axum::response::Response {
 /// The API over `store`, under `/api/v1` (and the web UI at `/` with
 /// feature `ui`).
 pub fn router(store: impl MetadataStore, config: ApiConfig) -> Router {
+    let store: Arc<dyn store::DynStore> = Arc::new(store);
     let auth = Arc::new(AuthState::new(
         config.auth,
-        config.authorizer,
+        store.clone(),
         config.secure_cookies,
     ));
     let state = AppState {
-        store: Arc::new(store),
+        store,
         auth: auth.clone(),
         logs: config.logs,
     };

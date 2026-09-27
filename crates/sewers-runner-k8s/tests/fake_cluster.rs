@@ -358,10 +358,9 @@ async fn the_environment_says_where_jobs_go_and_the_task_wins() {
         let mut ctx = c.ctx(None);
         ctx.task_id = task.id.clone();
         ctx.try_number = i as u32 + 1;
-        assert_eq!(
-            c.plugin.run(&task.run.config, &ctx).await,
-            TaskOutcome::Success
-        );
+        // As the scheduler dispatches it: with the environment filled in.
+        let config = registry.resolve(&task.run.kind, &task.run.config);
+        assert_eq!(c.plugin.run(&config, &ctx).await, TaskOutcome::Success);
         jobs.push(c.job(&ctx).unwrap());
     }
     assert_eq!(jobs[0]["namespace"], "data");

@@ -802,7 +802,8 @@ impl<S: MetadataStore> RunDriver<S> {
             self.running -= 1;
             // Dropping the attempt only detaches one that runs elsewhere.
             let runner = self.runner(pos).clone();
-            let config = self.dag.spec().tasks[pos].run.config.clone();
+            let run = &self.dag.spec().tasks[pos].run;
+            let config = self.sched.runners.resolve(&run.kind, &run.config);
             tokio::spawn(async move { runner.cancel(&config, &ctx).await });
         }
         let now = Utc::now();
@@ -1108,6 +1109,8 @@ impl<S: MetadataStore> RunDriver<S> {
         for (pos, ctx) in std::mem::take(&mut self.to_dispatch) {
             tracing::info!(run = %ctx.run_id, task = %ctx.task_id, try_number = ctx.try_number, "task started");
             let spec = self.dag.spec().tasks[pos].run.clone();
+            // The environment's settings as they are now.
+            let config = self.sched.runners.resolve(&spec.kind, &spec.config);
             let runner = self.runner(pos).clone();
             let context = ctx.clone();
             let tx = self.tx.clone();
@@ -1121,9 +1124,7 @@ impl<S: MetadataStore> RunDriver<S> {
                 // would leave the run waiting forever). Aborting the
                 // supervisor aborts the attempt too.
                 let mut attempt =
-                    AbortOnDrop(tokio::spawn(
-                        async move { runner.run(&spec.config, &ctx).await },
-                    ));
+                    AbortOnDrop(tokio::spawn(async move { runner.run(&config, &ctx).await }));
                 let outcome = match (&mut attempt.0).await {
                     Ok(outcome) => outcome,
                     Err(e) if e.is_panic() => TaskOutcome::failed(format!(

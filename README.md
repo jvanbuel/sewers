@@ -237,12 +237,16 @@ runners:                                 runners:
 sewers --plugin-dir plugins --environment env/prod.yaml serve dags/
 ```
 
-When a DAG is loaded, each task's runner settings are filled in from the
-environment; **a task's own settings win**, and maps such as `env` or
-`labels` are merged key by key (the task's keys winning). The stored
-snapshot holds each task's complete settings, so a run is re-run as it
-ran, and changing the environment file changes the DAG's version.
-Settings for a runner type that doesn't exist stop sewers at startup.
+Settings in the DAG are task-specific and are frozen with each run; the
+environment's are environment-wide and are filled in **each time a task
+is dispatched**, from the environment file sewers runs with then. **A
+task's own settings win**, and maps such as `env` or `labels` are merged
+key by key (the task's keys winning). So rotating a service account in
+the environment file also applies to re-runs of last week's runs, and
+editing the environment file doesn't change any DAG's version. Loading a
+DAG still checks each task with the environment filled in (a task missing
+a setting the environment should give fails at once), and settings for a
+runner type that doesn't exist stop sewers at startup.
 
 ### Trigger rules
 

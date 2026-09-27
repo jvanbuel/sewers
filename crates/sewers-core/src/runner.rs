@@ -316,6 +316,15 @@ impl RunnerRegistry {
         Ok(())
     }
 
+    /// A task's settings as its runner gets them: its own, with the
+    /// environment's defaults for its runner type filled in.
+    pub fn resolve(&self, kind: &str, config: &RunConfig) -> RunConfig {
+        match self.defaults.get(kind) {
+            Some(defaults) => crate::environment::with_defaults(defaults, config.clone()),
+            None => config.clone(),
+        }
+    }
+
     pub fn get(&self, kind: &str) -> Option<&Arc<dyn TaskRunner>> {
         self.runners.get(kind)
     }
@@ -329,23 +338,32 @@ impl RunnerRegistry {
 
     /// Has each task's runner validate and normalise its config.
     ///
-    /// The environment's defaults for a task's runner are filled in first,
-    /// so the prepared spec (and the stored snapshot) holds each task's
-    /// complete settings.
+    /// A task is checked with the environment's defaults for its runner
+    /// filled in, but the prepared spec (and so the stored snapshot) keeps
+    /// only its own settings; [`RunnerRegistry::resolve`] fills the
+    /// environment in when it is dispatched.
     pub fn prepare(&self, spec: &mut DagSpec, base_dir: &Path) -> Result<(), DagError> {
         for task in &mut spec.tasks {
             let runner = self.lookup(&task.id, &task.run.kind)?;
-            if let Some(defaults) = self.defaults.get(&task.run.kind) {
-                let config = std::mem::take(&mut task.run.config);
-                task.run.config = crate::environment::with_defaults(defaults, config);
+            let invalid = |e: ConfigError| DagError::InvalidRunConfig {
+                task: task.id.clone(),
+                kind: task.run.kind.clone(),
+                reason: e.0,
+            };
+            match self.defaults.get(&task.run.kind) {
+                // Checked with the environment filled in; only the task's
+                // own part is kept: the environment's is filled in again,
+                // from the environment then, when the task is dispatched.
+                Some(defaults) => {
+                    let raw = task.run.config.clone();
+                    let mut full = crate::environment::with_defaults(defaults, raw.clone());
+                    runner.prepare(&mut full, base_dir).map_err(invalid)?;
+                    task.run.config = crate::environment::own_part(&full, &raw);
+                }
+                None => runner
+                    .prepare(&mut task.run.config, base_dir)
+                    .map_err(invalid)?,
             }
-            runner
-                .prepare(&mut task.run.config, base_dir)
-                .map_err(|e| DagError::InvalidRunConfig {
-                    task: task.id.clone(),
-                    kind: task.run.kind.clone(),
-                    reason: e.0,
-                })?;
         }
         Ok(())
     }

@@ -115,9 +115,19 @@ first: a portable `type: container` in the DAG, bound to a backend
   `sewers_core::environment`), merged into each task's settings when the
   DAG is loaded: the task's own settings win, and maps (`env`, `labels`)
   are merged key by key. A task that needs another namespace says so.
-- Applied at load time, like everything else in `prepare`: the snapshot
-  holds each task's complete settings, a run is re-run as it ran, and a
-  changed environment file changes the DAG's version.
+- **Frozen or current?** Task-specific settings (the image, the command,
+  a task's own namespace) are frozen in the snapshot, so a re-run does
+  what the run did. Environment-wide settings are plumbing to reach the
+  infrastructure (a context, a service account, a network) and must be
+  current: they were first baked in at load time too, and re-running
+  last week's run after rotating a service account used the old,
+  deleted one. Now `prepare` checks each task with the environment
+  filled in but stores only the task's own part
+  (`environment::own_part`), and the scheduler fills the environment in
+  when it dispatches an attempt (`RunnerRegistry::resolve`), as
+  schedulers that look settings up at schedule time do. Editing the
+  environment file no longer changes any DAG's version; the cost is that
+  the snapshot alone no longer says everything an attempt got.
 
 ## The Kubernetes plugin## The Kubernetes plugin
 

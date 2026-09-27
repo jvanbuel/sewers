@@ -320,6 +320,9 @@ the pool's row (`claim_pool_slots`, `docs/design/pools.md`).
   DAG and keeps only the *details* that differ between environments
   (context, namespace, network) in an environment file, relying on
   dev/prod parity (the same runner everywhere) instead of portability.
+  Those details are looked up when a task is dispatched, not frozen with
+  the run: a re-run should reproduce what a task does, but reach the
+  infrastructure as it is today (a rotated credential, a moved cluster).
 - **Detach vs cancel**: when a scheduler stops watching, it must let remote
   work run on (someone will reattach); when a user cancels, it must stop
   it. Conflating the two either kills work on every restart or leaks it on

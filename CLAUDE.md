@@ -87,8 +87,10 @@ Tests:
   locally when touching plugins; `dockerd` works in this sandbox, and if
   Docker Hub rate-limits, pull `mirror.gcr.io/library/busybox:1.36` and
   tag it `busybox:1.36`): `crates/sewers-runner-docker/tests/docker.rs`.
-- Environment files (per-runner defaults merged at load time, the task's
-  settings winning): `crates/sewers-core/src/environment.rs`; with real
+- Environment files (per-runner defaults, checked at load time, filled in
+  at dispatch, the task's settings winning):
+  `crates/sewers-core/src/environment.rs`; at dispatch in the run loop:
+  `crates/sewers-scheduler/tests/environment.rs`; with real
   plugins in `the_environment_says_where_jobs_go_and_the_task_wins`
   (Kubernetes, fake) and `the_environment_fills_in_docker_settings`
   (Docker); the CLI's `--environment` in

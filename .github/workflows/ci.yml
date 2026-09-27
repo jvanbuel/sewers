@@ -40,6 +40,25 @@ jobs:
       - run: cargo test -p sewers --no-default-features
       - run: ./scripts/check-layering.sh
 
+  # The SDKs: their own tests and type checks (cargo test runs them only
+  # where mypy and tsc are installed), and their packages as published.
+  sdk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: pip install mypy
+      - working-directory: sdk/python
+        run: PYTHONPATH=src python -m unittest discover -s tests && mypy src tests
+      - working-directory: sdk/typescript
+        run: npm ci && npm run check && npm test
+      - run: scripts/check-sdk-packages.sh
+
   # The documented docker compose setups, end to end: build the image, bring
   # each setup up, and check a scheduled run and its log through the API.
   quickstart:

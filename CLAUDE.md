@@ -129,7 +129,11 @@ Tests:
   CLI's `dag_programs_are_the_dags_they_print`. The SDKs (`sdk/python`,
   `sdk/typescript`) have their own tests, which `crates/sewers-sdkgen/tests/sdk.rs`
   runs (with mypy and tsc, skipped where missing), next to checks of the
-  generated types. See `docs/design/sdk.md`.
+  generated types. See `docs/design/sdk.md`. The packages as published:
+  `scripts/check-sdk-packages.sh` (builds the wheel and the npm tarball,
+  installs and uses each; run it when changing either package's metadata;
+  CI does, and the release workflow `release-sdks.yml` publishes what it
+  built, on `sdk-v*` tags).
 - Pushing DAGs and versions (the store is the source of truth; see
   `docs/design/push.md`): the conformance suite's
   `keeps_a_history_of_versions`, the daemon's following of new versions in

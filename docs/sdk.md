@@ -9,7 +9,7 @@ your type checker and documented in your editor.
 Python 3.11 or later; no dependencies.
 
 ```sh
-pip install ./sdk/python
+pip install sewers          # or, from a checkout: pip install ./sdk/python
 ```
 
 ```python
@@ -57,6 +57,10 @@ dag: Dag = {"name": "d", "tasks": [{"id": "t", "run": {"type": "empty"}}]}
 ## TypeScript
 
 Node 22.18 or later runs TypeScript directly (it strips the types).
+
+```sh
+npm install @sewers/sdk
+```
 
 ```ts
 import { dag, daily, k8s, process } from "@sewers/sdk";
@@ -125,3 +129,26 @@ cargo run -p sewers-sdkgen -- --schema schema.json typescript > myTypes.ts
 
 Why generated, why these shapes, and what it costs: see
 [design/sdk.md](design/sdk.md).
+
+## Releasing the SDKs
+
+Both SDKs share a version. To release one:
+
+1. Set it in `sdk/python/pyproject.toml` and `sdk/typescript/package.json`,
+   and merge that.
+2. Tag the commit `sdk-vX.Y.Z` and push the tag. The *Release SDKs*
+   workflow checks that the tag matches both versions and that the
+   generated types are current, builds and tries both packages
+   (`scripts/check-sdk-packages.sh`, which CI also runs on every push), and
+   publishes them.
+
+Once, beforehand:
+
+- **PyPI**: add a trusted publisher for the `sewers` project: this
+  repository, workflow `release-sdks.yml`, environment `pypi`. No token is
+  stored.
+- **npm**: create the `sewers` organization (for the `@sewers` scope), and
+  store an automation token as the `NPM_TOKEN` secret of the repository's
+  `npm` environment. Packages are published with provenance.
+- Create the `pypi` and `npm` environments in the repository's settings;
+  requiring a reviewer there makes every release wait for an approval.

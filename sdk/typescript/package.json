@@ -3,6 +3,17 @@
   "version": "0.1.0",
   "description": "Write sewers DAGs in TypeScript",
   "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jvanbuel/sewers.git",
+    "directory": "sdk/typescript"
+  },
+  "keywords": [
+    "sewers",
+    "dag",
+    "workflow",
+    "scheduler"
+  ],
   "type": "module",
   "exports": {
     ".": {
@@ -10,13 +21,23 @@
       "default": "./dist/index.js"
     }
   },
-  "files": ["dist", "src"],
+  "files": [
+    "dist",
+    "src"
+  ],
   "scripts": {
     "build": "tsc",
     "check": "tsc --noEmit",
-    "test": "node --test \"test/**/*.test.ts\""
+    "test": "node --test \"test/**/*.test.ts\"",
+    "prepack": "npm run build"
   },
   "engines": {
     "node": ">=22.18"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.0"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }

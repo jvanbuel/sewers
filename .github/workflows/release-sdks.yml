@@ -1,0 +1,79 @@
+# Publishes the Python and TypeScript SDKs when a tag `sdk-vX.Y.Z` is
+# pushed; X.Y.Z must be the version in both sdk/python/pyproject.toml and
+# sdk/typescript/package.json. See docs/sdk.md, "Releasing the SDKs", for
+# the one-time setup (PyPI trusted publishing, the npm token).
+name: Release SDKs
+
+on:
+  push:
+    tags: ["sdk-v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: The tag is both SDKs' version
+        run: |
+          tag=${GITHUB_REF_NAME#sdk-v}
+          py=$(python3 -c 'import tomllib; print(tomllib.load(open("sdk/python/pyproject.toml", "rb"))["project"]["version"])')
+          js=$(node -p 'require("./sdk/typescript/package.json").version')
+          if [[ $py != "$tag" || $js != "$tag" ]]; then
+            echo "tag $tag, but sdk/python is $py and sdk/typescript is $js" >&2
+            exit 1
+          fi
+      # The generated types match the Rust types being released.
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo run -q -p sewers-sdkgen -- --check
+      - run: scripts/check-sdk-packages.sh dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdks
+          path: dist
+
+  pypi:
+    needs: build
+    runs-on: ubuntu-latest
+    # PyPI trusts this workflow and environment (trusted publishing): no
+    # token to keep.
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdks
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/python
+
+  npm:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      # For provenance: npm links the package to this workflow run.
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdks
+          path: dist
+      - run: npm publish dist/*.tgz --provenance --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

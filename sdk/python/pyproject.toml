@@ -6,6 +6,15 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT OR Apache-2.0"
 dependencies = []
+keywords = ["sewers", "dag", "workflow", "scheduler"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Repository = "https://github.com/jvanbuel/sewers"
+Documentation = "https://github.com/jvanbuel/sewers/blob/main/docs/sdk.md"
 
 [build-system]
 requires = ["setuptools>=77"]

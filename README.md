@@ -621,6 +621,59 @@ closes and the line moves on; if it fails, or doesn't finish in time, the
 breaker opens again for twice as long (up to an hour). The pools page
 shows each breaker as flowing, shut, or testing.
 
+### Alerts and metrics
+
+**Notifications.** The environment file (`--environment`) says where
+alerts go; every `serve` follows the database's change feed and POSTs
+them, each one once however many schedulers there are:
+
+```yaml
+ui_url: https://sewers.example.com        # for links in alerts
+notifications:
+  - name: oncall
+    url: ${SLACK_WEBHOOK}                  # ${VAR}s come from the environment
+    format: slack                          # a message; default `json`, the event
+    events: [run_failed, breaker_opened]   # the default
+  - name: billing-team
+    url: https://alerts.example.com/sewers
+    headers: { Authorization: "Bearer ${ALERTS_TOKEN}" }
+    events: [task_failed, run_succeeded]
+    dags: ["billing_*"]                    # default: every DAG
+```
+
+Events are `run_failed` (with its failed tasks, their errors and failure
+kinds), `run_succeeded`, `task_failed` (no retries left) and
+`breaker_opened`. A webhook that fails is retried after 1, 5 and 30 s,
+then the alert is logged and dropped; alerts about what happened while no
+scheduler ran aren't sent.
+
+**Metrics.** `GET /api/v1/metrics` serves Prometheus gauges read from the
+database, so any API process reports the whole system: per DAG
+`sewers_dag_paused`, `sewers_runs_active{state="queued|running"}`,
+`sewers_dag_last_run_failed` and
+`sewers_dag_last_success_timestamp_seconds`; per pool `sewers_pool_slots`,
+`sewers_pool_slots_used`, `sewers_pool_waiting` and
+`sewers_pool_breaker_open`. It needs `read` on everything, e.g. a viewer's
+token:
+
+```yaml
+scrape_configs:
+  - job_name: sewers
+    metrics_path: /api/v1/metrics
+    authorization: { credentials_file: /etc/prometheus/sewers-token }
+    static_configs: [{ targets: ["sewers.example.com:8080"] }]
+```
+
+```yaml
+# e.g. alert rules
+- alert: SewersDagStale        # no success in a day
+  expr: time() - sewers_dag_last_success_timestamp_seconds > 86400 and on(dag) sewers_dag_paused == 0
+- alert: SewersBacklog
+  expr: sewers_runs_active{state="queued"} > 10
+```
+
+See `docs/design/alerts.md` for the design.
+
 ### Task logs
 
 Runners write each attempt's output to
@@ -727,6 +780,7 @@ storage backend or runner (enforced by `scripts/check-layering.sh`).
 | `sewers-runner-plugin` | The plugin protocol, and the runner that finds and runs plugins |
 | `sewers-runner-k8s` | A plugin (its own binary) running tasks as Kubernetes Jobs |
 | `sewers-runner-docker` | A plugin (its own binary) running tasks as Docker containers |
+| `sewers-notify` | Notifications: webhooks from the change feed |
 | `sewers-sdkgen` | Generates the SDKs' types from the DAG schema |
 | `sdk/` | The Python and TypeScript SDKs, and `schema.json` |
 | `web/` | The web UI (SvelteKit, TypeScript), embedded into the binary (feature `ui`) |

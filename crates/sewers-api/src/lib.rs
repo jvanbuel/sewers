@@ -16,6 +16,7 @@ pub mod dto;
 mod error;
 mod events;
 mod logs;
+mod metrics;
 mod pools;
 mod routes;
 mod store;
@@ -158,6 +159,7 @@ fn api_routes() -> (OpenApiRouter<AppState>, OpenApiRouter<AppState>) {
         .routes(routes!(routes::get_asset))
         .routes(routes!(routes::asset_partitions))
         .routes(routes!(routes::asset_materializations))
+        .routes(routes!(metrics::metrics))
         .routes(routes!(access::me))
         .routes(routes!(access::list_users, access::create_user))
         .routes(routes!(access::delete_user))

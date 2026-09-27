@@ -1113,6 +1113,35 @@
         }
       }
     },
+    "/api/v1/metrics": {
+      "get": {
+        "tags": [
+          "meta"
+        ],
+        "summary": "Metrics in the Prometheus text format: per DAG whether it's paused, its\nactive runs, whether its latest finished run failed and when it last\nsucceeded; per pool its slots, use, waiting line and breaker. Needs\n`read` on everything (a viewer's token, say).",
+        "operationId": "metrics",
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain; version=0.0.4": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/policies": {
       "get": {
         "tags": [

@@ -137,6 +137,7 @@ Tests:
   and a local webhook server), the conformance suite's
   `claims_each_notification_once`, the environment file's parsing in
   `crates/sewers-core/src/environment.rs`, and the CLI's
-  `serve_posts_failed_runs_to_webhooks`.
+  `serve_posts_failed_runs_to_webhooks`. Metrics: `crates/sewers-api/tests/metrics.rs`.
+  See `docs/design/alerts.md`.
 - Real processes, Wasm and redb together: `crates/sewers/tests/end_to_end.rs`;
   the CLI binary: `crates/sewers/tests/cli.rs`.

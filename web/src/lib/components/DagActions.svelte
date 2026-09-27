@@ -10,6 +10,8 @@
 		dag: DagDetail;
 		actions: {
 			setPaused: (dag: string, paused: boolean) => Promise<DagDetail>;
+			archive: (dag: string) => Promise<DagDetail>;
+			restore: (dag: string) => Promise<DagDetail>;
 			trigger: (dag: string, partition?: string) => Promise<Run>;
 			backfill: (dag: string, b: BackfillRequest) => Promise<Backfill>;
 		};
@@ -23,8 +25,12 @@
 	let message = $state<string | null>(null);
 
 	const partitioned = $derived(dag.partitions != null);
-	const can = (action: string) => dag.allowed.includes(action);
-	const any = $derived(can('pause') || can('trigger') || (partitioned && can('backfill')));
+	// An archived DAG can only be restored.
+	const can = (action: string) =>
+		dag.allowed.includes(action) && (!dag.archived || action === 'push');
+	const any = $derived(
+		can('pause') || can('trigger') || (partitioned && can('backfill')) || can('push')
+	);
 
 	function describe(b: Backfill): string {
 		const n = b.queued.length;
@@ -39,6 +45,24 @@
 {#if any}
 <section class="actions" aria-label="Actions">
 	<div class="row">
+		{#if can('push')}
+			{#if dag.archived}
+				<Confirm
+					label="Restore"
+					prompt={`Serve ${dag.name} again?`}
+					action={() => actions.restore(dag.name)}
+					onDone={() => onChange?.()}
+				/>
+			{:else}
+				<Confirm
+					danger
+					label="Archive"
+					prompt={`Stop serving ${dag.name} and hide it? Its runs and versions are kept; pushing it again restores it.`}
+					action={() => actions.archive(dag.name)}
+					onDone={() => onChange?.()}
+				/>
+			{/if}
+		{/if}
 		{#if can('pause')}
 			<Confirm
 				label={dag.paused ? 'Unpause' : 'Pause'}

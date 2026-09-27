@@ -444,6 +444,9 @@ impl MetadataStore for Stealable {
     async fn list_dags(&self) -> Result<Vec<DagRecord>, StoreError> {
         self.inner.list_dags().await
     }
+    async fn set_dag_archived(&self, name: &str, archived: bool) -> Result<DagRecord, StoreError> {
+        self.inner.set_dag_archived(name, archived).await
+    }
     async fn set_dag_paused(&self, name: &str, paused: bool) -> Result<DagRecord, StoreError> {
         self.inner.set_dag_paused(name, paused).await
     }

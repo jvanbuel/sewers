@@ -46,6 +46,7 @@ pub(crate) trait DynStore: Send + Sync + 'static {
         by: &'a str,
     ) -> StoreFuture<'a, Materialization>;
     fn set_dag_paused<'a>(&'a self, name: &'a str, paused: bool) -> StoreFuture<'a, DagRecord>;
+    fn set_dag_archived<'a>(&'a self, name: &'a str, archived: bool) -> StoreFuture<'a, DagRecord>;
     fn register_dag<'a>(&'a self, dag: &'a DagSpec, owner: &'a str) -> StoreFuture<'a, DagRecord>;
     fn dag_versions<'a>(&'a self, name: &'a str, limit: usize) -> StoreFuture<'a, Vec<DagVersion>>;
     fn push_command<'a>(
@@ -157,6 +158,9 @@ impl<S: MetadataStore> DynStore for S {
     }
     fn dag_versions<'a>(&'a self, name: &'a str, limit: usize) -> StoreFuture<'a, Vec<DagVersion>> {
         Box::pin(MetadataStore::dag_versions(self, name, limit))
+    }
+    fn set_dag_archived<'a>(&'a self, name: &'a str, archived: bool) -> StoreFuture<'a, DagRecord> {
+        Box::pin(MetadataStore::set_dag_archived(self, name, archived))
     }
     fn set_dag_paused<'a>(&'a self, name: &'a str, paused: bool) -> StoreFuture<'a, DagRecord> {
         Box::pin(MetadataStore::set_dag_paused(self, name, paused))

@@ -59,8 +59,10 @@ that cost would be sewers' too.
   version is older than the current one would need to know what "older"
   means (history? file mtime?), and would stop deliberate rollbacks by file.
 - **Removing a file no longer stops a DAG.** Nothing is served because a
-  file is present, so nothing stops because it's absent: pause the DAG.
-  Deleting DAGs (their record and versions) isn't implemented.
+  file is present, so nothing stops because it's absent: archive the DAG.
+  Archiving takes it out of service and out of lists but keeps its
+  record, runs and versions (a run's page must keep working, and pushing
+  it again brings it back); deleting that history isn't implemented.
 - **The API needs the schedulers' runners and file layout** to check pushed
   DAGs: a standalone `sewers api` must be given the same `--plugin-dir`
   and a `--dag-root` matching the schedulers'.

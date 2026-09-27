@@ -42,7 +42,8 @@
 //! then serves the current version of every registered DAG, and switches
 //! to a DAG's new version as soon as one is registered (pushed, or rolled
 //! back). A version its runners can't run (a plugin this host lacks) isn't
-//! served; the version before it keeps being served. A DAG paused in the
+//! served; the version before it keeps being served. An archived DAG isn't
+//! served until it is restored (or registered again). A DAG paused in the
 //! store (by any process) doesn't fire until it is unpaused.
 //!
 //! Several daemons may serve the same DAGs against one store. Scheduled runs
@@ -143,6 +144,9 @@ impl<S: MetadataStore> Daemon<S> {
         // The latest tick with its run, of cron DAGs with `catchup`.
         let mut last_tick: HashMap<String, Option<DateTime<Utc>>> = HashMap::new();
         for record in self.sched.store().list_dags().await? {
+            if record.archived {
+                continue;
+            }
             match self.load(&record).await {
                 Ok(dag) => {
                     self.serve_dag(dag, now, &mut next_fire, &mut last_tick)
@@ -221,7 +225,10 @@ impl<S: MetadataStore> Daemon<S> {
                                 ChangeKind::DagPaused { dag, paused: false } => {
                                     unpaused.insert(dag.clone());
                                 }
-                                ChangeKind::DagRegistered { dag, .. } => {
+                                // A new version, archived or restored: see
+                                // what is current now.
+                                ChangeKind::DagRegistered { dag, .. }
+                                | ChangeKind::DagArchived { dag, .. } => {
                                     registered.insert(dag.clone());
                                 }
                                 _ => {}
@@ -671,6 +678,15 @@ impl<S: MetadataStore> Daemon<S> {
                 return;
             }
         };
+        if record.archived {
+            if let Some(i) = self.dags.iter().position(|d| d.name() == name) {
+                self.dags.remove(i);
+                next_fire.remove(i);
+                last_tick.remove(name);
+                tracing::info!(dag = %name, "archived; not serving it any more");
+            }
+            return;
+        }
         let served = self.dags.iter().find(|d| d.name() == name);
         if served.is_some_and(|d| sewers_core::dag_hash(d.spec()) == record.dag_hash) {
             return;

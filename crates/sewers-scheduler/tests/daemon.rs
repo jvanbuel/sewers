@@ -436,3 +436,29 @@ async fn starts_runs_queued_elsewhere_without_waiting_for_a_scan() {
     let run = env.store().get_run("q1").await.unwrap().unwrap();
     assert_eq!(run.state, RunState::Success);
 }
+
+#[tokio::test]
+async fn archived_dags_are_not_served_until_restored() {
+    let env = Env::new();
+    let dag = env.scheduled("arch", Some(EVERY_SECOND), "");
+    env.store().register_dag(dag.spec(), "alice").await.unwrap();
+    env.store().set_dag_archived("arch", true).await.unwrap();
+    let store = env.store().clone();
+    let (quiet, archived_again_at) = serve_while(&env, vec![], 5.0, async {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let quiet = store.list_runs().await.unwrap().is_empty();
+        store.set_dag_archived("arch", false).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(2200)).await;
+        store.set_dag_archived("arch", true).await.unwrap();
+        (quiet, chrono::Utc::now())
+    })
+    .await;
+    assert!(quiet, "an archived DAG fired");
+    let runs = env.runs("arch").await;
+    assert!(runs.len() >= 2, "{} runs after restoring", runs.len());
+    let late = runs
+        .iter()
+        .filter(|r| r.logical_time > archived_again_at)
+        .count();
+    assert!(late <= 1, "fired {late} times after being archived again");
+}

@@ -198,6 +198,8 @@ pub struct DagSummary {
     /// Cron expression (UTC).
     pub schedule: Option<String>,
     pub paused: bool,
+    /// Out of service: not served, and left out of lists by default.
+    pub archived: bool,
     pub max_active_runs: u32,
     pub task_count: usize,
     /// Who registered it last: a user (a push), a scheduler (`sewers serve`
@@ -222,6 +224,7 @@ impl DagSummary {
             latest_run,
             name: record.name,
             paused: record.paused,
+            archived: record.archived,
             max_active_runs: record.max_active_runs,
             registered_by: record.registered_by,
             registered_at: record.registered_at,
@@ -257,6 +260,8 @@ pub struct DagDetail {
     pub description: Option<String>,
     pub schedule: Option<String>,
     pub paused: bool,
+    /// Out of service: not served, and left out of lists by default.
+    pub archived: bool,
     pub max_active_runs: u32,
     pub max_active_tasks: usize,
     pub dag_hash: String,
@@ -306,6 +311,7 @@ impl DagDetail {
             allowed,
             name: record.name,
             paused: record.paused,
+            archived: record.archived,
             max_active_runs: record.max_active_runs,
             dag_hash: record.dag_hash,
         }
@@ -503,6 +509,8 @@ impl From<sewers_core::Materialization> for Materialization {
 #[serde(deny_unknown_fields)]
 pub struct DagPatch {
     pub paused: Option<bool>,
+    /// Archive it (needs `push`), or restore it.
+    pub archived: Option<bool>,
 }
 
 /// After `PUT /dags/{dag}` or going back to an earlier version.
@@ -735,6 +743,11 @@ pub enum ChangeData {
         dag: String,
         paused: bool,
     },
+    /// Archived, or restored.
+    DagArchived {
+        dag: String,
+        archived: bool,
+    },
     /// A command for the scheduler driving the run.
     Command {
         run_id: String,
@@ -787,6 +800,7 @@ impl ChangeData {
             },
             K::DagRegistered { dag, dag_hash } => Self::DagRegistered { dag, dag_hash },
             K::DagPaused { dag, paused } => Self::DagPaused { dag, paused },
+            K::DagArchived { dag, archived } => Self::DagArchived { dag, archived },
             K::Command { run_id, dag, id } => Self::Command { run_id, dag, id },
             K::Materialized {
                 asset,
@@ -816,6 +830,7 @@ impl ChangeData {
             | Self::TaskState { dag, .. }
             | Self::DagRegistered { dag, .. }
             | Self::DagPaused { dag, .. }
+            | Self::DagArchived { dag, .. }
             | Self::Command { dag, .. } => Resource::Dag(dag.clone()),
         }
     }
@@ -828,6 +843,7 @@ impl ChangeData {
             Self::TaskState { .. } => "task_state",
             Self::DagRegistered { .. } => "dag_registered",
             Self::DagPaused { .. } => "dag_paused",
+            Self::DagArchived { .. } => "dag_archived",
             Self::Command { .. } => "command",
             Self::Materialized { .. } => "materialized",
             Self::PoolChanged { .. } => "pool_changed",

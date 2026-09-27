@@ -206,6 +206,21 @@ describe("api", () => {
       });
     });
 
+    it("archives and restores DAGs, and lists archived ones on request", async () => {
+      const { api: a, calls } = api({
+        "DELETE /api/v1/dags/etl": () => json({ archived: true }),
+        "PATCH /api/v1/dags/etl": () => json({ archived: false }),
+        "GET /api/v1/dags": () => json({ dags: [] }),
+      });
+      expect((await a.archive("etl")).archived).toBe(true);
+      expect((await a.restore("etl")).archived).toBe(false);
+      expect(JSON.parse(calls[1].body!)).toEqual({ archived: false });
+      await a.dags({ archived: true });
+      expect(new URL(BASE + calls[2].url).searchParams.get("archived")).toBe("true");
+      await a.dags();
+      expect(new URL(BASE + calls[3].url).searchParams.get("archived")).toBeNull();
+    });
+
     it("lists versions, reads one and makes one current", async () => {
       const { api: a, calls } = api({
         "GET /api/v1/dags/etl/versions": () =>

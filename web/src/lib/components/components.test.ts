@@ -80,6 +80,7 @@ describe("DagList", () => {
       description: "Nightly load",
       schedule: "0 3 * * *",
       paused: false,
+      archived: false,
       max_active_runs: 1,
       task_count: 4,
       registered_by: "s1",
@@ -91,6 +92,7 @@ describe("DagList", () => {
     {
       name: "adhoc",
       paused: true,
+      archived: false,
       max_active_runs: 1,
       task_count: 1,
       registered_by: "s1",
@@ -456,6 +458,7 @@ const detail = (over: Partial<DagDetail> = {}): DagDetail => ({
   description: null,
   schedule: null,
   paused: false,
+  archived: false,
   max_active_runs: 1,
   max_active_tasks: 16,
   dag_hash: "h",
@@ -476,6 +479,8 @@ async function confirm(label: RegExp | string) {
 describe("DagActions", () => {
   const actions = () => ({
     setPaused: vi.fn(async () => detail({ paused: true })),
+    archive: vi.fn(async () => detail({ archived: true })),
+    restore: vi.fn(async () => detail({ archived: false })),
     trigger: vi.fn(async () => run("r9", "queued")),
     backfill: vi.fn(async () => ({
       id: "b1",
@@ -495,6 +500,30 @@ describe("DagActions", () => {
       expect(a.setPaused).toHaveBeenCalledWith("orders", true),
     );
     expect(onChange).toHaveBeenCalled();
+  });
+
+  it("archives a DAG, and restores an archived one", async () => {
+    const a = actions();
+    const onChange = vi.fn();
+    const { unmount } = render(DagActions, { dag: detail(), actions: a, onChange });
+    await confirm("Archive");
+    await waitFor(() => expect(a.archive).toHaveBeenCalledWith("orders"));
+    expect(onChange).toHaveBeenCalled();
+    unmount();
+    render(DagActions, { dag: detail({ archived: true }), actions: a });
+    // Nothing else to do to an archived DAG.
+    expect(screen.queryByRole("button", { name: "Pause" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Trigger run" })).toBeNull();
+    await confirm("Restore");
+    await waitFor(() => expect(a.restore).toHaveBeenCalledWith("orders"));
+  });
+
+  it("archiving needs push", () => {
+    render(DagActions, {
+      dag: detail({ allowed: ["read", "pause", "trigger"] }),
+      actions: actions(),
+    });
+    expect(screen.queryByRole("button", { name: "Archive" })).toBeNull();
   });
 
   it("offers only what the caller may do", () => {

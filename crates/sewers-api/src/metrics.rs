@@ -31,7 +31,13 @@ pub(crate) async fn metrics(
     state.authorize(&principal, Action::Read, Resource::All)?;
     let mut out = Metrics::default();
 
-    let dags = state.store.list_dags().await?;
+    let dags: Vec<_> = state
+        .store
+        .list_dags()
+        .await?
+        .into_iter()
+        .filter(|d| !d.archived)
+        .collect();
     // (DAG, running?) -> how many.
     let mut active: std::collections::BTreeMap<(String, bool), u64> = Default::default();
     let mut query = RunQuery {

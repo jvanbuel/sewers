@@ -1270,3 +1270,26 @@ fn serve_posts_failed_runs_to_webhooks() {
         format!("https://sewers.example.com/runs/{run_id}")
     );
 }
+
+#[cfg(all(unix, feature = "process"))]
+#[test]
+fn archive_takes_a_dag_out_of_service() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("etl.yaml"),
+        "name: etl\ntasks:\n  - { id: t, run: { type: process, command: [\"true\"] } }\n",
+    )
+    .unwrap();
+    ok(dir.path(), &["push", "etl.yaml"]);
+    let out = ok(dir.path(), &["archive", "etl"]);
+    assert!(out.contains("etl: archived"), "{out}");
+    let out = ok(dir.path(), &["archive", "--restore", "etl"]);
+    assert!(out.contains("etl: restored"), "{out}");
+    let out = sewers(dir.path())
+        .args(["archive", "nope"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("nope"), "{err}");
+}

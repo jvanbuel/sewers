@@ -30,7 +30,7 @@ use tokio::sync::watch;
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
 const DAG_COLUMNS: &str =
-    "name, dag_hash, paused, max_active_runs, registered_by, registered_at, last_seen_at";
+    "name, dag_hash, paused, archived, max_active_runs, registered_by, registered_at, last_seen_at";
 
 const RUN_COLUMNS: &str = "run_id, dag_name, dag_hash, state, trigger, partition_key, \
      inputs, logical_time, created_at, started_at, ended_at";
@@ -86,6 +86,7 @@ fn dag_from_row(row: PgRow) -> Result<DagRecord, StoreError> {
         name: row.try_get("name").map_err(backend)?,
         dag_hash: row.try_get("dag_hash").map_err(backend)?,
         paused: row.try_get("paused").map_err(backend)?,
+        archived: row.try_get("archived").map_err(backend)?,
         max_active_runs: u32::try_from(max_active_runs)
             .map_err(|e| StoreError::Corrupt(e.to_string()))?,
         registered_by: row.try_get("registered_by").map_err(backend)?,
@@ -1118,16 +1119,17 @@ impl MetadataStore for PgStore {
         let mut tx = self.pool.begin().await.map_err(backend)?;
         // The DAG's registry row lock serialises promoters, so the count
         // below stays true until commit and the limit is never exceeded.
-        let dag: Option<(bool, i32)> =
-            sqlx::query_as("SELECT paused, max_active_runs FROM dags WHERE name = $1 FOR UPDATE")
-                .bind(name)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(backend)?;
-        let Some((paused, max_active_runs)) = dag else {
+        let dag: Option<(bool, bool, i32)> = sqlx::query_as(
+            "SELECT paused, archived, max_active_runs FROM dags WHERE name = $1 FOR UPDATE",
+        )
+        .bind(name)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(backend)?;
+        let Some((paused, archived, max_active_runs)) = dag else {
             return Err(StoreError::UnknownDag(name.to_owned()));
         };
-        if paused {
+        if paused || archived {
             return Ok(Vec::new());
         }
         let running: i64 = sqlx::query_scalar(
@@ -1400,12 +1402,20 @@ impl MetadataStore for PgStore {
         .execute(&mut *tx)
         .await
         .map_err(backend)?;
+        let was_archived: bool =
+            sqlx::query_scalar("SELECT archived FROM dags WHERE name = $1 FOR UPDATE")
+                .bind(&dag.name)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(backend)?
+                .unwrap_or(false);
         // One statement, so concurrent first registrations can't both insert.
         // Same rules as `DagRecord::registered`.
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "INSERT INTO dags AS d ({DAG_COLUMNS}) VALUES ($1, $2, FALSE, $3, $4, $5, $5)
+            "INSERT INTO dags AS d ({DAG_COLUMNS}) VALUES ($1, $2, FALSE, FALSE, $3, $4, $5, $5)
              ON CONFLICT (name) DO UPDATE SET
                  dag_hash = EXCLUDED.dag_hash,
+                 archived = FALSE,
                  max_active_runs = EXCLUDED.max_active_runs,
                  registered_by = EXCLUDED.registered_by,
                  registered_at = CASE WHEN d.dag_hash = EXCLUDED.dag_hash
@@ -1439,6 +1449,13 @@ impl MetadataStore for PgStore {
             .execute(&mut *tx)
             .await
             .map_err(backend)?;
+            record(&mut tx, &[change]).await?;
+        }
+        if was_archived {
+            let change = ChangeKind::DagArchived {
+                dag: dag.name.clone(),
+                archived: false,
+            };
             record(&mut tx, &[change]).await?;
         }
         tx.commit().await.map_err(backend)?;
@@ -2132,6 +2149,27 @@ impl MetadataStore for PgStore {
         .collect()
     }
 
+    async fn set_dag_archived(&self, name: &str, archived: bool) -> Result<DagRecord, StoreError> {
+        let mut tx = self.pool.begin().await.map_err(backend)?;
+        let dag = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE dags SET archived = $2 WHERE name = $1 RETURNING {DAG_COLUMNS}"
+        )))
+        .bind(name)
+        .bind(archived)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(backend)?
+        .map(dag_from_row)
+        .transpose()?
+        .ok_or_else(|| StoreError::UnknownDag(name.to_owned()))?;
+        let change = ChangeKind::DagArchived {
+            dag: name.to_owned(),
+            archived,
+        };
+        record(&mut tx, &[change]).await?;
+        tx.commit().await.map_err(backend)?;
+        Ok(dag)
+    }
     async fn set_dag_paused(&self, name: &str, paused: bool) -> Result<DagRecord, StoreError> {
         let mut tx = self.pool.begin().await.map_err(backend)?;
         let dag = sqlx::query(sqlx::AssertSqlSafe(format!(

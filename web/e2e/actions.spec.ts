@@ -189,3 +189,20 @@ test("a pushed version shows up, and an earlier one can be made current again", 
   await expect(rows.nth(1)).toContainText("current");
   await expect(page.getByText("Second version")).toHaveCount(0);
 });
+
+test("an archived DAG leaves the list until it is restored", async ({ page }) => {
+  await logIn(page);
+  await page.goto("/dags/fixable");
+  await confirm(page, "Archive");
+  await expect(page.locator("h1 .tag", { hasText: "archived" })).toBeVisible();
+
+  await page.goto("/");
+  await expect(page.getByRole("link", { name: "demo", exact: true })).toBeVisible();
+  await expect(page.getByRole("link", { name: "fixable", exact: true })).toHaveCount(0);
+  await page.getByLabel("Show archived").check();
+  await expect(page.getByRole("link", { name: "fixable", exact: true })).toBeVisible();
+
+  await page.goto("/dags/fixable");
+  await confirm(page, "Restore");
+  await expect(page.locator("h1 .tag", { hasText: "archived" })).toHaveCount(0);
+});

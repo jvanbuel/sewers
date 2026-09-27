@@ -95,7 +95,14 @@ export function createApi(opts: ApiOptions = {}) {
 
   return {
     me: () => ok(client.GET("/api/v1/me")),
-    dags: async () => (await ok(client.GET("/api/v1/dags"))).dags,
+    dags: async ({ archived = false } = {}) =>
+      (
+        await ok(
+          client.GET("/api/v1/dags", {
+            params: { query: archived ? { archived } : {} },
+          }),
+        )
+      ).dags,
     dag: (dag: string) =>
       ok(client.GET("/api/v1/dags/{dag}", { params: { path: { dag } } })),
     graph: (dag: string) =>
@@ -183,6 +190,16 @@ export function createApi(opts: ApiOptions = {}) {
       ok(
         client.POST("/api/v1/dags/{dag}/versions/{hash}/activate", {
           params: { path: { dag, hash } },
+        }),
+      ),
+    /** Takes a DAG out of service; its runs and versions are kept. */
+    archive: (dag: string) =>
+      ok(client.DELETE("/api/v1/dags/{dag}", { params: { path: { dag } } })),
+    restore: (dag: string) =>
+      ok(
+        client.PATCH("/api/v1/dags/{dag}", {
+          params: { path: { dag } },
+          body: { archived: false },
         }),
       ),
     trigger: (dag: string, partition?: string) =>

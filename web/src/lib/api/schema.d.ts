@@ -107,7 +107,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Registered DAGs, by name, with each one's latest run. */
+        /**
+         * Registered DAGs, by name, with each one's latest run. Archived ones only
+         *     with `archived=true`.
+         */
         get: operations["list_dags"];
         put?: never;
         post?: never;
@@ -134,12 +137,17 @@ export interface paths {
          */
         put: operations["push_dag"];
         post?: never;
-        delete?: never;
+        /**
+         * Archive a DAG: schedulers stop serving it and lists leave it out; its
+         *     runs and versions are kept. Pushing it again, or `PATCH` with
+         *     `{"archived": false}`, restores it.
+         */
+        delete: operations["archive_dag"];
         options?: never;
         head?: never;
         /**
          * Pause or unpause a DAG: while paused, no scheduler creates or starts its
-         *     runs (running ones continue).
+         *     runs (running ones continue). Archive or restore it (needs `push`).
          */
         patch: operations["patch_dag"];
         trace?: never;
@@ -701,6 +709,11 @@ export interface components {
             /** @enum {string} */
             type: "dag_paused";
         } | {
+            archived: boolean;
+            dag: string;
+            /** @enum {string} */
+            type: "dag_archived";
+        } | {
             dag: string;
             /** Format: int64 */
             id: number;
@@ -759,6 +772,8 @@ export interface components {
              *     so a UI can hide the rest.
              */
             allowed: string[];
+            /** @description Out of service: not served, and left out of lists by default. */
+            archived: boolean;
             dag_hash: string;
             description?: string | null;
             /** @description Assets whose materializations trigger it (`schedule: { assets }`). */
@@ -784,10 +799,14 @@ export interface components {
         };
         /** @description `PATCH /dags/{dag}`. */
         DagPatch: {
+            /** @description Archive it (needs `push`), or restore it. */
+            archived?: boolean | null;
             paused?: boolean | null;
         };
         /** @description A registered DAG, for listings. */
         DagSummary: {
+            /** @description Out of service: not served, and left out of lists by default. */
+            archived: boolean;
             description?: string | null;
             /**
              * Format: date-time
@@ -1379,7 +1398,10 @@ export interface operations {
     };
     list_dags: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Include archived DAGs. */
+                archived?: boolean;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -1488,6 +1510,36 @@ export interface operations {
             };
             /** @description This API has no runners to check DAGs with */
             501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    archive_dag: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description DAG name */
+                dag: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DagDetail"];
+                };
+            };
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

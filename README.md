@@ -448,8 +448,12 @@ the current version changes nothing.
   `push`, start `serve` without files. A version that a scheduler's runners
   can't run (a plugin that host lacks) isn't served there; the version
   before it is.
-- **Removing a DAG from the files no longer stops it**: pause it
-  (`PATCH /api/v1/dags/{dag}`, or the UI) to stop its runs.
+- **Removing a DAG from the files no longer stops it**: archive it
+  (`sewers archive etl`, `DELETE /api/v1/dags/{dag}`, or the UI; needs
+  `push`). Schedulers stop serving it, its queued runs don't start, and
+  lists leave it out (`?archived=true` shows it); its runs and versions
+  are kept, and pushing it again (or `sewers archive --restore`) restores
+  it.
 
 See `docs/design/push.md` for why push (and not reloading or re-reading
 files on a timer), and what it costs.
@@ -523,6 +527,7 @@ Server-Sent Events at `/api/v1/events`, and takes actions:
 | Mark a task | `POST /api/v1/runs/{run}/tasks/{task}/mark` `{"state": "success"}` (finished runs) |
 | Report an external materialization | `POST /api/v1/assets/{key}/materializations` |
 | Push a DAG (a new version) | `PUT /api/v1/dags/{dag}` with the DAG as JSON (checked like a file) |
+| Archive / restore a DAG | `DELETE /api/v1/dags/{dag}` / `PATCH /api/v1/dags/{dag}` `{"archived": false}` |
 | Make an earlier version current | `POST /api/v1/dags/{dag}/versions/{hash}/activate` |
 
 Serve it next to the scheduler, or on its own:
@@ -823,7 +828,8 @@ to `run()` for each attempt. A store implementation should pass
 
 ## Not yet implemented
 
-- Deleting a DAG: pause it instead (its record and versions stay).
+- Deleting a DAG's history (archiving keeps it), and assets written by an
+  archived DAG stay its own.
 - Clearing or marking tasks of a run that is still running (only finished
   runs, for now), and a record of each backfill (its runs are tagged with
   its id).

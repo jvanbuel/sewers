@@ -59,6 +59,7 @@ where
     starts_queued_runs_up_to_max_active_runs(fresh().await).await;
     manual_runs_count_toward_max_active_runs(fresh().await).await;
     paused_and_unknown_dags_start_nothing(fresh().await).await;
+    archives_and_restores_dags(fresh().await).await;
     queries_runs_newest_first_in_pages(fresh().await).await;
     filters_run_queries(fresh().await).await;
     reads_task_instances_of_many_runs(fresh().await).await;
@@ -775,6 +776,52 @@ async fn paused_and_unknown_dags_start_nothing(store: impl MetadataStore) {
     assert!(store.start_queued_runs("p").await.unwrap().is_empty());
     store.set_dag_paused("p", false).await.unwrap();
     assert_eq!(ids(store.start_queued_runs("p").await.unwrap()), ["p1"]);
+}
+
+async fn archives_and_restores_dags(store: impl MetadataStore) {
+    let err = store.set_dag_archived("nope", true).await.unwrap_err();
+    assert!(
+        matches!(err, StoreError::UnknownDag(ref n) if n == "nope"),
+        "{err}"
+    );
+    let dag = two_task_dag("x");
+    let registered = store.register_dag(&dag, "s").await.unwrap();
+    assert!(!registered.archived);
+    queue(&store, &dag, &["x1"]).await;
+    let head = store.change_head().await.unwrap();
+    let archived = store.set_dag_archived("x", true).await.unwrap();
+    assert!(archived.archived);
+    assert_eq!(archived.dag_hash, registered.dag_hash);
+    assert!(store.get_dag("x").await.unwrap().unwrap().archived);
+    let changes = store.changes_since(head.as_ref(), 10).await.unwrap();
+    assert_eq!(
+        changes.last().unwrap().kind,
+        ChangeKind::DagArchived {
+            dag: "x".into(),
+            archived: true
+        }
+    );
+    // Still listed (callers filter), but its queued runs don't start.
+    assert!(store.list_dags().await.unwrap()[0].archived);
+    assert!(store.start_queued_runs("x").await.unwrap().is_empty());
+
+    // Registering it again, even unchanged, brings it back, and says so.
+    let head = store.change_head().await.unwrap();
+    assert!(!store.register_dag(&dag, "s").await.unwrap().archived);
+    let changes = store.changes_since(head.as_ref(), 10).await.unwrap();
+    let kinds: Vec<_> = changes.into_iter().map(|c| c.kind).collect();
+    assert_eq!(
+        kinds,
+        [ChangeKind::DagArchived {
+            dag: "x".into(),
+            archived: false
+        }]
+    );
+    assert_eq!(ids(store.start_queued_runs("x").await.unwrap()), ["x1"]);
+    store.set_dag_archived("x", true).await.unwrap();
+    assert!(!store.set_dag_archived("x", false).await.unwrap().archived);
+    // The version history isn't touched by either.
+    assert_eq!(store.dag_versions("x", 10).await.unwrap().len(), 1);
 }
 
 /// Pages through `query` with `limit`, returning each page's run ids.

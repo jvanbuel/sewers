@@ -294,15 +294,28 @@ pub(crate) async fn logout(State(state): State<AppState>) -> Response {
     (StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response()
 }
 
-/// Registered DAGs, by name, with each one's latest run.
+#[derive(Debug, Deserialize, IntoParams)]
+pub(crate) struct DagsQuery {
+    /// Include archived DAGs.
+    #[serde(default)]
+    archived: bool,
+}
+
+/// Registered DAGs, by name, with each one's latest run. Archived ones only
+/// with `archived=true`.
 #[utoipa::path(get, path = "/api/v1/dags", tag = "dags",
+    params(DagsQuery),
     responses((status = OK, body = DagList), (status = UNAUTHORIZED, body = Problem)))]
 pub(crate) async fn list_dags(
     State(state): State<AppState>,
     principal: axum::Extension<Principal>,
+    Query(query): Query<DagsQuery>,
 ) -> ApiResult<Json<DagList>> {
     let mut dags = Vec::new();
     for record in state.store.list_dags().await? {
+        if record.archived && !query.archived {
+            continue;
+        }
         let resource = Resource::Dag(record.name.clone());
         if !state.auth.allows(&principal, Action::Read, &resource) {
             continue;
@@ -594,7 +607,7 @@ pub(crate) async fn report_materialization(
 }
 
 /// Pause or unpause a DAG: while paused, no scheduler creates or starts its
-/// runs (running ones continue).
+/// runs (running ones continue). Archive or restore it (needs `push`).
 #[utoipa::path(patch, path = "/api/v1/dags/{dag}", tag = "dags",
     params(("dag" = String, Path, description = "DAG name")),
     request_body = DagPatch,
@@ -605,9 +618,18 @@ pub(crate) async fn patch_dag(
     Path(name): Path<String>,
     Json(patch): Json<DagPatch>,
 ) -> ApiResult<Json<DagDetail>> {
-    state.authorize(&principal, Action::Pause, Resource::Dag(name.clone()))?;
+    let resource = || Resource::Dag(name.clone());
+    if patch.paused.is_some() || patch.archived.is_none() {
+        state.authorize(&principal, Action::Pause, resource())?;
+    }
+    if patch.archived.is_some() {
+        state.authorize(&principal, Action::Push, resource())?;
+    }
     if let Some(paused) = patch.paused {
         state.store.set_dag_paused(&name, paused).await?;
+    }
+    if let Some(archived) = patch.archived {
+        state.store.set_dag_archived(&name, archived).await?;
     }
     let (record, dag) = state.dag(&name).await?;
     let allowed = state.allowed_on_dag(&principal, &name);
@@ -756,6 +778,24 @@ pub(crate) async fn activate_dag_version(
         changed,
         dag: DagDetail::new(record, &dag, allowed),
     }))
+}
+
+/// Archive a DAG: schedulers stop serving it and lists leave it out; its
+/// runs and versions are kept. Pushing it again, or `PATCH` with
+/// `{"archived": false}`, restores it.
+#[utoipa::path(delete, path = "/api/v1/dags/{dag}", tag = "dags",
+    params(("dag" = String, Path, description = "DAG name")),
+    responses((status = OK, body = DagDetail), (status = NOT_FOUND, body = Problem)))]
+pub(crate) async fn archive_dag(
+    State(state): State<AppState>,
+    principal: axum::Extension<Principal>,
+    Path(name): Path<String>,
+) -> ApiResult<Json<DagDetail>> {
+    state.authorize(&principal, Action::Push, Resource::Dag(name.clone()))?;
+    state.store.set_dag_archived(&name, true).await?;
+    let (record, dag) = state.dag(&name).await?;
+    let allowed = state.allowed_on_dag(&principal, &name);
+    Ok(Json(DagDetail::new(record, &dag, allowed)))
 }
 
 /// Queue a run of a DAG's current definition, for a scheduler to start.

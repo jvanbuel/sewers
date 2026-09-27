@@ -366,3 +366,81 @@ async fn an_api_without_runners_cannot_check_pushed_dags() {
     let (status, body) = api.push(ROOT, "etl", one_task()).await;
     assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{body}");
 }
+
+#[tokio::test]
+async fn archiving_takes_a_dag_out_of_service_until_restored() {
+    let api = Api::new().await;
+    api.push(ROOT, "etl", one_task()).await;
+    api.push(
+        ROOT,
+        "other",
+        json!({ "name": "other", "tasks": [{ "id": "o", "run": { "type": "empty" } }] }),
+    )
+    .await;
+    let names = |body: &Value| -> Vec<String> {
+        body["dags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    // Changing what runs needs push.
+    let (status, _) = api
+        .call("alice", Method::DELETE, "/api/v1/dags/etl", None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body) = api
+        .call(ROOT, Method::DELETE, "/api/v1/dags/etl", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["archived"], true);
+    assert!(api.store.get_dag("etl").await.unwrap().unwrap().archived);
+
+    let (_, list) = api.call(ROOT, Method::GET, "/api/v1/dags", None).await;
+    assert_eq!(names(&list), ["other"]);
+    let (_, list) = api
+        .call(ROOT, Method::GET, "/api/v1/dags?archived=true", None)
+        .await;
+    assert_eq!(names(&list), ["etl", "other"]);
+    assert_eq!(list["dags"][0]["archived"], true);
+    // Its page, runs and versions stay readable.
+    let (status, body) = api.call(ROOT, Method::GET, "/api/v1/dags/etl", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["archived"], true);
+    assert_eq!(api.versions("etl").await.len(), 1);
+
+    let (status, _) = api
+        .call(
+            "alice",
+            Method::PATCH,
+            "/api/v1/dags/etl",
+            Some(json!({ "archived": false })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body) = api
+        .call(
+            ROOT,
+            Method::PATCH,
+            "/api/v1/dags/etl",
+            Some(json!({ "archived": false })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["archived"], false);
+    let (_, list) = api.call(ROOT, Method::GET, "/api/v1/dags", None).await;
+    assert_eq!(names(&list), ["etl", "other"]);
+
+    // Pushing brings an archived DAG back too.
+    api.call(ROOT, Method::DELETE, "/api/v1/dags/etl", None)
+        .await;
+    let (_, body) = api.push(ROOT, "etl", one_task()).await;
+    assert_eq!(body["dag"]["archived"], false);
+
+    let (status, _) = api
+        .call(ROOT, Method::DELETE, "/api/v1/dags/nope", None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

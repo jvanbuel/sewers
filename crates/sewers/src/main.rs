@@ -121,6 +121,14 @@ enum Command {
         #[arg(long)]
         dag_root: Option<PathBuf>,
     },
+    /// Take a DAG out of service: schedulers stop serving it and lists
+    /// leave it out; its runs and versions are kept. Pushing it again
+    /// restores it, as does `--restore`.
+    Archive {
+        dag: String,
+        #[arg(long)]
+        restore: bool,
+    },
     /// Serve only the REST API, for schedulers running elsewhere. Needs a
     /// PostgreSQL `--db` (a redb file can't be shared between processes;
     /// use `serve --listen` instead).
@@ -497,6 +505,11 @@ async fn with_store<S: MetadataStore>(
         | Command::Schema
         | Command::Push { api: Some(_), .. } => {
             unreachable!("handled without a store")
+        }
+        Command::Archive { dag, restore } => {
+            sched.store().set_dag_archived(dag, !restore).await?;
+            println!("{dag}: {}", if *restore { "restored" } else { "archived" });
+            Ok(ExitCode::SUCCESS)
         }
         Command::Push { dags, dag_root, .. } => {
             for (path, mut spec) in load_for_push(dags, sched.runners())? {

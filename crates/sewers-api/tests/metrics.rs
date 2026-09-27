@@ -78,7 +78,13 @@ async fn metrics_describe_dags_runs_and_pools() {
         .await
         .unwrap();
 
+    store.register_dag(&dag("gone"), "s").await.unwrap();
+    store.set_dag_archived("gone", true).await.unwrap();
     let (status, kind, text) = scrape(&store, Some(ROOT)).await;
+    assert!(
+        !text.contains("\"gone\""),
+        "archived DAGs have no metrics:\n{text}"
+    );
     assert_eq!(status, StatusCode::OK, "{text}");
     assert!(kind.starts_with("text/plain; version=0.0.4"), "{kind}");
     for (series, value) in [

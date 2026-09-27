@@ -147,7 +147,11 @@ fn api_routes() -> (OpenApiRouter<AppState>, OpenApiRouter<AppState>) {
         .routes(routes!(logs::attempt_log))
         .routes(routes!(routes::list_assets))
         .routes(routes!(routes::report_materialization))
-        .routes(routes!(routes::patch_dag, routes::push_dag))
+        .routes(routes!(
+            routes::patch_dag,
+            routes::push_dag,
+            routes::archive_dag
+        ))
         .routes(routes!(routes::list_dag_versions))
         .routes(routes!(routes::get_dag_version))
         .routes(routes!(routes::activate_dag_version))

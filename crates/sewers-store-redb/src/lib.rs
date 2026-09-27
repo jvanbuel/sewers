@@ -761,6 +761,11 @@ impl MetadataStore for RedbStore {
         self.blocking(Inner::list_dags).await
     }
 
+    async fn set_dag_archived(&self, name: &str, archived: bool) -> Result<DagRecord, StoreError> {
+        let name = name.to_owned();
+        self.blocking(move |db| db.set_dag_archived(&name, archived))
+            .await
+    }
     async fn set_dag_paused(&self, name: &str, paused: bool) -> Result<DagRecord, StoreError> {
         let name = name.to_owned();
         self.blocking(move |db| db.set_dag_paused(&name, paused))
@@ -1805,7 +1810,7 @@ impl Inner {
                 Some(raw) => de(raw.value())?,
                 None => return Err(StoreError::UnknownDag(name.to_owned())),
             };
-            if dag.paused {
+            if dag.paused || dag.archived {
                 return Ok(Vec::new());
             }
             let active = db!(txn.open_table(ACTIVE))?;
@@ -2034,13 +2039,20 @@ impl Inner {
             if record.registered_at == now {
                 add_version(&txn, &record)?;
             }
-            record
+            (record, previous.is_some_and(|p| p.archived))
         };
+        let (record, was_archived) = record;
         let mut kinds = Vec::new();
         if record.registered_at == now {
             kinds.push(ChangeKind::DagRegistered {
                 dag: record.name.clone(),
                 dag_hash: record.dag_hash.clone(),
+            });
+        }
+        if was_archived {
+            kinds.push(ChangeKind::DagArchived {
+                dag: record.name.clone(),
+                archived: false,
             });
         }
         self.commit_recording(txn, kinds)?;
@@ -2079,6 +2091,26 @@ impl Inner {
             out.push(de(raw.value())?);
         }
         Ok(out)
+    }
+
+    fn set_dag_archived(&self, name: &str, archived: bool) -> Result<DagRecord, StoreError> {
+        let txn = db!(self.db.begin_write())?;
+        let record = {
+            let mut registry = db!(txn.open_table(REGISTRY))?;
+            let mut record: DagRecord = match db!(registry.get(name))? {
+                Some(raw) => de(raw.value())?,
+                None => return Err(StoreError::UnknownDag(name.to_owned())),
+            };
+            record.archived = archived;
+            db!(registry.insert(name, ser(&record)?.as_str()))?;
+            record
+        };
+        let change = ChangeKind::DagArchived {
+            dag: name.to_owned(),
+            archived,
+        };
+        self.commit_recording(txn, vec![change])?;
+        Ok(record)
     }
 
     fn set_dag_paused(&self, name: &str, paused: bool) -> Result<DagRecord, StoreError> {

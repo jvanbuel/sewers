@@ -5,10 +5,11 @@
 
 	let dags = $state<DagSummary[] | null>(null);
 	let error = $state<string | null>(null);
+	let archived = $state(false);
 
 	async function load() {
 		try {
-			dags = await api.dags();
+			dags = await api.dags({ archived });
 		} catch (e) {
 			error = String((e as Error).message);
 		}
@@ -32,5 +33,8 @@
 </script>
 
 <h1>DAGs</h1>
+<label class="small"
+	><input type="checkbox" bind:checked={archived} onchange={() => load()} /> Show archived</label
+>
 {#if error}<p class="error" role="alert">{error}</p>{/if}
 {#if dags}<DagList {dags} />{:else if !error}<p class="muted">Loading…</p>{/if}

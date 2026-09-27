@@ -17,6 +17,7 @@ const KIND_SET: Record<ChangeEvent['type'], true> = {
 	task_state: true,
 	dag_registered: true,
 	dag_paused: true,
+	dag_archived: true,
 	command: true,
 	materialized: true,
 	pool_changed: true

@@ -22,6 +22,7 @@
 					<td>
 						<a href="/dags/{encodeURIComponent(dag.name)}">{dag.name}</a>
 						{#if dag.paused}<span class="tag">paused</span>{/if}
+						{#if dag.archived}<span class="tag">archived</span>{/if}
 						{#if dag.description}<div class="muted small">{dag.description}</div>{/if}
 					</td>
 					<td><code>{dag.schedule ?? '—'}</code></td>

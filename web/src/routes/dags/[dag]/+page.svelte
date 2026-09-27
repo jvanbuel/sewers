@@ -37,7 +37,11 @@
 			const next = applyToGrid(grid, dagName, change);
 			if (next === 'reload') api.grid(dagName).then((g) => (grid = g));
 			else grid = next;
-			if (change.type === 'dag_paused' || change.type === 'dag_registered') {
+			if (
+				change.type === 'dag_paused' ||
+				change.type === 'dag_registered' ||
+				change.type === 'dag_archived'
+			) {
 				if (change.dag === dagName) api.dag(dagName).then((d) => (dag = d));
 			}
 		});
@@ -52,8 +56,12 @@
 		<h1>
 			{dag.name}
 			{#if dag.paused}<span class="tag">paused</span>{/if}
+			{#if dag.archived}<span class="tag">archived</span>{/if}
 		</h1>
 		{#if dag.description}<p>{dag.description}</p>{/if}
+		{#if dag.archived}
+			<p class="small">Archived: no scheduler serves it. Its runs and versions are kept.</p>
+		{/if}
 		<p class="small muted">
 		{#if dag.schedule}Schedule <code>{dag.schedule}</code> (UTC){#if dag.next_fire && !dag.paused},
 				next {formatTime(dag.next_fire, prefs.tz)}{/if}.

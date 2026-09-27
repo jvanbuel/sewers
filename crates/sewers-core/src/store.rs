@@ -354,6 +354,12 @@ pub enum ChangeKind {
         dag: String,
         paused: bool,
     },
+    /// A DAG was archived, or restored (`archived: false`), which
+    /// registering an archived DAG again does too.
+    DagArchived {
+        dag: String,
+        archived: bool,
+    },
     /// A task wrote a partition of an asset (see
     /// [`MetadataStore::commit_tasks`]).
     Materialized {
@@ -778,6 +784,11 @@ pub struct DagRecord {
     pub dag_hash: String,
     /// No new runs are started while paused.
     pub paused: bool,
+    /// Taken out of service: not served, its queued runs don't start, and
+    /// lists leave it out. Registering it again brings it back. Its runs
+    /// and versions are kept.
+    #[serde(default)]
+    pub archived: bool,
     /// From the current definition.
     pub max_active_runs: u32,
     /// Owner id of the scheduler that registered it last.
@@ -807,6 +818,7 @@ impl DagRecord {
             name: dag.name.clone(),
             dag_hash: hash,
             paused: previous.is_some_and(|p| p.paused),
+            archived: false,
             max_active_runs: dag.max_active_runs,
             registered_by: owner.to_owned(),
             registered_at,
@@ -1183,7 +1195,8 @@ pub trait MetadataStore: Clone + Send + Sync + 'static {
     // --- DAG registry ---
 
     /// Makes `dag` the current definition of its name, storing its snapshot,
-    /// and records `owner` as having seen it now. Keeps `paused`;
+    /// and records `owner` as having seen it now. Keeps `paused`, restores
+    /// an archived DAG (recording [`ChangeKind::DagArchived`]);
     /// `registered_at` only moves when the definition changes.
     ///
     /// Each asset is written by one DAG: fails with
@@ -1213,6 +1226,15 @@ pub trait MetadataStore: Clone + Send + Sync + 'static {
 
     /// All registered DAGs, by name.
     fn list_dags(&self) -> impl Future<Output = Result<Vec<DagRecord>, StoreError>> + Send;
+
+    /// Archives a DAG (see [`DagRecord::archived`]) or restores it,
+    /// recording [`ChangeKind::DagArchived`]. Fails with
+    /// [`StoreError::UnknownDag`] if `name` was never registered.
+    fn set_dag_archived(
+        &self,
+        name: &str,
+        archived: bool,
+    ) -> impl Future<Output = Result<DagRecord, StoreError>> + Send;
 
     /// Fails with [`StoreError::UnknownDag`] if `name` was never registered.
     fn set_dag_paused(

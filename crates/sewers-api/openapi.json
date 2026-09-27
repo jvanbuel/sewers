@@ -347,8 +347,19 @@
         "tags": [
           "dags"
         ],
-        "summary": "Registered DAGs, by name, with each one's latest run.",
+        "summary": "Registered DAGs, by name, with each one's latest run. Archived ones only\nwith `archived=true`.",
         "operationId": "list_dags",
+        "parameters": [
+          {
+            "name": "archived",
+            "in": "query",
+            "description": "Include archived DAGs.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -488,11 +499,49 @@
           }
         }
       },
+      "delete": {
+        "tags": [
+          "dags"
+        ],
+        "summary": "Archive a DAG: schedulers stop serving it and lists leave it out; its\nruns and versions are kept. Pushing it again, or `PATCH` with\n`{\"archived\": false}`, restores it.",
+        "operationId": "archive_dag",
+        "parameters": [
+          {
+            "name": "dag",
+            "in": "path",
+            "description": "DAG name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DagDetail"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
       "patch": {
         "tags": [
           "dags"
         ],
-        "summary": "Pause or unpause a DAG: while paused, no scheduler creates or starts its\nruns (running ones continue).",
+        "summary": "Pause or unpause a DAG: while paused, no scheduler creates or starts its\nruns (running ones continue). Archive or restore it (needs `push`).",
         "operationId": "patch_dag",
         "parameters": [
           {
@@ -2397,6 +2446,29 @@
           },
           {
             "type": "object",
+            "description": "Archived, or restored.",
+            "required": [
+              "dag",
+              "archived",
+              "type"
+            ],
+            "properties": {
+              "archived": {
+                "type": "boolean"
+              },
+              "dag": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "dag_archived"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
             "description": "A command for the scheduler driving the run.",
             "required": [
               "run_id",
@@ -2573,6 +2645,7 @@
         "required": [
           "name",
           "paused",
+          "archived",
           "max_active_runs",
           "max_active_tasks",
           "dag_hash",
@@ -2587,6 +2660,10 @@
               "type": "string"
             },
             "description": "What the caller may do to this DAG (`read`, `trigger`, `pause`, …),\nso a UI can hide the rest."
+          },
+          "archived": {
+            "type": "boolean",
+            "description": "Out of service: not served, and left out of lists by default."
           },
           "dag_hash": {
             "type": "string"
@@ -2666,6 +2743,13 @@
         "type": "object",
         "description": "`PATCH /dags/{dag}`.",
         "properties": {
+          "archived": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Archive it (needs `push`), or restore it."
+          },
           "paused": {
             "type": [
               "boolean",
@@ -2681,6 +2765,7 @@
         "required": [
           "name",
           "paused",
+          "archived",
           "max_active_runs",
           "task_count",
           "registered_by",
@@ -2688,6 +2773,10 @@
           "last_seen_at"
         ],
         "properties": {
+          "archived": {
+            "type": "boolean",
+            "description": "Out of service: not served, and left out of lists by default."
+          },
           "description": {
             "type": [
               "string",

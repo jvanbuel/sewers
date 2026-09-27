@@ -490,7 +490,7 @@ impl MetadataStore for MemoryStore {
             .registry
             .get(name)
             .ok_or_else(|| StoreError::UnknownDag(name.to_owned()))?;
-        if dag.paused {
+        if dag.paused || dag.archived {
             return Ok(Vec::new());
         }
         let limit = dag.max_active_runs as usize;
@@ -731,6 +731,7 @@ impl MetadataStore for MemoryStore {
         let hash = crate::store::dag_hash(dag);
         db.dags.entry(hash.clone()).or_insert_with(|| dag.clone());
         let now = Utc::now();
+        let was_archived = db.registry.get(&dag.name).is_some_and(|r| r.archived);
         let record = DagRecord::registered(dag, hash, owner, now, db.registry.get(&dag.name));
         db.registry.insert(dag.name.clone(), record.clone());
         if record.registered_at == now {
@@ -745,6 +746,12 @@ impl MetadataStore for MemoryStore {
             db.record(ChangeKind::DagRegistered {
                 dag: record.name.clone(),
                 dag_hash: record.dag_hash.clone(),
+            });
+        }
+        if was_archived {
+            db.record(ChangeKind::DagArchived {
+                dag: record.name.clone(),
+                archived: false,
             });
         }
         self.publish(db);
@@ -785,6 +792,21 @@ impl MetadataStore for MemoryStore {
         Ok(self.lock().registry.values().cloned().collect())
     }
 
+    async fn set_dag_archived(&self, name: &str, archived: bool) -> Result<DagRecord, StoreError> {
+        let mut db = self.lock();
+        let record = db
+            .registry
+            .get_mut(name)
+            .ok_or_else(|| StoreError::UnknownDag(name.to_owned()))?;
+        record.archived = archived;
+        let record = record.clone();
+        db.record(ChangeKind::DagArchived {
+            dag: name.to_owned(),
+            archived,
+        });
+        self.publish(db);
+        Ok(record)
+    }
     async fn set_dag_paused(&self, name: &str, paused: bool) -> Result<DagRecord, StoreError> {
         let mut db = self.lock();
         let record = db

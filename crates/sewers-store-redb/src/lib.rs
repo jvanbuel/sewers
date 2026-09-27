@@ -16,11 +16,11 @@ use serde::{Deserialize, Serialize};
 use sewers_core::breaker;
 use sewers_core::{
     AssetDef, AssetRecord, Breaker, BreakerSettings, BreakerState, Change, ChangeCursor,
-    ChangeKind, ChangeSignal, CommandRecord, DagRecord, DagSpec, Fence, Lease, Materialization,
-    MaterializationQuery, MetadataStore, NewMaterialization, NewRun, PolicyRule, Pool, PoolStatus,
-    Producer, RunCommand, RunPage, RunQuery, RunRecord, RunState, SlotGrant, SlotRequest,
-    StoreError, TaskInstance, TaskProducer, TaskState, User, check_materializations, dag_outputs,
-    lease_expiry,
+    ChangeKind, ChangeSignal, CommandRecord, DagRecord, DagSpec, DagVersion, Fence, Lease,
+    Materialization, MaterializationQuery, MetadataStore, NewMaterialization, NewRun, PolicyRule,
+    Pool, PoolStatus, Producer, RunCommand, RunPage, RunQuery, RunRecord, RunState, SlotGrant,
+    SlotRequest, StoreError, TaskInstance, TaskProducer, TaskState, User, check_materializations,
+    dag_outputs, lease_expiry,
 };
 
 /// run_id -> JSON [`RunRecord`]
@@ -46,6 +46,8 @@ const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
 const LAST_COMMAND_ID: &str = "last_command_id";
 /// DAG name -> JSON [`DagRecord`]
 const REGISTRY: TableDefinition<&str, &str> = TableDefinition::new("dag_registry");
+/// (DAG name, when it became current in µs) -> [`DagVersion`] (JSON).
+const DAG_VERSIONS: TableDefinition<(&str, i64), &str> = TableDefinition::new("dag_versions");
 /// id -> JSON [`Materialization`]
 const MATERIALIZATIONS: TableDefinition<u64, &str> = TableDefinition::new("materializations");
 /// (asset, id) -> (): each asset's materializations in order.
@@ -337,6 +339,39 @@ fn check_fence(
 
 /// Moves the `asset_producers` table of files from before external assets
 /// into `assets`, with each producing DAG's partitions.
+/// Records `record`'s current definition as a new version of its DAG.
+fn add_version(txn: &redb::WriteTransaction, record: &DagRecord) -> Result<(), StoreError> {
+    let version = DagVersion {
+        dag_hash: record.dag_hash.clone(),
+        registered_at: record.registered_at,
+        registered_by: record.registered_by.clone(),
+    };
+    let at = record.registered_at.timestamp_micros();
+    db!(db!(txn.open_table(DAG_VERSIONS))?
+        .insert((record.name.as_str(), at), ser(&version)?.as_str()))?;
+    Ok(())
+}
+
+/// Files written before versions were kept: each registered DAG's current
+/// definition becomes its first version.
+fn migrate_versions(txn: &redb::WriteTransaction) -> Result<(), StoreError> {
+    if db!(db!(txn.open_table(DAG_VERSIONS))?.len())? > 0 {
+        return Ok(());
+    }
+    let records: Vec<DagRecord> = {
+        let registry = db!(txn.open_table(REGISTRY))?;
+        let mut all = Vec::new();
+        for entry in db!(registry.iter())? {
+            all.push(de(db!(entry)?.1.value())?);
+        }
+        all
+    };
+    for record in &records {
+        add_version(txn, record)?;
+    }
+    Ok(())
+}
+
 fn migrate_producers(txn: &redb::WriteTransaction) -> Result<(), StoreError> {
     let old: Vec<(String, String)> = {
         let Ok(table) = txn.open_table(PRODUCERS) else {
@@ -420,6 +455,7 @@ impl RedbStore {
         db!(txn.open_table(POOL_WAITERS))?;
         db!(txn.open_table(BREAKERS))?;
         migrate_producers(&txn)?;
+        migrate_versions(&txn)?;
         // Files written before the indexes existed: build them once.
         let (runs, indexed) = (
             db!(db!(txn.open_table(RUNS))?.len())?,
@@ -679,6 +715,10 @@ impl MetadataStore for RedbStore {
         self.blocking(move |db| db.get_dag(&name)).await
     }
 
+    async fn dag_versions(&self, name: &str, limit: usize) -> Result<Vec<DagVersion>, StoreError> {
+        let name = name.to_owned();
+        self.blocking(move |db| db.dag_versions(&name, limit)).await
+    }
     async fn list_dags(&self) -> Result<Vec<DagRecord>, StoreError> {
         self.blocking(Inner::list_dags).await
     }
@@ -1953,6 +1993,9 @@ impl Inner {
             };
             let record = DagRecord::registered(dag, hash, owner, now, previous.as_ref());
             db!(registry.insert(dag.name.as_str(), ser(&record)?.as_str()))?;
+            if record.registered_at == now {
+                add_version(&txn, &record)?;
+            }
             record
         };
         let mut kinds = Vec::new();
@@ -1973,6 +2016,19 @@ impl Inner {
             return Ok(None);
         };
         Ok(Some(de(raw.value())?))
+    }
+
+    fn dag_versions(&self, name: &str, limit: usize) -> Result<Vec<DagVersion>, StoreError> {
+        let txn = db!(self.db.begin_read())?;
+        let versions = db!(txn.open_table(DAG_VERSIONS))?;
+        let mut out = Vec::new();
+        for entry in db!(versions.range((name, i64::MIN)..=(name, i64::MAX)))?.rev() {
+            if out.len() == limit {
+                break;
+            }
+            out.push(de(db!(entry)?.1.value())?);
+        }
+        Ok(out)
     }
 
     /// By name: the table's key order.
@@ -2138,6 +2194,35 @@ mod tests {
             store.register_dag(&other, "s").await,
             Err(StoreError::AssetProducedElsewhere { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn older_files_get_their_current_definitions_as_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.redb");
+        let record = {
+            let store = RedbStore::open(&path).unwrap();
+            let record = store.register_dag(&two_task_dag("d"), "s").await.unwrap();
+            // Before versions were kept.
+            let txn = store.inner.db.begin_write().unwrap();
+            txn.delete_table(DAG_VERSIONS).unwrap();
+            txn.commit().unwrap();
+            record
+        };
+        let store = RedbStore::open(&path).unwrap();
+        let versions = store.dag_versions("d", 10).await.unwrap();
+        assert_eq!(
+            versions,
+            [DagVersion {
+                dag_hash: record.dag_hash,
+                registered_at: record.registered_at,
+                registered_by: "s".into(),
+            }]
+        );
+        // Reopening adds nothing.
+        drop(store);
+        let store = RedbStore::open(&path).unwrap();
+        assert_eq!(store.dag_versions("d", 10).await.unwrap().len(), 1);
     }
 
     #[tokio::test]

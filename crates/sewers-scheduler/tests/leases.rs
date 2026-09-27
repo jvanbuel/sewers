@@ -425,6 +425,13 @@ impl MetadataStore for Stealable {
     async fn get_dag(&self, name: &str) -> Result<Option<DagRecord>, StoreError> {
         self.inner.get_dag(name).await
     }
+    async fn dag_versions(
+        &self,
+        name: &str,
+        limit: usize,
+    ) -> Result<Vec<sewers_core::DagVersion>, StoreError> {
+        self.inner.dag_versions(name, limit).await
+    }
     async fn list_dags(&self) -> Result<Vec<DagRecord>, StoreError> {
         self.inner.list_dags().await
     }

@@ -815,6 +815,18 @@ impl DagRecord {
     }
 }
 
+/// One definition a DAG had: a registration that changed its current
+/// definition (see [`MetadataStore::dag_versions`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DagVersion {
+    /// Its snapshot (see [`MetadataStore::dag_snapshot`]).
+    pub dag_hash: String,
+    /// When it became current.
+    pub registered_at: DateTime<Utc>,
+    /// Who registered it: a scheduler's owner id, a user, or a tool.
+    pub registered_by: String,
+}
+
 /// A scheduler's exclusive, expiring claim on driving one run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lease {
@@ -1172,6 +1184,15 @@ pub trait MetadataStore: Clone + Send + Sync + 'static {
         &self,
         name: &str,
     ) -> impl Future<Output = Result<Option<DagRecord>, StoreError>> + Send;
+
+    /// The last `limit` definitions `name` had, newest (the current one)
+    /// first: one per registration that changed it, so going back to an
+    /// earlier definition is a new version. Empty for unknown DAGs.
+    fn dag_versions(
+        &self,
+        name: &str,
+        limit: usize,
+    ) -> impl Future<Output = Result<Vec<DagVersion>, StoreError>> + Send;
 
     /// All registered DAGs, by name.
     fn list_dags(&self) -> impl Future<Output = Result<Vec<DagRecord>, StoreError>> + Send;

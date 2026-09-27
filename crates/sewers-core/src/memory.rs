@@ -31,6 +31,8 @@ struct Inner {
     /// Snapshots by hash.
     dags: HashMap<String, DagSpec>,
     registry: BTreeMap<String, DagRecord>,
+    /// Per DAG, its definitions, oldest first.
+    versions: BTreeMap<String, Vec<crate::store::DagVersion>>,
     active: BTreeSet<String>,
     leases: HashMap<String, Lease>,
     /// Last fencing token handed out per run; survives release.
@@ -730,6 +732,14 @@ impl MetadataStore for MemoryStore {
         let record = DagRecord::registered(dag, hash, owner, now, db.registry.get(&dag.name));
         db.registry.insert(dag.name.clone(), record.clone());
         if record.registered_at == now {
+            db.versions
+                .entry(record.name.clone())
+                .or_default()
+                .push(crate::store::DagVersion {
+                    dag_hash: record.dag_hash.clone(),
+                    registered_at: now,
+                    registered_by: owner.to_owned(),
+                });
             db.record(ChangeKind::DagRegistered {
                 dag: record.name.clone(),
                 dag_hash: record.dag_hash.clone(),
@@ -743,6 +753,15 @@ impl MetadataStore for MemoryStore {
         Ok(self.lock().registry.get(name).cloned())
     }
 
+    async fn dag_versions(
+        &self,
+        name: &str,
+        limit: usize,
+    ) -> Result<Vec<crate::store::DagVersion>, StoreError> {
+        let db = self.lock();
+        let versions = db.versions.get(name).map(Vec::as_slice).unwrap_or_default();
+        Ok(versions.iter().rev().take(limit).cloned().collect())
+    }
     async fn list_dags(&self) -> Result<Vec<DagRecord>, StoreError> {
         Ok(self.lock().registry.values().cloned().collect())
     }

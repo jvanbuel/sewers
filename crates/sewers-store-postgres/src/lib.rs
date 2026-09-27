@@ -16,11 +16,11 @@ use serde::de::DeserializeOwned;
 use sewers_core::breaker;
 use sewers_core::{
     AssetDef, AssetRecord, Breaker, BreakerSettings, BreakerState, Change, ChangeCursor,
-    ChangeKind, CommandRecord, ConsumedInput, DagRecord, DagSpec, Fence, Lease, Materialization,
-    MaterializationQuery, MetadataStore, NewMaterialization, NewRun, PartitionsDef, PolicyRule,
-    Pool, PoolStatus, Producer, RunCommand, RunPage, RunQuery, RunRecord, RunState, RunTrigger,
-    SlotGrant, SlotRequest, StoreError, TaskInstance, TaskProducer, TaskState, User,
-    check_materializations, dag_outputs,
+    ChangeKind, CommandRecord, ConsumedInput, DagRecord, DagSpec, DagVersion, Fence, Lease,
+    Materialization, MaterializationQuery, MetadataStore, NewMaterialization, NewRun,
+    PartitionsDef, PolicyRule, Pool, PoolStatus, Producer, RunCommand, RunPage, RunQuery,
+    RunRecord, RunState, RunTrigger, SlotGrant, SlotRequest, StoreError, TaskInstance,
+    TaskProducer, TaskState, User, check_materializations, dag_outputs,
 };
 use sqlx::postgres::{PgPoolOptions, PgRow};
 use sqlx::types::Json;
@@ -1428,6 +1428,17 @@ impl MetadataStore for PgStore {
                 dag: dag.name.clone(),
                 dag_hash: dag.dag_hash.clone(),
             };
+            sqlx::query(
+                "INSERT INTO dag_versions (dag_name, dag_hash, registered_at, registered_by)
+                 VALUES ($1, $2, $3, $4)",
+            )
+            .bind(&dag.name)
+            .bind(&dag.dag_hash)
+            .bind(dag.registered_at)
+            .bind(&dag.registered_by)
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
             record(&mut tx, &[change]).await?;
         }
         tx.commit().await.map_err(backend)?;
@@ -2061,6 +2072,27 @@ impl MetadataStore for PgStore {
         record(&mut tx, &[ChangeKind::AccessChanged]).await?;
         tx.commit().await.map_err(backend)?;
         Ok(true)
+    }
+
+    async fn dag_versions(&self, name: &str, limit: usize) -> Result<Vec<DagVersion>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT dag_hash, registered_at, registered_by FROM dag_versions
+             WHERE dag_name = $1 ORDER BY id DESC LIMIT $2",
+        )
+        .bind(name)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(backend)?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(DagVersion {
+                    dag_hash: row.try_get("dag_hash").map_err(backend)?,
+                    registered_at: row.try_get("registered_at").map_err(backend)?,
+                    registered_by: row.try_get("registered_by").map_err(backend)?,
+                })
+            })
+            .collect()
     }
 
     async fn list_dags(&self) -> Result<Vec<DagRecord>, StoreError> {

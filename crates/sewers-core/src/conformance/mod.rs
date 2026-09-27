@@ -52,6 +52,7 @@ where
     records_logical_time(fresh().await).await;
     registers_dags(fresh().await).await;
     reregistering_updates_the_current_version(fresh().await).await;
+    keeps_a_history_of_versions(fresh().await).await;
     pausing_survives_reregistration(fresh().await).await;
     records_how_runs_were_created(fresh().await).await;
     queued_runs_are_active_but_not_started(fresh().await).await;
@@ -594,6 +595,48 @@ async fn reregistering_updates_the_current_version(store: impl MetadataStore) {
     assert_eq!(store.get_dag("d").await.unwrap(), Some(new));
     // Old snapshots stay, for the runs that use them.
     assert!(store.dag_snapshot(&first.dag_hash).await.unwrap().is_some());
+}
+
+async fn keeps_a_history_of_versions(store: impl MetadataStore) {
+    assert_eq!(store.dag_versions("v", 10).await.unwrap(), vec![]);
+    let a = two_task_dag("v");
+    let b = dag_with_max_active_runs("v", 2);
+    store.register_dag(&a, "s1").await.unwrap();
+    std::thread::sleep(Duration::from_millis(5));
+    // The same definition again is no new version.
+    store.register_dag(&a, "s2").await.unwrap();
+    store.register_dag(&b, "alice").await.unwrap();
+    std::thread::sleep(Duration::from_millis(5));
+    // Going back to an earlier definition is a new version.
+    let back = store.register_dag(&a, "bob").await.unwrap();
+
+    let versions = store.dag_versions("v", 10).await.unwrap();
+    let seen: Vec<(&str, &str)> = versions
+        .iter()
+        .map(|v| (v.dag_hash.as_str(), v.registered_by.as_str()))
+        .collect();
+    let (ha, hb) = (dag_hash(&a), dag_hash(&b));
+    assert_eq!(
+        seen,
+        [
+            (ha.as_str(), "bob"),
+            (hb.as_str(), "alice"),
+            (ha.as_str(), "s1")
+        ],
+        "newest first"
+    );
+    assert_eq!(versions[0].registered_at, back.registered_at);
+    assert!(versions[0].registered_at > versions[1].registered_at);
+    assert!(versions[1].registered_at > versions[2].registered_at);
+    assert_eq!(store.dag_versions("v", 2).await.unwrap(), versions[..2]);
+    // Each version's snapshot stays readable.
+    for v in &versions {
+        assert!(store.dag_snapshot(&v.dag_hash).await.unwrap().is_some());
+    }
+    // Other DAGs have their own history.
+    store.register_dag(&two_task_dag("w"), "s1").await.unwrap();
+    assert_eq!(store.dag_versions("w", 10).await.unwrap().len(), 1);
+    assert_eq!(store.dag_versions("v", 10).await.unwrap().len(), 3);
 }
 
 async fn pausing_survives_reregistration(store: impl MetadataStore) {

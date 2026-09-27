@@ -198,31 +198,111 @@ async fn registers_the_dags_it_serves() {
     assert_eq!(reg.registered_by, owner);
 }
 
-#[tokio::test]
-async fn reregisters_dags_as_a_heartbeat() {
-    let env = Env::new();
-    let daemon = Daemon::new(
-        env.scheduler("hb", Duration::from_millis(100)),
-        vec![env.scheduled("hb", None, "")],
-    )
-    .unwrap();
-    let store = env.store().clone();
-    let first_seen = async {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let first = store.get_dag("hb").await.unwrap().unwrap().last_seen_at;
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        let later = store.get_dag("hb").await.unwrap().unwrap().last_seen_at;
-        (first, later)
-    };
-    let (served, (first, later)) = tokio::join!(
-        daemon.run(tokio::time::sleep(Duration::from_millis(600))),
-        first_seen
+/// Runs a daemon given `dags` for `secs` seconds while `during` runs.
+async fn serve_while<F: std::future::Future>(
+    env: &Env,
+    dags: Vec<Dag>,
+    secs: f64,
+    during: F,
+) -> F::Output {
+    let daemon = Daemon::new(env.sched.clone(), dags).unwrap();
+    let (served, out) = tokio::join!(
+        daemon.run(tokio::time::sleep(Duration::from_secs_f64(secs))),
+        during
     );
     served.unwrap();
-    assert!(
-        later > first,
-        "last_seen_at did not move: {first} / {later}"
+    out
+}
+
+#[tokio::test]
+async fn pushes_its_dags_once_and_keeps_newer_versions() {
+    let env = Env::new();
+    let v1 = env.scheduled("pushed", None, "");
+    let v2 = env.scheduled("pushed", None, "sleep_ms: 1");
+    let daemon = Daemon::new(env.scheduler("s", Duration::from_millis(100)), vec![v1]).unwrap();
+    let store = env.store().clone();
+    let push = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        store.register_dag(v2.spec(), "alice").await.unwrap();
+        // Several lease periods: no heartbeat puts its own version back.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    let (served, ()) = tokio::join!(
+        daemon.run(tokio::time::sleep(Duration::from_millis(700))),
+        push
     );
+    served.unwrap();
+    let record = env.store().get_dag("pushed").await.unwrap().unwrap();
+    assert_eq!(record.dag_hash, sewers_core::dag_hash(v2.spec()));
+    assert_eq!(record.registered_by, "alice");
+}
+
+#[tokio::test]
+async fn serves_dags_registered_before_it_started() {
+    let env = Env::new();
+    let dag = env.scheduled("elsewhere", Some(EVERY_SECOND), "");
+    env.store().register_dag(dag.spec(), "alice").await.unwrap();
+    env.serve(vec![], 2.5).await;
+    assert!(env.runs("elsewhere").await.len() >= 2);
+}
+
+#[tokio::test]
+async fn serves_dags_pushed_while_it_runs() {
+    let env = Env::new();
+    let dag = env.scheduled("late", Some(EVERY_SECOND), "");
+    let store = env.store().clone();
+    serve_while(&env, vec![], 3.0, async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        store.register_dag(dag.spec(), "alice").await.unwrap();
+    })
+    .await;
+    assert!(env.runs("late").await.len() >= 2);
+}
+
+#[tokio::test]
+async fn follows_new_versions_of_a_dag() {
+    let env = Env::new();
+    let quiet = env.scheduled("v", None, "");
+    let ticking = env.scheduled("v", Some(EVERY_SECOND), "");
+    let store = env.store().clone();
+    let stopped_at = serve_while(&env, vec![quiet.clone()], 4.5, async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        store.register_dag(ticking.spec(), "alice").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(2200)).await;
+        // And back: no schedule, no more runs.
+        store.register_dag(quiet.spec(), "bob").await.unwrap();
+        chrono::Utc::now()
+    })
+    .await;
+    let runs = env.runs("v").await;
+    assert!(runs.len() >= 2, "{} runs", runs.len());
+    let hash = sewers_core::dag_hash(ticking.spec());
+    assert!(runs.iter().all(|r| r.dag_hash == hash), "{runs:?}");
+    // A tick just as it was pushed may still fire.
+    let late = runs.iter().filter(|r| r.logical_time > stopped_at).count();
+    assert!(
+        late <= 1,
+        "fired {late} times after the schedule was removed"
+    );
+}
+
+#[tokio::test]
+async fn keeps_serving_the_previous_version_if_it_cannot_run_the_new_one() {
+    let env = Env::new();
+    let good = env.scheduled("g", Some(EVERY_SECOND), "");
+    // A runner this scheduler doesn't have (another host's plugin, say).
+    let mut other = good.spec().clone();
+    other.tasks[0].run.kind = "elsewhere".into();
+    let store = env.store().clone();
+    serve_while(&env, vec![good.clone()], 3.5, async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        store.register_dag(&other, "alice").await.unwrap();
+    })
+    .await;
+    let runs = env.runs("g").await;
+    assert!(runs.len() >= 3, "{} runs", runs.len());
+    let hash = sewers_core::dag_hash(good.spec());
+    assert!(runs.iter().all(|r| r.dag_hash == hash), "{runs:?}");
 }
 
 #[tokio::test]

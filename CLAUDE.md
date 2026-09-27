@@ -52,7 +52,10 @@ Postgres-backed tests (`sewers-store-postgres`, and the CLI's Postgres test)
 skip unless `SEWERS_TEST_POSTGRES_URL` points at a server, e.g.
 `postgresql://postgres@127.0.0.1:5432/sewers_test`. CI provides one; set it
 locally whenever you touch a store, the conformance suite or the CLI's store
-selection.
+selection. In this sandbox, PostgreSQL 16 is installed: `useradd postgres`,
+`initdb -D /var/lib/pgtest/data -A trust -U postgres` and `pg_ctl … start`
+as that user (`/usr/lib/postgresql/16/bin`), then `createdb sewers_test`
+(keep the data directory out of the scratchpad, whose permissions change).
 
 ## Layout
 

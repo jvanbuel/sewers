@@ -37,9 +37,13 @@
 //! runs queued by other processes (the API) start at once, as do queued
 //! runs of a DAG whose slot another daemon's run just freed.
 //!
-//! Every DAG served is registered in the store at start, and re-registered
-//! every lease TTL as a heartbeat. A DAG paused in the store (by any
-//! process) doesn't fire until it is unpaused.
+//! The store's DAG registry says what to serve: the daemon registers the
+//! DAGs it is given at start (making them current, like `sewers push`),
+//! then serves the current version of every registered DAG, and switches
+//! to a DAG's new version as soon as one is registered (pushed, or rolled
+//! back). A version its runners can't run (a plugin this host lacks) isn't
+//! served; the version before it keeps being served. A DAG paused in the
+//! store (by any process) doesn't fire until it is unpaused.
 //!
 //! Several daemons may serve the same DAGs against one store. Scheduled runs
 //! are named after their tick, so each tick creates one run whichever daemon
@@ -52,7 +56,9 @@ use std::future::Future;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use sewers_core::{ChangeKind, Dag, MetadataStore, RunQuery, RunState, RunTrigger, StoreError};
+use sewers_core::{
+    ChangeKind, Dag, DagRecord, MetadataStore, RunQuery, RunState, RunTrigger, StoreError,
+};
 use tokio::task::JoinSet;
 
 use crate::{Evaluation, Scheduler, SchedulerError, scheduled_partition_run_id};
@@ -124,49 +130,30 @@ impl<S: MetadataStore> Daemon<S> {
         let mut adopt = tokio::time::interval(self.sched.lease_ttl());
         adopt.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-        // A DAG the store refuses (its outputs belong to another DAG) is
-        // not served; the others are.
-        let refused = self.register_dags().await?;
-        self.dags.retain(|d| !refused.iter().any(|r| r == d.name()));
-        tracing::info!(dags = self.dags.len(), "serving");
-
-        // Windows that closed while no daemon ran (a paused DAG catches up
-        // at its first tick after unpausing).
+        // Push the DAGs this daemon was given; the store refuses one whose
+        // outputs belong to another DAG. Then serve every registered DAG's
+        // current version, and follow the change feed from here on, to
+        // react to new versions and to work other processes create
+        // (queued runs, freed slots, unpausing).
+        self.push_dags().await?;
+        let mut seen = self.sched.store().change_head().await?;
+        self.dags.clear();
         let now = Utc::now();
-        for dag in self.dags.iter().filter(|d| d.spec().catchup) {
-            let paused = self
-                .sched
-                .store()
-                .get_dag(dag.name())
-                .await?
-                .is_some_and(|d| d.paused);
-            if !paused {
-                self.queue_closed_partitions(dag, now).await;
-            }
-        }
-        // Cron ticks missed while no daemon ran. Afterwards, the latest
-        // tick with its run is tracked here rather than looked up again.
+        let mut next_fire: Vec<Option<DateTime<Utc>>> = Vec::new();
+        // The latest tick with its run, of cron DAGs with `catchup`.
         let mut last_tick: HashMap<String, Option<DateTime<Utc>>> = HashMap::new();
-        for dag in self
-            .dags
-            .iter()
-            .filter(|d| d.spec().catchup && !d.schedules_partitions())
-        {
-            let mut latest = self.latest_scheduled_tick(dag).await?;
-            let paused = self
-                .sched
-                .store()
-                .get_dag(dag.name())
-                .await?
-                .is_some_and(|d| d.paused);
-            if !paused {
-                latest = self
-                    .queue_missed_ticks(dag, latest, now, false)
-                    .await
-                    .or(latest);
+        for record in self.sched.store().list_dags().await? {
+            match self.load(&record).await {
+                Ok(dag) => {
+                    self.serve_dag(dag, now, &mut next_fire, &mut last_tick)
+                        .await?
+                }
+                Err(e) => {
+                    tracing::error!(dag = %record.name, version = %record.dag_hash, "not serving this DAG: {e}")
+                }
             }
-            last_tick.insert(dag.name().to_owned(), latest);
         }
+        tracing::info!(dags = self.dags.len(), "serving");
         // Inputs materialized while no daemon ran.
         let all: BTreeSet<String> = self
             .dags
@@ -174,15 +161,9 @@ impl<S: MetadataStore> Daemon<S> {
             .filter(|d| d.asset_schedule().is_some())
             .map(|d| d.name().to_owned())
             .collect();
-        let queued = self.trigger_assets(&[], &all).await;
-        let mut next_fire: Vec<Option<DateTime<Utc>>> =
-            self.dags.iter().map(|d| d.next_fire_after(now)).collect();
-
-        // Follow the change feed from now on, to react to work other
-        // processes create (queued runs, freed slots, unpausing).
-        let mut seen = self.sched.store().change_head().await?;
-
-        for dag in queued {
+        self.trigger_assets(&[], &all).await;
+        let names: Vec<String> = self.dags.iter().map(|d| d.name().to_owned()).collect();
+        for dag in names {
             self.promote(&mut drivers, &mut owners, &mut nudgers, &dag)
                 .await;
         }
@@ -216,6 +197,7 @@ impl<S: MetadataStore> Daemon<S> {
                     let mut dags = BTreeSet::new();
                     let mut materialized = Vec::new();
                     let mut unpaused = BTreeSet::new();
+                    let mut registered = BTreeSet::new();
                     loop {
                         let changes = match self.sched.store().changes_since(seen.as_ref(), 500).await {
                             Ok(changes) => changes,
@@ -239,12 +221,23 @@ impl<S: MetadataStore> Daemon<S> {
                                 ChangeKind::DagPaused { dag, paused: false } => {
                                     unpaused.insert(dag.clone());
                                 }
+                                ChangeKind::DagRegistered { dag, .. } => {
+                                    registered.insert(dag.clone());
+                                }
                                 _ => {}
                             }
                             dags.extend(startable(change.kind));
                         }
                     }
+                    for dag in &registered {
+                        self.reload(dag, &mut next_fire, &mut last_tick).await;
+                    }
                     dags.extend(self.trigger_assets(&materialized, &unpaused).await);
+                    let reconcile: BTreeSet<String> = registered
+                        .into_iter()
+                        .filter(|d| !unpaused.contains(d))
+                        .collect();
+                    dags.extend(self.trigger_assets(&[], &reconcile).await);
                     for dag in dags {
                         self.promote(&mut drivers, &mut owners, &mut nudgers, &dag).await;
                     }
@@ -270,9 +263,6 @@ impl<S: MetadataStore> Daemon<S> {
                     self.promote(&mut drivers, &mut owners, &mut nudgers, &dag).await;
                 }
                 _ = adopt.tick() => {
-                    if let Err(e) = self.register_dags().await {
-                        tracing::warn!("could not re-register DAGs: {e}");
-                    }
                     let horizon = Utc::now() - CHANGE_RETENTION;
                     if let Err(e) = self.sched.store().prune_changes(horizon).await {
                         tracing::warn!("could not prune the change feed: {e}");
@@ -486,8 +476,6 @@ impl<S: MetadataStore> Daemon<S> {
         }
     }
 
-    /// Registers every DAG served; returns the names of those the store
-    /// refused because another DAG writes one of their outputs.
     /// Queues the runs of asset-scheduled DAGs that `materialized` inputs
     /// (asset, partition) made due, and reconciles those in `reconcile`
     /// (just unpaused, or at start). Paused DAGs are left alone: they
@@ -570,8 +558,10 @@ impl<S: MetadataStore> Daemon<S> {
         queued
     }
 
-    async fn register_dags(&self) -> Result<Vec<String>, SchedulerError> {
-        let mut refused = Vec::new();
+    /// Registers the DAGs this daemon was given, making them their names'
+    /// current versions. One the store refuses (another DAG writes one of
+    /// its outputs) is logged and skipped.
+    async fn push_dags(&self) -> Result<(), SchedulerError> {
         for dag in &self.dags {
             match self
                 .sched
@@ -582,13 +572,119 @@ impl<S: MetadataStore> Daemon<S> {
                 Ok(_) => {}
                 Err(StoreError::AssetProducedElsewhere { asset, dag: other }) => {
                     tracing::error!(dag = %dag.name(), %asset, producer = %other,
-                        "not serving this DAG: another DAG writes one of its outputs");
-                    refused.push(dag.name().to_owned());
+                        "not registering this DAG: another DAG writes one of its outputs");
                 }
                 Err(e) => return Err(e.into()),
             }
         }
-        Ok(refused)
+        Ok(())
+    }
+
+    /// The current version of a registered DAG, if this scheduler's runners
+    /// can run it.
+    async fn load(&self, record: &DagRecord) -> Result<Dag, String> {
+        let spec = self
+            .sched
+            .store()
+            .dag_snapshot(&record.dag_hash)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("its snapshot {} is missing", record.dag_hash))?;
+        self.sched
+            .runners()
+            .check(&spec)
+            .map_err(|e| e.to_string())?;
+        Dag::from_spec(spec).map_err(|e| e.to_string())
+    }
+
+    /// Serves `dag` from `now` on, in place of the version of it served so
+    /// far, if any. With `catchup`, first queues the runs it missed (unless
+    /// it is paused).
+    async fn serve_dag(
+        &mut self,
+        dag: Dag,
+        now: DateTime<Utc>,
+        next_fire: &mut Vec<Option<DateTime<Utc>>>,
+        last_tick: &mut HashMap<String, Option<DateTime<Utc>>>,
+    ) -> Result<(), SchedulerError> {
+        let name = dag.name().to_owned();
+        let paused = self
+            .sched
+            .store()
+            .get_dag(&name)
+            .await?
+            .is_some_and(|d| d.paused);
+        // Windows that closed while no daemon ran (a paused DAG catches up
+        // at its first tick after unpausing).
+        if dag.spec().catchup && !paused {
+            self.queue_closed_partitions(&dag, now).await;
+        }
+        // Cron ticks missed while no daemon ran. Afterwards, the latest tick
+        // with its run is tracked here rather than looked up again.
+        if dag.spec().catchup && !dag.schedules_partitions() {
+            let mut latest = match last_tick.get(&name) {
+                Some(latest) => *latest,
+                None => self.latest_scheduled_tick(&dag).await?,
+            };
+            if !paused {
+                latest = self
+                    .queue_missed_ticks(&dag, latest, now, false)
+                    .await
+                    .or(latest);
+            }
+            last_tick.insert(name.clone(), latest);
+        } else {
+            last_tick.remove(&name);
+        }
+        let fire = dag.next_fire_after(now);
+        match self.dags.iter().position(|d| d.name() == name) {
+            Some(i) => {
+                self.dags[i] = dag;
+                next_fire[i] = fire;
+            }
+            None => {
+                self.dags.push(dag);
+                next_fire.push(fire);
+            }
+        }
+        Ok(())
+    }
+
+    /// Serves the current version of `name`, registered since this daemon
+    /// last looked. If this scheduler can't run it, it keeps serving the
+    /// version it had. Failures are logged.
+    async fn reload(
+        &mut self,
+        name: &str,
+        next_fire: &mut Vec<Option<DateTime<Utc>>>,
+        last_tick: &mut HashMap<String, Option<DateTime<Utc>>>,
+    ) {
+        let record = match self.sched.store().get_dag(name).await {
+            Ok(Some(record)) => record,
+            Ok(None) => return,
+            Err(e) => {
+                tracing::warn!(dag = %name, "cannot read the DAG's new version: {e}");
+                return;
+            }
+        };
+        let served = self.dags.iter().find(|d| d.name() == name);
+        if served.is_some_and(|d| sewers_core::dag_hash(d.spec()) == record.dag_hash) {
+            return;
+        }
+        match self.load(&record).await {
+            Ok(dag) => match self.serve_dag(dag, Utc::now(), next_fire, last_tick).await {
+                Ok(()) => {
+                    tracing::info!(dag = %name, version = %record.dag_hash, by = %record.registered_by, "serving a new version")
+                }
+                Err(e) => tracing::warn!(dag = %name, "cannot serve the new version: {e}"),
+            },
+            Err(e) if served.is_some() => {
+                tracing::error!(dag = %name, version = %record.dag_hash, "cannot serve this version, so serving the previous one: {e}")
+            }
+            Err(e) => {
+                tracing::error!(dag = %name, version = %record.dag_hash, "not serving this DAG: {e}")
+            }
+        }
     }
 
     /// Starts whatever queued runs of `dag` fit under its `max_active_runs`

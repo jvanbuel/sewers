@@ -91,12 +91,12 @@ enum Command {
         #[arg(long)]
         missing_only: bool,
     },
-    /// Fire runs of the given DAGs on their `schedule` until Ctrl-C, and
-    /// resume any unfinished runs in the database. With `--listen`, also
-    /// serve the REST API.
+    /// Serve every DAG registered in the database until Ctrl-C: fire runs
+    /// on their `schedule`, switch to new versions as they are pushed, and
+    /// resume unfinished runs. With `--listen`, also serve the REST API.
     Serve {
-        /// DAG files, and files with only `assets:` (assets written
-        /// outside sewers).
+        /// DAG files to push first (see `push`), and files with only
+        /// `assets:` (assets written outside sewers).
         dags: Vec<PathBuf>,
         #[command(flatten)]
         api: ApiArgs,

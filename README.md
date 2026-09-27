@@ -568,6 +568,18 @@ outcome is recorded, so a finished task's log is always complete.
 it as text (`X-Log-Next-Offset`, `X-Log-Complete`); `&follow=true` streams
 it as Server-Sent Events until the attempt ends.
 
+## Formal verification
+
+The environment merge and the pools' circuit breaker have Lean 4 models
+with machine-checked proofs (`verify/`): for example, that a task's own
+settings always win, that filling the environment in at dispatch gives
+exactly what loading under that environment would, that an open breaker
+admits nothing and a half-open one only its probe, and that one DAG
+timing out can't trip a breaker on its own. Differential tests run
+thousands of random cases through the Rust and the models and fail on any
+difference. `./scripts/check-proofs.sh` runs both; see
+`docs/design/verification.md` for what is and isn't covered.
+
 ## Deployment and task semantics
 
 ### Why a task failed

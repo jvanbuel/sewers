@@ -16,7 +16,18 @@ cargo clippy -p sewers --all-targets --no-default-features -- -D warnings
 cargo test --workspace
 cargo test -p sewers --no-default-features
 ./scripts/check-layering.sh
+./scripts/check-proofs.sh      # Lean proofs + differential tests; needs Lean (see below)
 ```
+
+The Lean models and proofs are in `verify/` (see
+`docs/design/verification.md`). When changing `sewers_core::environment`
+or `sewers_core::breaker`, change the model the same way, and keep every
+theorem proven: `check-proofs.sh` fails on `sorry`, and its differential
+tests fail if Rust and model disagree. In this sandbox elan can't reach its
+release server: Lean is unpacked from the GitHub release under
+`/root/lean` and linked with
+`elan toolchain link leanprover/lean4:v4.22.0 /root/lean/lean-4.22.0-linux`
+(PATH needs `$HOME/.elan/bin`).
 
 The web UI (`web/`, SvelteKit + TypeScript) has its own checks, run from
 `web/`: `npm run check`, `npm test`, `npm run build`, and the Playwright
@@ -54,6 +65,7 @@ Workspace crates (see `docs/design/crate-split.md`):
 | `crates/sewers-runner-process`, `crates/sewers-runner-wasm` | Runners; each owns its config schema and `prepare()`. |
 | `crates/sewers-runner-plugin` | The plugin protocol (`protocol`, no tokio), and (feature `host`) `PluginRunner`/`discover` and `remote` (the `Backend` trait and `RemoteRunner`, one poll loop per plugin). |
 | `crates/sewers-runner-k8s`, `crates/sewers-runner-docker` | Plugin binaries (protocol 2) running tasks as Kubernetes Jobs via `kubectl`, and as Docker containers via `docker`. Must not depend on tokio or the scheduler. |
+| `verify/` | Lean 4 models of the environment merge and the circuit breaker, with proofs; `sewers-model` runs them for the differential tests in `crates/sewers-core/tests/model.rs`. |
 | `crates/sewers` | Facade re-exports, `default_runners()` (the only place runner features are read), and the CLI, which picks `PgStore` for `postgres://` `--db` values (feature `postgres`) and `RedbStore` otherwise. |
 
 Tests:

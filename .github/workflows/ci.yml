@@ -78,6 +78,18 @@ jobs:
         env:
           SEWERS_TEST_DOCKER: "1"
 
+  # The Lean models and their proofs, and the differential tests holding
+  # the Rust to them.
+  proofs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+      - run: echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: ./scripts/check-proofs.sh
+
   # The web UI: types, unit tests, build, and the generated API client
   # matching the committed OpenAPI spec.
   web:

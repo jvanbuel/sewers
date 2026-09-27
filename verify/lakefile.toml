@@ -1,0 +1,13 @@
+name = "sewers-verify"
+version = "0.1.0"
+defaultTargets = ["SewersModel", "sewers-model"]
+
+# The models and their proofs.
+[[lean_lib]]
+name = "SewersModel"
+
+# Runs the models on inputs from the Rust differential tests
+# (crates/sewers-core/tests/model.rs).
+[[lean_exe]]
+name = "sewers-model"
+root = "Main"

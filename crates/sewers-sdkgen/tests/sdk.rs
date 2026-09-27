@@ -259,3 +259,71 @@ fn generated_python_checks_dags() {
         serde_json::json!({"type": "process", "command": ["python", "extract.py"], "env": {"A": "1"}})
     );
 }
+
+/// Runs `program args` in `dir` and fails the test if it fails.
+fn must_pass(dir: &Path, program: &str, args: &[&str], env: &[(&str, &str)]) {
+    let mut cmd = Command::new(program);
+    cmd.args(args).current_dir(dir);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    match cmd.output() {
+        Ok(out) => assert!(
+            out.status.success(),
+            "{program} {args:?} in {}:\n{}",
+            dir.display(),
+            text(&out)
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => eprintln!("skipped: no {program}"),
+        Err(e) => panic!("{program}: {e}"),
+    }
+}
+
+#[test]
+fn the_python_sdk_passes_its_tests_and_mypy() {
+    let dir = root().join("sdk/python");
+    must_pass(
+        &dir,
+        "python3",
+        &["-m", "unittest", "discover", "-s", "tests"],
+        &[("PYTHONPATH", "src")],
+    );
+    must_pass(&dir, "mypy", &["--no-incremental", "src", "tests"], &[]);
+}
+
+#[test]
+fn the_typescript_sdk_passes_its_tests_and_tsc() {
+    let dir = root().join("sdk/typescript");
+    must_pass(&dir, "node", &["--test", "test/**/*.test.ts"], &[]);
+    must_pass(&dir, "tsc", &["-p", ".", "--noEmit"], &[]);
+}
+
+/// The examples written with the SDKs type-check.
+#[test]
+fn the_sdk_examples_type_check() {
+    let examples = root().join("examples");
+    let sdk = root().join("sdk/python/src");
+    must_pass(
+        &examples.join("python"),
+        "mypy",
+        &["--strict", "--no-incremental", "etl.py"],
+        &[("MYPYPATH", sdk.to_str().unwrap())],
+    );
+    must_pass(
+        &examples.join("typescript"),
+        "tsc",
+        &[
+            "--noEmit",
+            "--strict",
+            "--target",
+            "es2022",
+            "--module",
+            "nodenext",
+            "--allowImportingTsExtensions",
+            "--lib",
+            "es2022,dom",
+            "etl.ts",
+        ],
+        &[],
+    );
+}

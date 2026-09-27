@@ -65,6 +65,10 @@ pub fn outputs(schema: &Value) -> Vec<Output> {
     ]
 }
 
+/// Records that also get a `{Name}Options` type of their optional fields,
+/// for the builders' keyword arguments (`dag.task(id, run, **options)`).
+pub const WITH_OPTIONS: &[&str] = &["Dag", "Task"];
+
 /// The first line of every generated file (after a language's comment
 /// marker).
 pub const HEADER: &str =

@@ -321,6 +321,8 @@ pub enum DagError {
         path: PathBuf,
         source: std::io::Error,
     },
+    #[error("DAG program {path}: {reason}")]
+    Program { path: PathBuf, reason: String },
     #[error("invalid DAG YAML: {0}")]
     Yaml(serde_yaml_ng::Error),
     #[error("DAG name must not be empty")]
@@ -440,7 +442,8 @@ pub fn is_valid_asset_key(key: &str) -> bool {
 }
 
 impl Dag {
-    /// Loads a DAG from a YAML file. Each task's runner config is validated
+    /// Loads a DAG from a YAML file, or from what a DAG program prints (see
+    /// [`crate::source`]). Each task's runner config is validated
     /// and normalised by `runners`; relative paths in it are resolved against
     /// the file's directory so the stored snapshot is location-independent.
     pub fn from_yaml_file(
@@ -448,10 +451,7 @@ impl Dag {
         runners: &RunnerRegistry,
     ) -> Result<Self, DagError> {
         let path = path.as_ref();
-        let text = std::fs::read_to_string(path).map_err(|source| DagError::Io {
-            path: path.to_owned(),
-            source,
-        })?;
+        let text = crate::source::read(path)?;
         let base = path
             .parent()
             .map(Path::to_owned)

@@ -615,8 +615,14 @@ fn example_dags_are_valid() {
     for dir in std::fs::read_dir(&examples).unwrap() {
         for file in std::fs::read_dir(dir.unwrap().path()).unwrap() {
             let path = file.unwrap().path();
-            if path.extension().is_some_and(|e| e == "yaml") {
+            // YAML, and DAG programs using the SDKs (run with python3 and
+            // node, which the SDKs' own tests need too).
+            if path
+                .extension()
+                .is_some_and(|e| e == "yaml" || e == "py" || e == "ts")
+            {
                 let out = sewers(examples.as_path())
+                    .env("PYTHONPATH", examples.join("../sdk/python/src"))
                     .arg("validate")
                     .arg(&path)
                     .output()
@@ -631,7 +637,7 @@ fn example_dags_are_valid() {
             }
         }
     }
-    assert!(checked >= 3, "only {checked} examples found");
+    assert!(checked >= 5, "only {checked} examples found");
 }
 
 /// Runs `sewers serve <files>` until `done` holds for its log (stdout),
@@ -1084,4 +1090,72 @@ echo '{"protocol":1,"schema":{"type":"object","properties":{"who":{"type":"strin
         .find(|r| r["properties"]["type"]["const"] == "greet")
         .unwrap();
     assert_eq!(greet["required"], serde_json::json!(["type", "who"]));
+}
+
+/// The examples in `examples/python` and `examples/typescript` are
+/// `examples/etl/etl.yaml`, written with the SDKs.
+#[cfg(all(unix, feature = "process", feature = "wasm"))]
+#[test]
+fn dag_programs_are_the_dags_they_print() {
+    let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let dir = tempfile::tempdir().unwrap();
+    let validate = |file: &str| {
+        let out = sewers(dir.path())
+            .env("PYTHONPATH", examples.join("../sdk/python/src"))
+            .arg("validate")
+            .arg(examples.join(file))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{file}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let tasks = |text: &str| -> Vec<String> {
+        text.lines()
+            .filter(|l| l.contains(". "))
+            .map(|l| l.split_once(". ").unwrap().1.to_owned())
+            .collect()
+    };
+    let yaml = tasks(&validate("etl/etl.yaml"));
+    let py = validate("python/etl.py");
+    assert!(py.contains("DAG `etl_py` is valid (4 tasks)"), "{py}");
+    assert_eq!(tasks(&py), yaml);
+    let ts = validate("typescript/etl.ts");
+    assert!(ts.contains("DAG `etl_ts` is valid (4 tasks)"), "{ts}");
+    assert_eq!(tasks(&ts), yaml);
+
+    // And they run.
+    let out = sewers(dir.path())
+        .env("PYTHONPATH", examples.join("../sdk/python/src"))
+        .arg("run")
+        .arg(examples.join("python/etl.py"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_broken_dag_program_says_what_it_printed() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("bad.py"),
+        "import sys\nprint('building the DAG', file=sys.stderr)\nraise SystemExit('no warehouse configured')\n",
+    )
+    .unwrap();
+    let out = sewers(dir.path())
+        .args(["validate", "bad.py"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("DAG program"), "{err}");
+    assert!(err.contains("no warehouse configured"), "{err}");
 }

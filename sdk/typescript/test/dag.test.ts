@@ -1,0 +1,95 @@
+// The builder: what it writes, and the mistakes it refuses.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  cronWindows,
+  dag,
+  daily,
+  empty,
+  hourly,
+  k8s,
+  onAssets,
+  process,
+  staticKeys,
+} from "../src/index.ts";
+
+test("a DAG is its tasks and options", () => {
+  const etl = dag("etl", { schedule: "0 3 * * *", defaults: { retries: 2 } });
+  etl.task("extract", process({ command: ["python", "extract.py"] }));
+  etl.task("load", k8s({ image: "etl:1.4", namespace: "data" }), {
+    depends_on: ["extract"],
+    outputs: ["lake/orders"],
+    retries: 5,
+  });
+  assert.deepEqual(etl.toJSON(), {
+    name: "etl",
+    schedule: "0 3 * * *",
+    defaults: { retries: 2 },
+    tasks: [
+      { id: "extract", run: { type: "process", command: ["python", "extract.py"] } },
+      {
+        id: "load",
+        run: { type: "k8s", image: "etl:1.4", namespace: "data" },
+        depends_on: ["extract"],
+        outputs: ["lake/orders"],
+        retries: 5,
+      },
+    ],
+  });
+});
+
+test("dependencies with after", () => {
+  const d = dag("d");
+  const a = d.task("a", empty());
+  const b = d.task("b", empty(), { after: [a] });
+  const c = d.task("c", empty()).after(a, b);
+  d.task("e", empty(), { after: [c], depends_on: ["a"] });
+  b.after(a); // once is enough
+  const deps = Object.fromEntries(d.toJSON().tasks.map((t) => [t.id, t.depends_on ?? []]));
+  assert.deepEqual(deps, { a: [], b: ["a"], c: ["a", "b"], e: ["a", "c"] });
+});
+
+test("mistakes are refused where they are made", () => {
+  const d = dag("d");
+  d.task("a", empty());
+  assert.throws(() => d.task("a", empty()), /`a` twice/);
+  const other = dag("other").task("x", empty());
+  assert.throws(() => d.task("b", empty(), { after: [other] }), /another DAG/);
+});
+
+test("partitions and asset schedules", () => {
+  assert.deepEqual(daily("2026-01-01"), { daily: { start: "2026-01-01" } });
+  assert.deepEqual(hourly("2026-01-01T00:00:00Z"), { hourly: { start: "2026-01-01T00:00:00Z" } });
+  assert.deepEqual(cronWindows("0 */6 * * *", "2026-01-01"), {
+    cron: { schedule: "0 */6 * * *", start: "2026-01-01" },
+  });
+  assert.deepEqual(staticKeys("eu", "us"), { static: ["eu", "us"] });
+  assert.deepEqual(onAssets(["lake/orders"]), { assets: ["lake/orders"] });
+  assert.deepEqual(onAssets(["lake/orders", "lake/fx"], "window"), {
+    assets: ["lake/orders", "lake/fx"],
+    mapping: "window",
+  });
+});
+
+test("emit prints the DAG as JSON", () => {
+  const d = dag("d", { description: "for sewers" });
+  d.task("t", empty());
+  let out = "";
+  d.emit((s) => (out += s));
+  assert.deepEqual(JSON.parse(out), {
+    name: "d",
+    description: "for sewers",
+    tasks: [{ id: "t", run: { type: "empty" } }],
+  });
+  assert.ok(out.endsWith("\n"));
+  // JSON.stringify uses toJSON too.
+  assert.equal(JSON.stringify(d) + "\n", out);
+});
+
+test("the JSON is a copy", () => {
+  const d = dag("d");
+  d.task("t", empty());
+  d.toJSON().tasks.length = 0;
+  assert.equal(d.toJSON().tasks.length, 1);
+});

@@ -17,6 +17,7 @@ __all__ = [
     "Run",
     "TriggerRule",
     "Task",
+    "TaskOptions",
     "TaskDefaults",
     "Daily",
     "DailyPartitions",
@@ -30,6 +31,7 @@ __all__ = [
     "AssetSchedule",
     "Schedule",
     "Dag",
+    "DagOptions",
     "docker",
     "empty",
     "k8s",
@@ -206,6 +208,34 @@ class Task(TypedDict):
     trigger_rule: NotRequired[TriggerRule]
 
 
+class TaskOptions(TypedDict):
+    """The optional fields of a ``Task``."""
+
+    #: Tasks that must end first (see `trigger_rule`).
+    depends_on: NotRequired[list[str]]
+    #: Upper bound on a backed-off retry delay (default one day).
+    max_retry_delay_secs: NotRequired[int | None]
+    #: Assets this task writes (keys like `lake/orders`). When it succeeds,
+    #: each is recorded as materialised for the run's partition.
+    outputs: NotRequired[list[str]]
+    #: A pool (see `sewers pool`) whose slots limit how many of its tasks
+    #: run at once, across every run and scheduler.
+    pool: NotRequired[str | None]
+    #: Overrides the DAG's `priority` for this task.
+    priority: NotRequired[int | None]
+    #: Overrides the DAG's default retries.
+    retries: NotRequired[int | None]
+    #: Overrides the DAG's default retry delay.
+    retry_delay_secs: NotRequired[int | None]
+    #: Double the retry delay after each failed attempt (up to
+    #: `max_retry_delay_secs`), waiting between half and all of it.
+    retry_exponential_backoff: NotRequired[bool | None]
+    #: Seconds an attempt may run before it fails as `timeout`.
+    timeout_secs: NotRequired[int | None]
+    #: When the task may run given its upstreams' outcomes.
+    trigger_rule: NotRequired[TriggerRule]
+
+
 class TaskDefaults(TypedDict):
     """Settings every task of the DAG gets unless it sets its own."""
 
@@ -296,6 +326,39 @@ class Dag(TypedDict):
     #: The DAG's name, unique among the DAGs a scheduler runs.
     name: str
     tasks: list[Task]
+    #: Give every scheduled window or tick a run. With `schedule:
+    #: partitions`, also for windows that closed while no scheduler was
+    #: running (back to the first partition). With a cron schedule (on an
+    #: unpartitioned DAG), also for ticks missed while no scheduler ran,
+    #: while the DAG was paused, or while it was busy (they queue rather
+    #: than being skipped), back to the latest tick that has its run.
+    catchup: NotRequired[bool]
+    #: Values inherited by every task that does not override them.
+    defaults: NotRequired[TaskDefaults]
+    #: Shown in the UI and `sewers status`.
+    description: NotRequired[str | None]
+    #: Upper bound on the number of this DAG's runs executing at once;
+    #: further runs wait `queued`.
+    max_active_runs: NotRequired[int]
+    #: Upper bound on the number of tasks of a single run executing at once.
+    max_active_tasks: NotRequired[int]
+    #: Splits the DAG's runs, and the assets its tasks write, into
+    #: partitions; each run is for one of them.
+    partitions: NotRequired[Partitions | None]
+    #: Which tasks get a pool slot first when several wait for one:
+    #: higher goes first (default 0). Tasks can override it.
+    priority: NotRequired[int]
+    #: When `sewers serve` creates runs: a cron expression (UTC; 5 fields,
+    #: or 6 with seconds), `partitions` for a run per time partition,
+    #: created when its window closes, or `{ assets: [...] }` for a run
+    #: when its input assets have new materializations. With static
+    #: partitions, each cron tick creates a run per partition.
+    schedule: NotRequired[Schedule | None]
+
+
+class DagOptions(TypedDict):
+    """The optional fields of a ``Dag``."""
+
     #: Give every scheduled window or tick a run. With `schedule:
     #: partitions`, also for windows that closed while no scheduler was
     #: running (back to the first partition). With a cron schedule (on an

@@ -112,5 +112,11 @@ Tests:
   (Kubernetes, fake) and `the_environment_fills_in_docker_settings`
   (Docker); the CLI's `--environment` in
   `an_environment_file_fills_in_runner_settings`.
+- The DAG schema: `crates/sewers-core/src/schema.rs`; DAG programs
+  (`.py`, `.ts`, executables): `crates/sewers-core/src/source.rs`, and the
+  CLI's `dag_programs_are_the_dags_they_print`. The SDKs (`sdk/python`,
+  `sdk/typescript`) have their own tests, which `crates/sewers-sdkgen/tests/sdk.rs`
+  runs (with mypy and tsc, skipped where missing), next to checks of the
+  generated types. See `docs/design/sdk.md`.
 - Real processes, Wasm and redb together: `crates/sewers/tests/end_to_end.rs`;
   the CLI binary: `crates/sewers/tests/cli.rs`.

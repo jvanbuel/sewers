@@ -166,6 +166,9 @@ export interface Task {
   trigger_rule?: TriggerRule;
 }
 
+/** The optional fields of a `Task`. */
+export type TaskOptions = Omit<Task, "id" | "run">;
+
 /** Settings every task of the DAG gets unless it sets its own. */
 export interface TaskDefaults {
   /** Upper bound on a backed-off retry delay (default one day). */
@@ -289,6 +292,9 @@ export interface Dag {
    */
   schedule?: Schedule | null;
 }
+
+/** The optional fields of a `Dag`. */
+export type DagOptions = Omit<Dag, "name" | "tasks">;
 
 /**
  * Runs the task in a Docker container, through `docker`.

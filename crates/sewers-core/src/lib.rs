@@ -22,6 +22,7 @@ pub mod partition;
 pub mod runner;
 pub mod schema;
 mod signal;
+pub mod source;
 pub mod state;
 pub mod store;
 pub mod trigger;

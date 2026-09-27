@@ -1,0 +1,19 @@
+[project]
+name = "sewers"
+version = "0.1.0"
+description = "Write sewers DAGs in Python"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT OR Apache-2.0"
+dependencies = []
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.package-data]
+sewers = ["py.typed"]
+
+[tool.mypy]
+strict = true
+mypy_path = "src"

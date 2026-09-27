@@ -172,6 +172,32 @@ tasks:
     run: { type: empty }                      # no-op; handy as a join point
 ```
 
+### DAGs in Python or TypeScript
+
+The same DAG can be a program that prints it, written with an SDK
+([`sdk/python`](sdk/python), [`sdk/typescript`](sdk/typescript)):
+
+```python
+from sewers import dag, daily, k8s, process
+
+etl = dag("etl", schedule="partitions", partitions=daily("2026-01-01"))
+extract = etl.task("extract", process(command=["python", "extract.py"]))
+load = etl.task("load", k8s(image="ghcr.io/acme/etl:1.4"), outputs=["lake/orders"])
+extract >> load
+
+if __name__ == "__main__":
+    etl.emit()
+```
+
+`sewers validate etl.py` (and `run`, `serve`) runs `.py` files with
+`python3` and `.ts`/`.js` files with `node` (or any executable file), and
+reads the DAG they print. Loops, functions and your own modules work; the
+tasks still run with their runners, not in the program. Both SDKs' types
+are generated from one spec, the DAG's JSON Schema (`sewers schema`,
+[`sdk/schema.json`](sdk/schema.json)), itself derived from the Rust types
+that load DAGs, so type checkers (mypy, pyright, tsc) and editors check
+every setting of every runner. See [docs/sdk.md](docs/sdk.md).
+
 ### More task types: plugins
 
 Beyond `empty`, `process` and `wasm`, a task type can come from a
@@ -660,6 +686,8 @@ storage backend or runner (enforced by `scripts/check-layering.sh`).
 | `sewers-runner-plugin` | The plugin protocol, and the runner that finds and runs plugins |
 | `sewers-runner-k8s` | A plugin (its own binary) running tasks as Kubernetes Jobs |
 | `sewers-runner-docker` | A plugin (its own binary) running tasks as Docker containers |
+| `sewers-sdkgen` | Generates the SDKs' types from the DAG schema |
+| `sdk/` | The Python and TypeScript SDKs, and `schema.json` |
 | `web/` | The web UI (SvelteKit, TypeScript), embedded into the binary (feature `ui`) |
 
 ### Embedding and extending

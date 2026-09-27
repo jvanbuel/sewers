@@ -46,16 +46,14 @@ pub enum Definition {
 }
 
 impl Definition {
-    /// Loads a DAG file or an assets file (see [`Dag::from_yaml_file`]).
+    /// Loads a DAG file (or program) or an assets file (see
+    /// [`Dag::from_yaml_file`]).
     pub fn from_yaml_file(
         path: impl AsRef<Path>,
         runners: &RunnerRegistry,
     ) -> Result<Self, DagError> {
         let path = path.as_ref();
-        let text = std::fs::read_to_string(path).map_err(|source| DagError::Io {
-            path: path.to_owned(),
-            source,
-        })?;
+        let text = crate::source::read(path)?;
         let base = path
             .parent()
             .map(Path::to_owned)

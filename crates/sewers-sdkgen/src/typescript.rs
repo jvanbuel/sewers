@@ -14,6 +14,21 @@ pub fn typescript(schema: &Value) -> String {
     for decl in &model.decls {
         out.push('\n');
         decl_ts(&mut out, decl);
+        if let Decl::Record { name, fields, .. } = decl
+            && crate::WITH_OPTIONS.contains(&name.as_str())
+        {
+            let required: Vec<String> = fields
+                .iter()
+                .filter(|f| f.required)
+                .map(|f| string(&f.name))
+                .collect();
+            writeln!(
+                out,
+                "\n/** The optional fields of a `{name}`. */\nexport type {name}Options = Omit<{name}, {}>;",
+                required.join(" | ")
+            )
+            .unwrap();
+        }
     }
     runners_ts(&mut out, &model);
     out
@@ -221,6 +236,12 @@ mod tests {
         );
         assert!(ts.contains("  | \"all_success\"\n"));
         assert!(ts.contains("export type Schedule = string | AssetSchedule;"));
+        // The optional fields, for builders.
+        assert!(
+            ts.contains("export type TaskOptions = Omit<Task, \"id\" | \"run\">;"),
+            "{ts}"
+        );
+        assert!(ts.contains("export type DagOptions = Omit<Dag, \"name\" | \"tasks\">;"));
     }
 
     #[test]

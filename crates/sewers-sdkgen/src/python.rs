@@ -15,7 +15,13 @@ pub fn python(schema: &Value) -> String {
         "# {}\n\"\"\"The types of a sewers DAG, and a function per runner that builds a\ntask's ``run`` block.\"\"\"\n\nfrom __future__ import annotations\n\nfrom typing import Any, Literal, NotRequired, TypeAlias, TypedDict, cast\n",
         crate::HEADER
     );
-    let mut names: Vec<String> = model.decls.iter().map(|d| d.name().to_owned()).collect();
+    let mut names: Vec<String> = Vec::new();
+    for d in &model.decls {
+        names.push(d.name().to_owned());
+        if crate::WITH_OPTIONS.contains(&d.name()) {
+            names.push(format!("{}Options", d.name()));
+        }
+    }
     names.extend(model.runners.iter().map(|r| ident(&r.kind)));
     out.push_str("\n__all__ = [\n");
     for n in &names {
@@ -25,6 +31,20 @@ pub fn python(schema: &Value) -> String {
     for decl in &model.decls {
         out.push_str("\n\n");
         decl_py(&mut out, decl);
+        if let Decl::Record { name, fields, .. } = decl
+            && crate::WITH_OPTIONS.contains(&name.as_str())
+        {
+            out.push_str("\n\n");
+            decl_py(
+                &mut out,
+                &Decl::Record {
+                    name: format!("{name}Options"),
+                    doc: Some(format!("The optional fields of a ``{name}``.")),
+                    fields: fields.iter().filter(|f| !f.required).cloned().collect(),
+                    open: false,
+                },
+            );
+        }
     }
     runners_py(&mut out, &model);
     out
@@ -301,6 +321,23 @@ mod tests {
         );
         assert!(py.contains("TriggerRule: TypeAlias = Literal[\n    \"all_success\",\n"));
         assert!(py.contains("    type: Literal[\"k8s\"]\n"));
+    }
+
+    #[test]
+    fn dags_and_tasks_have_their_optional_fields_as_options() {
+        let py = python(&standard_schema());
+        let options = py
+            .split("class TaskOptions(TypedDict):\n")
+            .nth(1)
+            .expect(&py);
+        let options = options.split("\n\n\n").next().unwrap();
+        assert!(
+            options.contains("    retries: NotRequired[int | None]\n"),
+            "{options}"
+        );
+        assert!(!options.contains("    id:"), "{options}");
+        assert!(!options.contains("    run:"), "{options}");
+        assert!(py.contains("class DagOptions(TypedDict):\n"));
     }
 
     #[test]

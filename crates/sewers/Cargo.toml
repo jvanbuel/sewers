@@ -13,6 +13,7 @@ axum = { workspace = true, optional = true }
 chrono.workspace = true
 clap.workspace = true
 getrandom = "0.3"
+serde_json.workspace = true
 sewers-api = { path = "../sewers-api", optional = true }
 sewers-core = { path = "../sewers-core" }
 sewers-logs = { path = "../sewers-logs" }
@@ -42,7 +43,6 @@ api = ["dep:sewers-api", "dep:axum", "tokio/net"]
 ui = ["api", "sewers-api/ui"]
 
 [dev-dependencies]
-serde_json.workspace = true
 sqlx.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt", "macros"] }

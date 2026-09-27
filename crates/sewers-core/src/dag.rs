@@ -39,9 +39,10 @@ fn is_one(n: &u32) -> bool {
     *n == 1
 }
 
-/// A workflow definition as written in YAML.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// A workflow definition: a DAG of tasks, and when it runs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(rename = "Dag")]
 pub struct DagSpec {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -83,9 +84,11 @@ pub struct DagSpec {
     pub tasks: Vec<TaskSpec>,
 }
 
-/// A DAG's `schedule` as written.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A DAG's `schedule`: a cron expression, `partitions`, or the assets
+/// whose new materializations trigger a run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
+#[schemars(rename = "Schedule")]
 pub enum ScheduleSpec {
     /// A cron expression, or `partitions`.
     Expr(String),
@@ -94,7 +97,7 @@ pub enum ScheduleSpec {
 }
 
 /// `schedule: { assets: [...], mapping: identity | window }`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AssetSchedule {
     /// The input assets; a run needs all of them.
@@ -104,7 +107,9 @@ pub struct AssetSchedule {
 }
 
 /// Which input partitions a partition of an asset-triggered DAG needs.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Mapping {
     /// The same partition of every input (same partitions definition).
@@ -136,7 +141,8 @@ impl From<&str> for ScheduleSpec {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+/// Settings every task of the DAG gets unless it sets its own.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TaskDefaults {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -153,8 +159,10 @@ pub struct TaskDefaults {
     pub pool: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// A task: what it runs, what it waits for, and how it is retried.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(rename = "Task")]
 pub struct TaskSpec {
     pub id: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -200,6 +208,18 @@ pub struct RunSpec {
     pub kind: String,
     #[serde(flatten)]
     pub config: RunConfig,
+}
+
+/// Replaced, in [`crate::schema::dag_schema`], by one of the registered
+/// runners' settings.
+impl schemars::JsonSchema for RunSpec {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "Run".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({ "type": "object" })
+    }
 }
 
 impl RunSpec {

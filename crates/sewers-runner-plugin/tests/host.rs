@@ -134,6 +134,23 @@ fn plugins_are_found_by_name_and_describe_themselves() {
 }
 
 #[test]
+fn a_plugin_may_describe_its_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    // The echo plugin doesn't: its tasks take any settings.
+    assert_eq!(echo(dir.path()).config_schema(), None);
+    let path = write_plugin(
+        dir.path(),
+        "sewers-runner-typed",
+        r#"#!/bin/sh
+echo '{"protocol":2,"schema":{"type":"object","properties":{"image":{"type":"string"}},"required":["image"]}}'
+"#,
+    );
+    let typed = unbusy(|| PluginRunner::load("typed", &path)).unwrap();
+    let schema = typed.config_schema().unwrap();
+    assert_eq!(schema["required"], serde_json::json!(["image"]));
+}
+
+#[test]
 fn prepare_normalises_or_refuses_configs() {
     let dir = tempfile::tempdir().unwrap();
     let plugin = echo(dir.path());

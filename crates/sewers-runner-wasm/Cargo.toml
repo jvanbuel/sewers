@@ -8,6 +8,8 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+schemars.workspace = true
+serde_json.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 sewers-core = { path = "../sewers-core" }

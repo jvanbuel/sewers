@@ -46,6 +46,12 @@ Called once when sewers starts; a plugin that fails it, or speaks another
 protocol, stops sewers from starting (so a broken install shows at once).
 `reattach` is explained below.
 
+A plugin may also give `"schema"`: a JSON Schema of a task's settings (the
+`run:` block without `type`). `sewers schema` includes it in the DAG schema,
+so editors and the SDKs know the settings; without one, any settings are
+accepted until `prepare` checks them. The Kubernetes and Docker plugins
+derive theirs from their Rust types (`sewers_runner_k8s::config_schema`).
+
 ### `prepare`
 
 Validates and normalises one task's settings, when its DAG is loaded

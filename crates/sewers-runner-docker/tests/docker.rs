@@ -155,6 +155,24 @@ fn failure(outcome: TaskOutcome) -> sewers_core::Failure {
     }
 }
 
+/// Needs no daemon: `describe` doesn't call docker.
+#[test]
+fn it_describes_the_container_settings() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_sewers-runner-docker"))
+        .arg("describe")
+        .output()
+        .unwrap();
+    let d: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let schema = &d["schema"];
+    assert_eq!(schema, &sewers_runner_docker::config_schema());
+    assert_eq!(schema["required"], serde_json::json!(["image"]));
+    assert_eq!(
+        schema["properties"]["pull"]["enum"],
+        serde_json::json!(["always", "missing", "never"])
+    );
+    assert!(schema["properties"]["volumes"]["description"].is_string());
+}
+
 #[test]
 fn prepare_checks_the_container_settings() {
     let Some(d) = Docker::new("prepare", None) else {

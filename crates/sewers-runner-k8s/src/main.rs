@@ -40,53 +40,13 @@ use std::io::Write;
 use std::process::{Command, Output, Stdio};
 
 use chrono::{DateTime, FixedOffset, Utc};
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sewers_core::FailureKind;
+use sewers_runner_k8s::{Config, config_schema};
 use sewers_runner_plugin::protocol::{
     Attempt, AttemptStatus, Describe, LogChunk, LogsRequest, LogsResponse, PrepareRequest,
     PrepareResponse, StatusRequest, StatusResponse, SubmitResult, answer, request,
 };
-
-/// A task's settings (its `run:` block without `type`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Config {
-    image: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    command: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    args: Vec<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    env: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    namespace: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    context: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    service_account: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    image_pull_policy: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    resources: Option<Resources>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    node_selector: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    labels: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    ttl_secs: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pull_timeout_secs: Option<u64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Resources {
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    requests: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    limits: BTreeMap<String, String>,
-}
 
 const DEFAULT_TTL_SECS: u64 = 3600;
 const DEFAULT_PULL_TIMEOUT_SECS: u64 = 300;
@@ -108,6 +68,7 @@ fn main() {
     match call.as_str() {
         "describe" => answer(&Describe {
             protocol: 2,
+            schema: Some(config_schema()),
             reattach: true,
             poll_ms: std::env::var("SEWERS_K8S_POLL_MS")
                 .ok()

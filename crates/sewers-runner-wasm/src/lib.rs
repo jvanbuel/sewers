@@ -43,7 +43,7 @@ use wasmtime_wasi::cli::OutputFile;
 use wasmtime_wasi::p1::{self, WasiP1Ctx};
 use wasmtime_wasi::{DirPerms, FilePerms, I32Exit, WasiCtxBuilder};
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WasmConfig {
     /// Path to a `.wasm` binary or `.wat` text module.
@@ -63,7 +63,7 @@ pub struct WasmConfig {
     pub preopens: Vec<Preopen>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Preopen {
     pub host: PathBuf,
@@ -269,6 +269,10 @@ impl TaskRunner for WasmRunner {
         "wasm"
     }
 
+    fn config_schema(&self) -> Option<serde_json::Value> {
+        Some(sewers_core::schema::config_schema_of::<WasmConfig>())
+    }
+
     fn prepare(&self, config: &mut RunConfig, base_dir: &Path) -> Result<(), ConfigError> {
         let mut spec: WasmConfig = parse_config(config)?;
         resolve_path(&mut spec.module, base_dir);
@@ -391,6 +395,16 @@ mod tests {
 
     fn cfg(yaml: &str) -> RunConfig {
         serde_yaml_ng::from_str(yaml).unwrap()
+    }
+
+    #[test]
+    fn describes_its_settings() {
+        let s = WasmRunner::new().unwrap().config_schema().unwrap();
+        assert_eq!(s["required"], serde_json::json!(["module"]));
+        assert_eq!(s["additionalProperties"], false);
+        let preopen = &s["properties"]["preopens"]["items"];
+        assert_eq!(preopen["required"], serde_json::json!(["host", "guest"]));
+        assert!(!s.to_string().contains("$ref"), "{s}");
     }
 
     #[test]

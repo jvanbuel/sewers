@@ -20,6 +20,7 @@ mod memory;
 pub mod ops;
 pub mod partition;
 pub mod runner;
+pub mod schema;
 mod signal;
 pub mod state;
 pub mod store;

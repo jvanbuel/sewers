@@ -66,6 +66,11 @@ pub struct Describe {
     /// How often to poll, in milliseconds (version 2; default 2000).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub poll_ms: Option<u64>,
+    /// A JSON Schema of a task's settings (its `run:` block without
+    /// `type`), for `sewers schema` and the SDKs. Optional: without one,
+    /// the SDKs accept any settings and only `prepare` checks them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -290,5 +295,6 @@ mod tests {
         );
         let d: Describe = serde_json::from_str(r#"{"protocol":1}"#).unwrap();
         assert!(!d.reattach);
+        assert_eq!(d.schema, None);
     }
 }

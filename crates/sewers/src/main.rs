@@ -64,6 +64,10 @@ enum Command {
     Validate { dag: PathBuf },
     /// Print a DAG as Graphviz DOT.
     Graph { dag: PathBuf },
+    /// Print the JSON Schema of a DAG file for the runners available here
+    /// (built in, and plugins found in `--plugin-dir`): the spec the SDKs
+    /// are generated from, and what editors can check DAG files against.
+    Schema,
     /// Create a new run of a DAG and execute it to completion.
     Run {
         dag: PathBuf,
@@ -395,6 +399,11 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             print!("{}", Dag::from_yaml_file(dag, &runners)?.to_dot());
             Ok(ExitCode::SUCCESS)
         }
+        Command::Schema => {
+            let schema = sewers::schema::dag_schema(&runners);
+            println!("{}", serde_json::to_string_pretty(&schema)?);
+            Ok(ExitCode::SUCCESS)
+        }
         _ => {
             let db = cli.db.to_string_lossy().into_owned();
             if matches!(cli.command, Command::Api { .. }) && !is_postgres_url(&db) {
@@ -440,7 +449,9 @@ async fn with_store<S: MetadataStore>(
         sched = sched.with_log_store(logs.clone());
     }
     match &cli.command {
-        Command::Validate { .. } | Command::Graph { .. } => unreachable!("handled without a store"),
+        Command::Validate { .. } | Command::Graph { .. } | Command::Schema => {
+            unreachable!("handled without a store")
+        }
         Command::Run { dag, partition } => {
             let dag = Dag::from_yaml_file(dag, sched.runners())?;
             let run_id = match partition {

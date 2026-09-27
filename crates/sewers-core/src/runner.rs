@@ -191,6 +191,13 @@ pub trait TaskRunner: Send + Sync + 'static {
     /// The `type:` value this runner handles, e.g. `"process"`.
     fn kind(&self) -> &str;
 
+    /// The JSON Schema of this runner's settings (the `run:` block without
+    /// `type`), self-contained: see [`crate::schema::config_schema_of`].
+    /// `None`: any settings (the SDKs can't type them).
+    fn config_schema(&self) -> Option<serde_json::Value> {
+        None
+    }
+
     /// Whether this runner's attempts run somewhere else and outlive the
     /// scheduler that started them. For such a runner, [`TaskRunner::run`]
     /// must *attach* to an attempt already running under the context's
@@ -244,6 +251,12 @@ pub struct EmptyRunner;
 impl TaskRunner for EmptyRunner {
     fn kind(&self) -> &str {
         "empty"
+    }
+
+    fn config_schema(&self) -> Option<serde_json::Value> {
+        Some(
+            serde_json::json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+        )
     }
 
     fn prepare(&self, config: &mut RunConfig, _: &Path) -> Result<(), ConfigError> {

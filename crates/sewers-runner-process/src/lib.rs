@@ -22,7 +22,7 @@ use sewers_core::{
 };
 use tokio::process::Command;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProcessConfig {
     /// Program followed by its arguments. Not interpreted by a shell.
@@ -40,6 +40,10 @@ pub struct ProcessRunner;
 impl TaskRunner for ProcessRunner {
     fn kind(&self) -> &str {
         "process"
+    }
+
+    fn config_schema(&self) -> Option<serde_json::Value> {
+        Some(sewers_core::schema::config_schema_of::<ProcessConfig>())
     }
 
     fn prepare(&self, config: &mut RunConfig, base_dir: &Path) -> Result<(), ConfigError> {
@@ -176,6 +180,15 @@ mod tests {
 
     fn cfg(yaml: &str) -> RunConfig {
         serde_yaml_ng::from_str(yaml).unwrap()
+    }
+
+    #[test]
+    fn describes_its_settings() {
+        let s = ProcessRunner.config_schema().unwrap();
+        assert_eq!(s["required"], serde_json::json!(["command"]));
+        assert_eq!(s["additionalProperties"], false);
+        assert!(s["properties"]["command"]["description"].is_string());
+        assert_eq!(s["properties"]["env"]["type"], "object");
     }
 
     #[test]

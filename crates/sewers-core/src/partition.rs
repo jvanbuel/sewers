@@ -36,6 +36,46 @@ pub enum PartitionsDef {
     Static(Vec<String>),
 }
 
+impl schemars::JsonSchema for PartitionsDef {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "Partitions".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let start = serde_json::json!({ "type": "string" });
+        let kind = |key: &str, description: &str, value: serde_json::Value| {
+            serde_json::json!({
+                "type": "object",
+                "description": description,
+                "properties": { key: value },
+                "required": [key],
+                "additionalProperties": false,
+            })
+        };
+        let object = |props: serde_json::Value, required: &[&str]| {
+            serde_json::json!({
+                "type": "object",
+                "properties": props,
+                "required": required,
+                "additionalProperties": false,
+            })
+        };
+        schemars::json_schema!({
+            "description": "How a DAG's runs (and the assets its tasks write) are split into partitions.",
+            "oneOf": [
+                kind("daily", "One partition per UTC day from `start` (a date).",
+                    object(serde_json::json!({ "start": start }), &["start"])),
+                kind("hourly", "One partition per hour from `start` (on the hour).",
+                    object(serde_json::json!({ "start": start }), &["start"])),
+                kind("cron", "Windows between consecutive times of a cron `schedule`, from its first time at or after `start`.",
+                    object(serde_json::json!({ "schedule": start, "start": start }), &["schedule", "start"])),
+                kind("static", "A fixed list of keys.",
+                    serde_json::json!({ "type": "array", "items": { "type": "string" } })),
+            ]
+        })
+    }
+}
+
 /// The serialised form: a map with exactly one key, the kind (YAML
 /// libraries disagree on how to spell enums, but not on maps).
 #[derive(Serialize, Deserialize)]

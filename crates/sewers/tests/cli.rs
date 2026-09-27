@@ -1044,3 +1044,44 @@ elif call == "run":
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("nomad"));
 }
+
+#[cfg(all(unix, feature = "process"))]
+#[test]
+fn schema_describes_dags_for_the_runners_at_hand() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let plugins = dir.path().join("plugins");
+    std::fs::create_dir(&plugins).unwrap();
+    let plugin = plugins.join("sewers-runner-greet");
+    std::fs::write(
+        &plugin,
+        r#"#!/bin/sh
+echo '{"protocol":1,"schema":{"type":"object","properties":{"who":{"type":"string"}},"required":["who"]}}'
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = sewers(dir.path())
+        .env("SEWERS_PLUGIN_DIR", &plugins)
+        .arg("schema")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let schema: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(schema["title"], "Dag");
+    let runs = schema["$defs"]["Run"]["oneOf"].as_array().unwrap();
+    let kinds: Vec<&str> = runs
+        .iter()
+        .map(|r| r["properties"]["type"]["const"].as_str().unwrap())
+        .collect();
+    assert!(kinds.contains(&"process"), "{kinds:?}");
+    let greet = runs
+        .iter()
+        .find(|r| r["properties"]["type"]["const"] == "greet")
+        .unwrap();
+    assert_eq!(greet["required"], serde_json::json!(["type", "who"]));
+}

@@ -34,40 +34,13 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 use chrono::{DateTime, FixedOffset, Utc};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sewers_core::FailureKind;
+use sewers_runner_docker::{Config, config_schema};
 use sewers_runner_plugin::protocol::{
     Attempt, AttemptStatus, Describe, LogChunk, LogsRequest, LogsResponse, PrepareRequest,
     PrepareResponse, StatusRequest, StatusResponse, SubmitResult, answer, request,
 };
-
-/// A task's settings (its `run:` block without `type`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Config {
-    image: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    command: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    args: Vec<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    env: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    cpus: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    memory: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    network: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    volumes: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    workdir: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    user: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pull: Option<String>,
-}
 
 const MANAGED: &str = "sewers.dev/managed-by=sewers";
 const DEFAULT_KEEP_SECS: i64 = 3600;
@@ -77,6 +50,7 @@ fn main() {
     match call.as_str() {
         "describe" => answer(&Describe {
             protocol: 2,
+            schema: Some(config_schema()),
             reattach: true,
             poll_ms: std::env::var("SEWERS_DOCKER_POLL_MS")
                 .ok()

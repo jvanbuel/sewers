@@ -89,6 +89,21 @@ fn failure(outcome: TaskOutcome) -> sewers_core::Failure {
 }
 
 #[test]
+fn it_describes_the_job_settings() {
+    let c = Cluster::new();
+    let schema = c.plugin.config_schema().unwrap();
+    assert_eq!(schema, sewers_runner_k8s::config_schema());
+    assert_eq!(schema["required"], serde_json::json!(["image"]));
+    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(
+        schema["properties"]["image_pull_policy"]["enum"],
+        serde_json::json!(["Always", "IfNotPresent", "Never"])
+    );
+    assert!(schema["properties"]["namespace"]["description"].is_string());
+    assert!(!schema.to_string().contains("$ref"), "{schema}");
+}
+
+#[test]
 fn prepare_checks_the_job_settings() {
     let c = Cluster::new();
     let mut ok: RunConfig =

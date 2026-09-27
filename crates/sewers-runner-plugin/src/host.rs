@@ -50,6 +50,8 @@ pub struct PluginRunner {
     kind: String,
     path: PathBuf,
     reattach: bool,
+    /// The settings' JSON Schema, if the plugin gave one.
+    schema: Option<serde_json::Value>,
     /// Version 2: the plugin submits, the scheduler waits.
     remote: Option<Arc<RemoteRunner<ProcessBackend>>>,
 }
@@ -92,6 +94,7 @@ impl PluginRunner {
             path: path.to_owned(),
             // Version-2 attempts are remote by design.
             reattach: d.reattach || remote.is_some(),
+            schema: d.schema,
             remote,
         })
     }
@@ -304,6 +307,10 @@ impl TaskRunner for PluginRunner {
 
     fn reattaches(&self) -> bool {
         self.reattach
+    }
+
+    fn config_schema(&self) -> Option<serde_json::Value> {
+        self.schema.clone()
     }
 
     fn prepare(&self, config: &mut RunConfig, base_dir: &Path) -> Result<(), ConfigError> {

@@ -54,8 +54,16 @@ jobs:
           load: true
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: full
+          tags: sewers:local-full
+          load: true
+          cache-from: type=gha
       - run: QUICKSTART_NO_BUILD=1 scripts/quickstart-test.sh docker-compose.yml
       - run: QUICKSTART_NO_BUILD=1 scripts/quickstart-test.sh deploy/compose/postgres.yml
+      - run: IMAGE_TEST_NO_BUILD=1 scripts/image-test.sh
 
   # The plugins against the real thing: Docker on the runner, and a
   # Kubernetes cluster (kind) with busybox preloaded so the tests don't wait

@@ -62,6 +62,24 @@ New to orchestrators? [`docs/learn/schedulers.md`](docs/learn/schedulers.md)
 explains the vocabulary, paradigms and trade-offs, with pointers into this
 code.
 
+### The container image
+
+`docker build -t sewers .` builds the default image: `sewers` with the web
+UI, the Kubernetes and Docker plugins (found without `--plugin-dir`), and
+the `kubectl` and `docker` CLIs they drive, on Debian slim. For `type: k8s`
+tasks, run it in the cluster with a service account allowed to manage Jobs
+(`kubectl` uses it), or mount a kubeconfig; for `type: docker` tasks,
+mount the Docker socket and add its group:
+
+```sh
+docker run -v /var/run/docker.sock:/var/run/docker.sock \
+  --group-add "$(stat -c %g /var/run/docker.sock)" sewers serve …
+```
+
+`docker build --target full -t sewers:full .` adds Python 3.12, Node 22 and
+both SDKs, for loading DAG programs (`serve etl.py`, `push etl.ts`) inside
+the container. `scripts/image-test.sh` checks both images.
+
 ## Why not an ECS?
 
 An ECS (specs, bevy_ecs, hecs) optimises cache-friendly iteration over many
@@ -804,10 +822,6 @@ to `run()` for each attempt. A store implementation should pass
 `sewers_core::conformance::run_all` (feature `testing`).
 
 ## Not yet implemented
-
-- The container image doesn't include the plugins and `kubectl` yet; build
-  them with `cargo build -p sewers-runner-k8s -p sewers-runner-docker` and
-  point `--plugin-dir` at them.
 
 - Deleting a DAG: pause it instead (its record and versions stay).
 - Clearing or marking tasks of a run that is still running (only finished

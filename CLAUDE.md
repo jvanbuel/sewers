@@ -19,6 +19,10 @@ cargo test -p sewers --no-default-features
 ./scripts/check-proofs.sh      # Lean proofs + differential tests; needs Lean (see below)
 ```
 
+In this sandbox the disk allowance is small: build with
+`CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0`
+(a full `target/` is then about 4 GB instead of over 20).
+
 The Lean models and proofs are in `verify/` (see
 `docs/design/verification.md`). When changing `sewers_core::environment`
 or `sewers_core::breaker`, change the model the same way, and keep every
@@ -65,6 +69,7 @@ Workspace crates (see `docs/design/crate-split.md`):
 | `crates/sewers-runner-process`, `crates/sewers-runner-wasm` | Runners; each owns its config schema and `prepare()`. |
 | `crates/sewers-runner-plugin` | The plugin protocol (`protocol`, no tokio), and (feature `host`) `PluginRunner`/`discover` and `remote` (the `Backend` trait and `RemoteRunner`, one poll loop per plugin). |
 | `crates/sewers-runner-k8s`, `crates/sewers-runner-docker` | Plugin binaries (protocol 2) running tasks as Kubernetes Jobs via `kubectl`, and as Docker containers via `docker`. Must not depend on tokio or the scheduler. |
+| `crates/sewers-sdkgen` | Generates the SDKs' types (`sdk/python/src/sewers/types.py`, `sdk/typescript/src/types.ts`) and `sdk/schema.json` from the DAG schema (`sewers_core::schema`). Regenerate with `cargo run -p sewers-sdkgen` after changing the DAG types or a runner's settings; a test fails if they differ, and type-checks DAGs with the generated types (mypy, tsc; skipped where missing). |
 | `verify/` | Lean 4 models of the environment merge and the circuit breaker, with proofs; `sewers-model` runs them for the differential tests in `crates/sewers-core/tests/model.rs`. |
 | `crates/sewers` | Facade re-exports, `default_runners()` (the only place runner features are read), and the CLI, which picks `PgStore` for `postgres://` `--db` values (feature `postgres`) and `RedbStore` otherwise. |
 

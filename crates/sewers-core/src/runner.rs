@@ -254,9 +254,12 @@ impl TaskRunner for EmptyRunner {
     }
 
     fn config_schema(&self) -> Option<serde_json::Value> {
-        Some(
-            serde_json::json!({ "type": "object", "properties": {}, "additionalProperties": false }),
-        )
+        Some(serde_json::json!({
+            "description": "Does nothing: for tasks that only join others, and for tests.",
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false,
+        }))
     }
 
     fn prepare(&self, config: &mut RunConfig, _: &Path) -> Result<(), ConfigError> {

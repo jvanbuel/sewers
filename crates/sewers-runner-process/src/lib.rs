@@ -22,13 +22,16 @@ use sewers_core::{
 };
 use tokio::process::Command;
 
+/// Runs a program on the scheduler's host, in its own process group.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProcessConfig {
     /// Program followed by its arguments. Not interpreted by a shell.
     pub command: Vec<String>,
+    /// Environment variables, next to the `SEWERS_*` ones.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// Working directory, relative to the DAG file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<PathBuf>,
 }

@@ -42,34 +42,43 @@ impl schemars::JsonSchema for PartitionsDef {
     }
 
     fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        let start = serde_json::json!({ "type": "string" });
-        let kind = |key: &str, description: &str, value: serde_json::Value| {
+        let string = serde_json::json!({ "type": "string" });
+        // Titles name the variants in generated SDK types.
+        let kind = |key: &str, title: &str, description: &str, value: serde_json::Value| {
             serde_json::json!({
                 "type": "object",
+                "title": title,
                 "description": description,
                 "properties": { key: value },
                 "required": [key],
                 "additionalProperties": false,
             })
         };
-        let object = |props: serde_json::Value, required: &[&str]| {
+        let object = |title: &str, props: serde_json::Value, required: &[&str]| {
             serde_json::json!({
                 "type": "object",
+                "title": title,
                 "properties": props,
                 "required": required,
                 "additionalProperties": false,
             })
         };
+        let start = || {
+            serde_json::json!({
+                "type": "string",
+                "description": "The first partition's start, e.g. `2026-01-01` (UTC).",
+            })
+        };
         schemars::json_schema!({
             "description": "How a DAG's runs (and the assets its tasks write) are split into partitions.",
             "oneOf": [
-                kind("daily", "One partition per UTC day from `start` (a date).",
-                    object(serde_json::json!({ "start": start }), &["start"])),
-                kind("hourly", "One partition per hour from `start` (on the hour).",
-                    object(serde_json::json!({ "start": start }), &["start"])),
-                kind("cron", "Windows between consecutive times of a cron `schedule`, from its first time at or after `start`.",
-                    object(serde_json::json!({ "schedule": start, "start": start }), &["schedule", "start"])),
-                kind("static", "A fixed list of keys.",
+                kind("daily", "DailyPartitions", "One partition per UTC day from `start` (a date).",
+                    object("Daily", serde_json::json!({ "start": start() }), &["start"])),
+                kind("hourly", "HourlyPartitions", "One partition per hour from `start` (on the hour).",
+                    object("Hourly", serde_json::json!({ "start": start() }), &["start"])),
+                kind("cron", "CronPartitions", "Windows between consecutive times of a cron `schedule`, from its first time at or after `start`.",
+                    object("Cron", serde_json::json!({ "schedule": string, "start": start() }), &["schedule", "start"])),
+                kind("static", "StaticPartitions", "A fixed list of keys.",
                     serde_json::json!({ "type": "array", "items": { "type": "string" } })),
             ]
         })

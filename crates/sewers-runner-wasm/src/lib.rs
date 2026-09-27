@@ -43,13 +43,16 @@ use wasmtime_wasi::cli::OutputFile;
 use wasmtime_wasi::p1::{self, WasiP1Ctx};
 use wasmtime_wasi::{DirPerms, FilePerms, I32Exit, WasiCtxBuilder};
 
+/// Runs a WASI module in a sandbox, with bounded fuel and memory.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WasmConfig {
     /// Path to a `.wasm` binary or `.wat` text module.
     pub module: PathBuf,
+    /// Command-line arguments for the guest.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
+    /// Environment variables for the guest, next to the `SEWERS_*` ones.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
     /// Instruction budget; the task traps once it is exhausted.
@@ -66,7 +69,9 @@ pub struct WasmConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Preopen {
+    /// A host directory, relative to the DAG file.
     pub host: PathBuf,
+    /// Where the guest sees it.
     pub guest: String,
     #[serde(default)]
     pub read_only: bool,

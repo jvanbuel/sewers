@@ -1,0 +1,771 @@
+{
+  "$defs": {
+    "AssetSchedule": {
+      "additionalProperties": false,
+      "description": "`schedule: { assets: [...], mapping: identity | window }`.",
+      "properties": {
+        "assets": {
+          "description": "The input assets; a run needs all of them.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "mapping": {
+          "$ref": "#/$defs/Mapping"
+        }
+      },
+      "required": [
+        "assets"
+      ],
+      "type": "object"
+    },
+    "Mapping": {
+      "description": "Which input partitions a partition of an asset-triggered DAG needs.",
+      "oneOf": [
+        {
+          "const": "identity",
+          "description": "The same partition of every input (same partitions definition).",
+          "type": "string"
+        },
+        {
+          "const": "window",
+          "description": "Every input partition whose window lies in this partition's window\n(e.g. hourly inputs of a daily DAG).",
+          "type": "string"
+        }
+      ]
+    },
+    "Partitions": {
+      "description": "How a DAG's runs (and the assets its tasks write) are split into partitions.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "One partition per UTC day from `start` (a date).",
+          "properties": {
+            "daily": {
+              "additionalProperties": false,
+              "properties": {
+                "start": {
+                  "description": "The first partition's start, e.g. `2026-01-01` (UTC).",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "start"
+              ],
+              "title": "Daily",
+              "type": "object"
+            }
+          },
+          "required": [
+            "daily"
+          ],
+          "title": "DailyPartitions",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "One partition per hour from `start` (on the hour).",
+          "properties": {
+            "hourly": {
+              "additionalProperties": false,
+              "properties": {
+                "start": {
+                  "description": "The first partition's start, e.g. `2026-01-01` (UTC).",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "start"
+              ],
+              "title": "Hourly",
+              "type": "object"
+            }
+          },
+          "required": [
+            "hourly"
+          ],
+          "title": "HourlyPartitions",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Windows between consecutive times of a cron `schedule`, from its first time at or after `start`.",
+          "properties": {
+            "cron": {
+              "additionalProperties": false,
+              "properties": {
+                "schedule": {
+                  "type": "string"
+                },
+                "start": {
+                  "description": "The first partition's start, e.g. `2026-01-01` (UTC).",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "schedule",
+                "start"
+              ],
+              "title": "Cron",
+              "type": "object"
+            }
+          },
+          "required": [
+            "cron"
+          ],
+          "title": "CronPartitions",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A fixed list of keys.",
+          "properties": {
+            "static": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "static"
+          ],
+          "title": "StaticPartitions",
+          "type": "object"
+        }
+      ]
+    },
+    "Run": {
+      "description": "How the task runs: a runner `type`, and that runner's settings.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Runs the task in a Docker container, through `docker`.",
+          "properties": {
+            "args": {
+              "description": "Replaces the image's CMD.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "command": {
+              "description": "Replaces the image's entrypoint.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "cpus": {
+              "description": "CPUs the container may use (`--cpus`).",
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "env": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "description": "Environment variables, next to the `SEWERS_*` ones.",
+              "type": "object"
+            },
+            "image": {
+              "description": "The container image.",
+              "type": "string"
+            },
+            "memory": {
+              "description": "Memory limit (`--memory`), e.g. `2g`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "network": {
+              "description": "The Docker network to join.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "pull": {
+              "description": "When to pull the image (default `missing`).",
+              "enum": [
+                "always",
+                "missing",
+                "never"
+              ],
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "docker"
+            },
+            "user": {
+              "description": "The user to run as (`--user`).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "volumes": {
+              "description": "`HOST:CONTAINER[:MODE]`; host paths starting with `.` are relative\nto the DAG file.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "workdir": {
+              "description": "The working directory inside the container.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "image"
+          ],
+          "title": "Docker",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Does nothing: for tasks that only join others, and for tests.",
+          "properties": {
+            "type": {
+              "const": "empty"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "title": "Empty",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Runs the task as a Kubernetes Job, through `kubectl`.",
+          "properties": {
+            "args": {
+              "description": "Replaces the image's CMD.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "command": {
+              "description": "Replaces the image's entrypoint.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "context": {
+              "description": "A kubeconfig context; default: the current one.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "env": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "description": "Environment variables, next to the `SEWERS_*` ones.",
+              "type": "object"
+            },
+            "image": {
+              "description": "The container image.",
+              "type": "string"
+            },
+            "image_pull_policy": {
+              "description": "When to pull the image.",
+              "enum": [
+                "Always",
+                "IfNotPresent",
+                "Never"
+              ],
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "labels": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "description": "Labels for the Job and its pod.",
+              "type": "object"
+            },
+            "namespace": {
+              "description": "The Job's namespace; default: the context's.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "node_selector": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "description": "Labels a node must have to run the pod.",
+              "type": "object"
+            },
+            "pull_timeout_secs": {
+              "description": "How long an image may keep failing to pull before the attempt\nfails as `external`, in seconds (default 300).",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "resources": {
+              "additionalProperties": false,
+              "description": "The container's resource requests and limits.",
+              "properties": {
+                "limits": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object"
+                },
+                "requests": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object"
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "service_account": {
+              "description": "The pod's service account.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "ttl_secs": {
+              "description": "How long a finished Job is kept, in seconds (default 3600).",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "k8s"
+            }
+          },
+          "required": [
+            "type",
+            "image"
+          ],
+          "title": "K8s",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Runs a program on the scheduler's host, in its own process group.",
+          "properties": {
+            "command": {
+              "description": "Program followed by its arguments. Not interpreted by a shell.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "cwd": {
+              "description": "Working directory, relative to the DAG file.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "env": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "description": "Environment variables, next to the `SEWERS_*` ones.",
+              "type": "object"
+            },
+            "type": {
+              "const": "process"
+            }
+          },
+          "required": [
+            "type",
+            "command"
+          ],
+          "title": "Process",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Runs a WASI module in a sandbox, with bounded fuel and memory.",
+          "properties": {
+            "args": {
+              "description": "Command-line arguments for the guest.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "env": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "description": "Environment variables for the guest, next to the `SEWERS_*` ones.",
+              "type": "object"
+            },
+            "fuel": {
+              "description": "Instruction budget; the task traps once it is exhausted.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "max_memory_mb": {
+              "description": "Maximum size of any linear memory, in MiB.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "module": {
+              "description": "Path to a `.wasm` binary or `.wat` text module.",
+              "type": "string"
+            },
+            "preopens": {
+              "description": "Host directories exposed to the guest. Nothing else is reachable.",
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "guest": {
+                    "description": "Where the guest sees it.",
+                    "type": "string"
+                  },
+                  "host": {
+                    "description": "A host directory, relative to the DAG file.",
+                    "type": "string"
+                  },
+                  "read_only": {
+                    "default": false,
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "host",
+                  "guest"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "wasm"
+            }
+          },
+          "required": [
+            "type",
+            "module"
+          ],
+          "title": "Wasm",
+          "type": "object"
+        }
+      ]
+    },
+    "Schedule": {
+      "anyOf": [
+        {
+          "description": "A cron expression, or `partitions`.",
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/AssetSchedule",
+          "description": "Runs when input assets are materialized."
+        }
+      ],
+      "description": "A DAG's `schedule`: a cron expression, `partitions`, or the assets\nwhose new materializations trigger a run."
+    },
+    "Task": {
+      "additionalProperties": false,
+      "description": "A task: what it runs, what it waits for, and how it is retried.",
+      "properties": {
+        "depends_on": {
+          "description": "Tasks that must end first (see `trigger_rule`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "id": {
+          "description": "Unique within the DAG.",
+          "type": "string"
+        },
+        "max_retry_delay_secs": {
+          "description": "Upper bound on a backed-off retry delay (default one day).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "outputs": {
+          "description": "Assets this task writes (keys like `lake/orders`). When it succeeds,\neach is recorded as materialised for the run's partition.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "pool": {
+          "description": "A pool (see `sewers pool`) whose slots limit how many of its tasks\nrun at once, across every run and scheduler.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "priority": {
+          "description": "Overrides the DAG's `priority` for this task.",
+          "format": "int32",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "retries": {
+          "description": "Overrides the DAG's default retries.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "retry_delay_secs": {
+          "description": "Overrides the DAG's default retry delay.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "retry_exponential_backoff": {
+          "description": "Double the retry delay after each failed attempt (up to\n`max_retry_delay_secs`), waiting between half and all of it.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "run": {
+          "$ref": "#/$defs/Run",
+          "description": "How the task runs: a runner `type`, and its settings."
+        },
+        "timeout_secs": {
+          "description": "Seconds an attempt may run before it fails as `timeout`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "trigger_rule": {
+          "$ref": "#/$defs/TriggerRule",
+          "description": "When the task may run given its upstreams' outcomes."
+        }
+      },
+      "required": [
+        "id",
+        "run"
+      ],
+      "type": "object"
+    },
+    "TaskDefaults": {
+      "additionalProperties": false,
+      "description": "Settings every task of the DAG gets unless it sets its own.",
+      "properties": {
+        "max_retry_delay_secs": {
+          "description": "Upper bound on a backed-off retry delay (default one day).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "pool": {
+          "description": "The pool tasks join unless they name their own.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "retries": {
+          "description": "Retries after a failed attempt (default 0).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "retry_delay_secs": {
+          "description": "Seconds to wait before a retry (default 0).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "retry_exponential_backoff": {
+          "description": "Double the retry delay after each failed attempt.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "timeout_secs": {
+          "description": "Seconds an attempt may run before it fails as `timeout`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "TriggerRule": {
+      "description": "When a task may run, given how its upstreams ended.",
+      "oneOf": [
+        {
+          "const": "all_success",
+          "description": "Every upstream succeeded (the default).",
+          "type": "string"
+        },
+        {
+          "const": "all_done",
+          "description": "Every upstream finished, whatever the outcome (e.g. cleanup).",
+          "type": "string"
+        },
+        {
+          "const": "one_success",
+          "description": "At least one upstream succeeded; fires as soon as one does.",
+          "type": "string"
+        },
+        {
+          "const": "one_failed",
+          "description": "At least one upstream failed; fires as soon as one does (e.g. alerting).",
+          "type": "string"
+        },
+        {
+          "const": "none_failed",
+          "description": "Every upstream finished and none failed (skips are fine).",
+          "type": "string"
+        },
+        {
+          "const": "all_failed",
+          "description": "Every upstream failed.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "A workflow definition: a DAG of tasks, and when it runs.",
+  "properties": {
+    "catchup": {
+      "description": "Give every scheduled window or tick a run. With `schedule:\npartitions`, also for windows that closed while no scheduler was\nrunning (back to the first partition). With a cron schedule (on an\nunpartitioned DAG), also for ticks missed while no scheduler ran,\nwhile the DAG was paused, or while it was busy (they queue rather\nthan being skipped), back to the latest tick that has its run.",
+      "type": "boolean"
+    },
+    "defaults": {
+      "$ref": "#/$defs/TaskDefaults",
+      "default": {},
+      "description": "Values inherited by every task that does not override them."
+    },
+    "description": {
+      "description": "Shown in the UI and `sewers status`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "max_active_runs": {
+      "description": "Upper bound on the number of this DAG's runs executing at once;\nfurther runs wait `queued`.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "max_active_tasks": {
+      "default": 16,
+      "description": "Upper bound on the number of tasks of a single run executing at once.",
+      "format": "uint",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "name": {
+      "description": "The DAG's name, unique among the DAGs a scheduler runs.",
+      "type": "string"
+    },
+    "partitions": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Partitions"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Splits the DAG's runs, and the assets its tasks write, into\npartitions; each run is for one of them."
+    },
+    "priority": {
+      "description": "Which tasks get a pool slot first when several wait for one:\nhigher goes first (default 0). Tasks can override it.",
+      "format": "int32",
+      "type": "integer"
+    },
+    "schedule": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Schedule"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "When `sewers serve` creates runs: a cron expression (UTC; 5 fields,\nor 6 with seconds), `partitions` for a run per time partition,\ncreated when its window closes, or `{ assets: [...] }` for a run\nwhen its input assets have new materializations. With static\npartitions, each cron tick creates a run per partition."
+    },
+    "tasks": {
+      "items": {
+        "$ref": "#/$defs/Task"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "name",
+    "tasks"
+  ],
+  "title": "Dag",
+  "type": "object"
+}

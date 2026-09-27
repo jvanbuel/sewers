@@ -44,7 +44,9 @@ fn is_one(n: &u32) -> bool {
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "Dag")]
 pub struct DagSpec {
+    /// The DAG's name, unique among the DAGs a scheduler runs.
     pub name: String,
+    /// Shown in the UI and `sewers status`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// When `sewers serve` creates runs: a cron expression (UTC; 5 fields,
@@ -70,8 +72,9 @@ pub struct DagSpec {
     #[serde(default = "default_max_active_tasks")]
     pub max_active_tasks: usize,
     /// Upper bound on the number of this DAG's runs executing at once;
-    /// further runs wait `queued`. Not serialised at its default, so DAGs
-    /// written before it existed keep their hash.
+    /// further runs wait `queued`.
+    // Not serialised at its default, so DAGs written before it existed
+    // keep their hash.
     #[serde(default = "default_max_active_runs", skip_serializing_if = "is_one")]
     pub max_active_runs: u32,
     /// Which tasks get a pool slot first when several wait for one:
@@ -145,16 +148,22 @@ impl From<&str> for ScheduleSpec {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TaskDefaults {
+    /// Retries after a failed attempt (default 0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retries: Option<u32>,
+    /// Seconds to wait before a retry (default 0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_delay_secs: Option<u64>,
+    /// Seconds an attempt may run before it fails as `timeout`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
+    /// Double the retry delay after each failed attempt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_exponential_backoff: Option<bool>,
+    /// Upper bound on a backed-off retry delay (default one day).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_retry_delay_secs: Option<u64>,
+    /// The pool tasks join unless they name their own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool: Option<String>,
 }
@@ -164,13 +173,18 @@ pub struct TaskDefaults {
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "Task")]
 pub struct TaskSpec {
+    /// Unique within the DAG.
     pub id: String,
+    /// Tasks that must end first (see `trigger_rule`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<String>,
+    /// Overrides the DAG's default retries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retries: Option<u32>,
+    /// Overrides the DAG's default retry delay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_delay_secs: Option<u64>,
+    /// Seconds an attempt may run before it fails as `timeout`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
     /// Double the retry delay after each failed attempt (up to
@@ -194,6 +208,7 @@ pub struct TaskSpec {
     /// Overrides the DAG's `priority` for this task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<i32>,
+    /// How the task runs: a runner `type`, and its settings.
     pub run: RunSpec,
 }
 

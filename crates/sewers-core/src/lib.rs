@@ -35,7 +35,7 @@ pub use breaker::Breaker;
 pub use dag::{
     AssetSchedule, Dag, DagError, DagSpec, Mapping, RunSpec, ScheduleSpec, TaskDefaults, TaskSpec,
 };
-pub use environment::Environment;
+pub use environment::{Environment, NotificationEvent, NotificationFormat, NotificationTarget};
 pub use logs::{AttemptRef, LogError, LogFuture, LogStore, MemoryLogs};
 pub use memory::MemoryStore;
 pub use partition::{Partition, PartitionError, Partitions, PartitionsDef, Window};

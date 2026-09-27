@@ -77,6 +77,7 @@ Workspace crates (see `docs/design/crate-split.md`):
 | `crates/sewers-runner-process`, `crates/sewers-runner-wasm` | Runners; each owns its config schema and `prepare()`. |
 | `crates/sewers-runner-plugin` | The plugin protocol (`protocol`, no tokio), and (feature `host`) `PluginRunner`/`discover` and `remote` (the `Backend` trait and `RemoteRunner`, one poll loop per plugin). |
 | `crates/sewers-runner-k8s`, `crates/sewers-runner-docker` | Plugin binaries (protocol 2) running tasks as Kubernetes Jobs via `kubectl`, and as Docker containers via `docker`. Must not depend on tokio or the scheduler. |
+| `crates/sewers-notify` | `Notifier`: follows the change feed and POSTs webhooks (JSON or Slack) for failed runs and tasks and opened breakers, as the environment file's `notifications` say; `claim_notification` in the store sends each once across schedulers. `serve` runs one (feature `remote`). |
 | `crates/sewers-sdkgen` | Generates the SDKs' types (`sdk/python/src/sewers/types.py`, `sdk/typescript/src/types.ts`) and `sdk/schema.json` from the DAG schema (`sewers_core::schema`). Regenerate with `cargo run -p sewers-sdkgen` after changing the DAG types or a runner's settings; a test fails if they differ, and type-checks DAGs with the generated types (mypy, tsc; skipped where missing). |
 | `verify/` | Lean 4 models of the environment merge and the circuit breaker, with proofs; `sewers-model` runs them for the differential tests in `crates/sewers-core/tests/model.rs`. |
 | `crates/sewers` | Facade re-exports, `default_runners()` (the only place runner features are read), and the CLI, which picks `PgStore` for `postgres://` `--db` values (feature `postgres`) and `RedbStore` otherwise. |
@@ -132,5 +133,10 @@ Tests:
   `crates/sewers-scheduler/tests/daemon.rs`, the API in
   `crates/sewers-api/tests/push.rs`, the CLI in `pushed_dags_are_served`
   and `pushing_to_the_api_deploys_a_dag`.
+- Notifications: `crates/sewers-notify/tests/notify.rs` (a real scheduler
+  and a local webhook server), the conformance suite's
+  `claims_each_notification_once`, the environment file's parsing in
+  `crates/sewers-core/src/environment.rs`, and the CLI's
+  `serve_posts_failed_runs_to_webhooks`.
 - Real processes, Wasm and redb together: `crates/sewers/tests/end_to_end.rs`;
   the CLI binary: `crates/sewers/tests/cli.rs`.

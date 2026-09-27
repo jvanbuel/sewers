@@ -19,6 +19,7 @@ serde_json.workspace = true
 sewers-api = { path = "../sewers-api", optional = true }
 sewers-core = { path = "../sewers-core" }
 sewers-logs = { path = "../sewers-logs" }
+sewers-notify = { path = "../sewers-notify", optional = true }
 sewers-runner-plugin = { path = "../sewers-runner-plugin" }
 sewers-runner-process = { path = "../sewers-runner-process", optional = true }
 sewers-runner-wasm = { path = "../sewers-runner-wasm", optional = true }
@@ -41,8 +42,8 @@ gcp = ["sewers-logs/gcp"]
 azure = ["sewers-logs/azure"]
 # The REST API (`serve --listen`, `sewers api`).
 api = ["dep:sewers-api", "dep:axum", "tokio/net"]
-# `sewers push --api`: pushing DAGs to a remote API (HTTP client).
-remote = ["dep:reqwest"]
+# HTTP clients: `sewers push --api`, and webhooks for notifications.
+remote = ["dep:reqwest", "dep:sewers-notify"]
 # The web UI at `/` of the API (embeds web/build; a placeholder if unbuilt).
 ui = ["api", "sewers-api/ui"]
 

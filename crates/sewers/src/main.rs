@@ -342,16 +342,18 @@ fn main() -> ExitCode {
 }
 
 async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
+    let environment = cli
+        .environment
+        .as_deref()
+        .map(sewers::Environment::from_yaml_file)
+        .transpose()
+        .map_err(anyhow::Error::msg)?;
     let runners = default_runners(DefaultRunnerOptions {
         wasm_cache_dir: cli.wasm_cache.clone(),
         plugin_dirs: cli.plugin_dirs.clone(),
-        environment: cli
-            .environment
-            .as_deref()
-            .map(sewers::Environment::from_yaml_file)
-            .transpose()
-            .map_err(anyhow::Error::msg)?,
+        environment: environment.clone(),
     })?;
+    let environment = environment.unwrap_or_default();
     match &cli.command {
         Command::Validate { dag } => {
             let dag = match sewers::Definition::from_yaml_file(dag, &runners)? {
@@ -459,7 +461,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     let store = sewers::PgStore::connect(&db)
                         .await
                         .with_context(|| format!("cannot open metadata db {}", redact(&db)))?;
-                    return with_store(&cli, store, runners).await;
+                    return with_store(&cli, store, runners, environment).await;
                 }
                 #[cfg(not(feature = "postgres"))]
                 anyhow::bail!(
@@ -467,7 +469,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     redact(&db)
                 );
             }
-            with_store(&cli, open_redb(&cli.db)?, runners).await
+            with_store(&cli, open_redb(&cli.db)?, runners, environment).await
         }
     }
 }
@@ -477,6 +479,7 @@ async fn with_store<S: MetadataStore>(
     cli: &Cli,
     store: S,
     runners: RunnerRegistry,
+    environment: sewers::Environment,
 ) -> anyhow::Result<ExitCode> {
     let log_store = cli
         .log_store
@@ -618,6 +621,7 @@ async fn with_store<S: MetadataStore>(
                 }
                 None => None,
             };
+            let notifier = notify(sched.store().clone(), &environment, stop.wait())?;
             let daemon = Daemon::new(sched, dags)?;
             daemon
                 .run(async {
@@ -627,6 +631,9 @@ async fn with_store<S: MetadataStore>(
                 .await?;
             if let Some(api) = api {
                 api.await??;
+            }
+            if let Some(notifier) = notifier {
+                notifier.await??;
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -997,6 +1004,38 @@ async fn serve_api<S: MetadataStore>(
     _: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
     anyhow::bail!("this sewers was built without the `api` feature")
+}
+
+/// Starts sending the environment's notifications, if it has any.
+#[cfg(feature = "remote")]
+fn notify<S: MetadataStore>(
+    store: S,
+    environment: &sewers::Environment,
+    stop: impl Future<Output = ()> + Send + 'static,
+) -> anyhow::Result<Option<tokio::task::JoinHandle<Result<(), sewers::StoreError>>>> {
+    let notifier = sewers_notify::Notifier::new(store, environment);
+    if notifier.is_empty() {
+        return Ok(None);
+    }
+    tracing::info!(
+        targets = environment.notifications.len(),
+        "sending notifications"
+    );
+    Ok(Some(tokio::spawn(notifier.run(stop))))
+}
+
+#[cfg(not(feature = "remote"))]
+fn notify<S: MetadataStore>(
+    _: S,
+    environment: &sewers::Environment,
+    _: impl Future<Output = ()> + Send + 'static,
+) -> anyhow::Result<Option<tokio::task::JoinHandle<Result<(), sewers::StoreError>>>> {
+    if !environment.notifications.is_empty() {
+        anyhow::bail!(
+            "this sewers was built without the `remote` feature, needed for notifications"
+        );
+    }
+    Ok(None)
 }
 
 /// The directory a DAG file's relative paths are relative to.

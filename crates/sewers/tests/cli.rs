@@ -1196,3 +1196,77 @@ fn pushed_dags_are_served() {
     assert!(status.contains("tick"), "{status}");
     assert!(!status.contains("bad"), "{status}");
 }
+
+/// Accepts HTTP requests on a local port and keeps their bodies.
+#[cfg(all(unix, feature = "process", feature = "remote"))]
+fn webhook_receiver() -> (String, std::sync::mpsc::Receiver<String>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = v.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            if tx.send(String::from_utf8(body).unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+    (format!("http://{addr}"), rx)
+}
+
+#[cfg(all(unix, feature = "process", feature = "remote"))]
+#[test]
+fn serve_posts_failed_runs_to_webhooks() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, bodies) = webhook_receiver();
+    std::fs::write(
+        dir.path().join("env.yaml"),
+        "ui_url: https://sewers.example.com\nnotifications:\n  - { name: ops, url: \"${HOOK}/ops\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("broken.yaml"),
+        "name: broken\nschedule: \"* * * * * *\"\ntasks:\n  - { id: load, run: { type: process, command: [sh, -c, \"echo no warehouse >&2; exit 69\"] } }\n",
+    )
+    .unwrap();
+    let log = std::fs::File::create(dir.path().join("serve.log")).unwrap();
+    let child = sewers(dir.path())
+        .args(["--environment", "env.yaml", "serve", "broken.yaml"])
+        .env("HOOK", &url)
+        .stdout(log)
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let body = bodies.recv_timeout(Duration::from_secs(15));
+    interrupt(&child);
+    child.wait_with_output().unwrap();
+    let body: serde_json::Value = serde_json::from_str(&body.expect("a notification")).unwrap();
+    assert_eq!(body["event"], "run_failed");
+    assert_eq!(body["dag"], "broken");
+    let task = &body["failed_tasks"][0];
+    assert_eq!(task["task_id"], "load");
+    assert_eq!(task["failure"], "external");
+    let run_id = body["run_id"].as_str().unwrap();
+    assert_eq!(
+        body["url"],
+        format!("https://sewers.example.com/runs/{run_id}")
+    );
+}

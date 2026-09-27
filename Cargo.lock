@@ -3169,6 +3169,7 @@ dependencies = [
  "sewers-api",
  "sewers-core",
  "sewers-logs",
+ "sewers-notify",
  "sewers-runner-plugin",
  "sewers-runner-process",
  "sewers-runner-wasm",
@@ -3238,6 +3239,22 @@ dependencies = [
  "tempfile",
  "tokio",
  "url",
+]
+
+[[package]]
+name = "sewers-notify"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sewers-core",
+ "sewers-scheduler",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

@@ -1,0 +1,23 @@
+[package]
+name = "sewers-notify"
+description = "Alerts for sewers: webhooks for failed runs and tasks and opened breakers, from the change feed"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+chrono.workspace = true
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+serde.workspace = true
+serde_json.workspace = true
+sewers-core = { path = "../sewers-core" }
+tokio = { workspace = true, features = ["rt", "time", "sync", "macros"] }
+tracing.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+sewers-scheduler = { path = "../sewers-scheduler" }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net"] }

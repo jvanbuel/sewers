@@ -1,0 +1,368 @@
+//! Pushing DAG definitions, their versions, and going back to one.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode, header};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use sewers_api::{ApiConfig, Auth};
+use sewers_core::runner::{parse_config, resolve_path, to_config};
+use sewers_core::{
+    ConfigError, MemoryStore, MetadataStore, PolicyRule, RunConfig, RunFuture, RunnerRegistry,
+    TaskContext, TaskOutcome, TaskRunner, User,
+};
+use tower::ServiceExt;
+
+const ROOT: &str = "root-token";
+const DAG_ROOT: &str = "/srv/dags";
+
+/// `type: copy`: a runner with a path setting, `file`.
+struct Copy;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CopyConfig {
+    file: PathBuf,
+}
+
+impl TaskRunner for Copy {
+    fn kind(&self) -> &str {
+        "copy"
+    }
+
+    fn prepare(&self, config: &mut RunConfig, base_dir: &Path) -> Result<(), ConfigError> {
+        let mut c: CopyConfig = parse_config(config)?;
+        resolve_path(&mut c.file, base_dir);
+        *config = to_config(&c);
+        Ok(())
+    }
+
+    fn run<'a>(&'a self, _: &'a RunConfig, _: &'a TaskContext) -> RunFuture<'a> {
+        Box::pin(std::future::ready(TaskOutcome::Success))
+    }
+}
+
+fn runners() -> Arc<RunnerRegistry> {
+    let mut r = RunnerRegistry::new();
+    r.register(Copy);
+    Arc::new(r)
+}
+
+fn etl(tasks: Value) -> Value {
+    json!({ "name": "etl", "tasks": tasks })
+}
+
+fn one_task() -> Value {
+    etl(json!([{ "id": "a", "run": { "type": "empty" } }]))
+}
+
+fn two_tasks() -> Value {
+    etl(json!([
+        { "id": "a", "run": { "type": "empty" } },
+        { "id": "b", "depends_on": ["a"], "run": { "type": "empty" } },
+    ]))
+}
+
+struct Api {
+    app: Router,
+    store: MemoryStore,
+}
+
+impl Api {
+    /// Users `alice` (operator), `bob` (viewer) and `carol` (may push
+    /// `team_*`), whose tokens are their names.
+    async fn new() -> Self {
+        Self::with(ApiConfig::new(Auth::Token(ROOT.into())).with_dags(runners(), DAG_ROOT)).await
+    }
+
+    async fn with(config: ApiConfig) -> Self {
+        let store = MemoryStore::new();
+        for name in ["alice", "bob", "carol"] {
+            store
+                .create_user(&User {
+                    name: name.into(),
+                    token_hash: sewers_core::token_hash(name),
+                    created_at: chrono::Utc::now(),
+                })
+                .await
+                .unwrap();
+        }
+        for (ptype, values) in [
+            ("g", vec!["alice", "operator"]),
+            ("g", vec!["bob", "viewer"]),
+            ("g", vec!["carol", "viewer"]),
+            ("p", vec!["carol", "dag/team_*", "push"]),
+        ] {
+            let rule = PolicyRule {
+                ptype: ptype.into(),
+                values: values.into_iter().map(String::from).collect(),
+            };
+            store.add_policy_rule(&rule).await.unwrap();
+        }
+        Self {
+            app: sewers_api::router(store.clone(), config),
+            store,
+        }
+    }
+
+    async fn call(
+        &self,
+        token: &str,
+        method: Method,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"));
+        let body = match body {
+            Some(b) => {
+                req = req.header(header::CONTENT_TYPE, "application/json");
+                Body::from(b.to_string())
+            }
+            None => Body::empty(),
+        };
+        let res = self
+            .app
+            .clone()
+            .oneshot(req.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    async fn push(&self, token: &str, name: &str, dag: Value) -> (StatusCode, Value) {
+        self.call(
+            token,
+            Method::PUT,
+            &format!("/api/v1/dags/{name}"),
+            Some(dag),
+        )
+        .await
+    }
+
+    async fn versions(&self, name: &str) -> Vec<Value> {
+        let (status, body) = self
+            .call(
+                ROOT,
+                Method::GET,
+                &format!("/api/v1/dags/{name}/versions"),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["versions"].as_array().unwrap().clone()
+    }
+}
+
+#[tokio::test]
+async fn pushing_registers_a_dag_and_its_versions() {
+    let api = Api::new().await;
+    let (status, body) = api.push(ROOT, "etl", one_task()).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["changed"], true);
+    assert_eq!(body["dag"]["name"], "etl");
+    let first = body["dag"]["dag_hash"].as_str().unwrap().to_owned();
+    let record = api.store.get_dag("etl").await.unwrap().unwrap();
+    assert_eq!(record.dag_hash, first);
+    assert_eq!(record.registered_by, "admin");
+
+    // The same definition again changes nothing.
+    let (status, body) = api.push(ROOT, "etl", one_task()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["changed"], false);
+    assert_eq!(api.versions("etl").await.len(), 1);
+
+    // A new one becomes current.
+    let (status, body) = api.push(ROOT, "etl", two_tasks()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["changed"], true);
+    assert_eq!(body["dag"]["tasks"].as_array().unwrap().len(), 2);
+    let versions = api.versions("etl").await;
+    assert_eq!(versions.len(), 2);
+    assert_eq!(versions[0]["dag_hash"], body["dag"]["dag_hash"]);
+    assert_eq!(versions[0]["current"], true);
+    assert_eq!(versions[1]["dag_hash"], first.as_str());
+    assert_eq!(versions[1]["current"], false);
+    assert_eq!(versions[1]["registered_by"], "admin");
+    assert_eq!(versions[1]["task_count"], 1);
+}
+
+#[tokio::test]
+async fn pushed_dags_are_checked_like_files() {
+    let api = Api::new().await;
+    for (name, dag, needle) in [
+        ("other", one_task(), "`etl`"),
+        ("etl", json!({ "name": "etl", "taks": [] }), "taks"),
+        (
+            "etl",
+            etl(json!([{ "id": "a", "run": { "type": "nope" } }])),
+            "nope",
+        ),
+        (
+            "etl",
+            etl(json!([{ "id": "a", "run": { "type": "copy", "fiel": "x" } }])),
+            "fiel",
+        ),
+        (
+            "etl",
+            etl(json!([{ "id": "a", "depends_on": ["a"], "run": { "type": "empty" } }])),
+            "cycle",
+        ),
+    ] {
+        let (status, body) = api.push(ROOT, name, dag.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{dag}: {body}");
+        let detail = body["detail"].as_str().unwrap();
+        assert!(detail.contains(needle), "{dag}: {detail}");
+    }
+    assert!(api.store.list_dags().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn relative_paths_are_resolved_against_the_dag_root() {
+    let api = Api::new().await;
+    let dag = etl(json!([
+        { "id": "rel", "run": { "type": "copy", "file": "data/in.csv" } },
+        { "id": "abs", "run": { "type": "copy", "file": "/data/in.csv" } },
+    ]));
+    let (status, body) = api.push(ROOT, "etl", dag).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let hash = body["dag"]["dag_hash"].as_str().unwrap();
+    let (status, body) = api
+        .call(
+            ROOT,
+            Method::GET,
+            &format!("/api/v1/dags/etl/versions/{hash}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["dag_hash"], hash);
+    let tasks = &body["definition"]["tasks"];
+    assert_eq!(tasks[0]["run"]["file"], format!("{DAG_ROOT}/data/in.csv"));
+    assert_eq!(tasks[1]["run"]["file"], "/data/in.csv");
+}
+
+#[tokio::test]
+async fn an_asset_has_one_producer() {
+    let api = Api::new().await;
+    let writes = |name: &str| json!({ "name": name, "tasks": [{ "id": "t", "outputs": ["lake/x"], "run": { "type": "empty" } }] });
+    let (status, _) = api.push(ROOT, "a", writes("a")).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, body) = api.push(ROOT, "b", writes("b")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["detail"].as_str().unwrap().contains("lake/x"),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn going_back_to_an_earlier_version() {
+    let api = Api::new().await;
+    let (_, v1) = api.push(ROOT, "etl", one_task()).await;
+    let v1 = v1["dag"]["dag_hash"].as_str().unwrap().to_owned();
+    api.push(ROOT, "etl", two_tasks()).await;
+
+    let (status, body) = api
+        .call(
+            ROOT,
+            Method::POST,
+            &format!("/api/v1/dags/etl/versions/{v1}/activate"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["changed"], true);
+    assert_eq!(body["dag"]["dag_hash"], v1.as_str());
+    assert_eq!(
+        api.store.get_dag("etl").await.unwrap().unwrap().dag_hash,
+        v1
+    );
+    let versions = api.versions("etl").await;
+    assert_eq!(versions.len(), 3);
+    assert_eq!(versions[0]["dag_hash"], v1.as_str());
+
+    // Only this DAG's versions.
+    api.push(
+        ROOT,
+        "other",
+        json!({ "name": "other", "tasks": [{ "id": "o", "run": { "type": "empty" } }] }),
+    )
+    .await;
+    let other = api.store.get_dag("other").await.unwrap().unwrap().dag_hash;
+    for hash in [other.as_str(), "0000"] {
+        for (method, suffix) in [(Method::POST, "/activate"), (Method::GET, "")] {
+            let (status, body) = api
+                .call(
+                    ROOT,
+                    method,
+                    &format!("/api/v1/dags/etl/versions/{hash}{suffix}"),
+                    None,
+                )
+                .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{hash}{suffix}: {body}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn pushing_needs_its_own_permission() {
+    let api = Api::new().await;
+    api.push(ROOT, "etl", one_task()).await;
+    let v1 = api.store.get_dag("etl").await.unwrap().unwrap().dag_hash;
+    // Operators run DAGs; they don't change them.
+    let (status, _) = api.push("alice", "etl", two_tasks()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = api
+        .call(
+            "alice",
+            Method::POST,
+            &format!("/api/v1/dags/etl/versions/{v1}/activate"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // Viewers read versions.
+    let (status, _) = api
+        .call("bob", Method::GET, "/api/v1/dags/etl/versions", None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    // Push can be granted per DAG.
+    let team = json!({ "name": "team_x", "tasks": [{ "id": "t", "run": { "type": "empty" } }] });
+    let (status, body) = api.push("carol", "team_x", team).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(
+        api.store
+            .get_dag("team_x")
+            .await
+            .unwrap()
+            .unwrap()
+            .registered_by,
+        "carol"
+    );
+    assert!(
+        body["dag"]["allowed"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("push"))
+    );
+    let (status, _) = api.push("carol", "etl", two_tasks()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn an_api_without_runners_cannot_check_pushed_dags() {
+    let api = Api::with(ApiConfig::new(Auth::Token(ROOT.into()))).await;
+    let (status, body) = api.push(ROOT, "etl", one_task()).await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{body}");
+}

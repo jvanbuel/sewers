@@ -50,6 +50,17 @@ pub struct ApiConfig {
     /// Where attempt logs are read from; without one the log endpoints
     /// answer 501.
     pub logs: Option<Arc<dyn sewers_core::LogStore>>,
+    /// What pushed DAGs are checked with; without it, pushing answers 501.
+    pub dags: Option<DagChecks>,
+}
+
+/// How the API checks a pushed DAG, as a scheduler loads a file: every
+/// task's settings by its runner, with relative paths resolved against
+/// `base_dir` (where the files they name are on the schedulers' hosts).
+#[derive(Clone)]
+pub struct DagChecks {
+    pub runners: Arc<sewers_core::RunnerRegistry>,
+    pub base_dir: std::path::PathBuf,
 }
 
 impl ApiConfig {
@@ -58,7 +69,22 @@ impl ApiConfig {
             auth,
             secure_cookies: true,
             logs: None,
+            dags: None,
         }
+    }
+
+    /// Accept pushed DAGs, checked with `runners` (relative paths resolved
+    /// against `base_dir`).
+    pub fn with_dags(
+        mut self,
+        runners: Arc<sewers_core::RunnerRegistry>,
+        base_dir: impl Into<std::path::PathBuf>,
+    ) -> Self {
+        self.dags = Some(DagChecks {
+            runners,
+            base_dir: base_dir.into(),
+        });
+        self
     }
 
     pub fn with_logs(mut self, logs: Arc<dyn sewers_core::LogStore>) -> Self {
@@ -120,7 +146,10 @@ fn api_routes() -> (OpenApiRouter<AppState>, OpenApiRouter<AppState>) {
         .routes(routes!(logs::attempt_log))
         .routes(routes!(routes::list_assets))
         .routes(routes!(routes::report_materialization))
-        .routes(routes!(routes::patch_dag))
+        .routes(routes!(routes::patch_dag, routes::push_dag))
+        .routes(routes!(routes::list_dag_versions))
+        .routes(routes!(routes::get_dag_version))
+        .routes(routes!(routes::activate_dag_version))
         .routes(routes!(routes::trigger_run))
         .routes(routes!(routes::create_backfill))
         .routes(routes!(routes::cancel_run))
@@ -178,6 +207,7 @@ pub fn router(store: impl MetadataStore, config: ApiConfig) -> Router {
         store,
         auth: auth.clone(),
         logs: config.logs,
+        dags: config.dags.map(Arc::new),
     };
     let (public, protected) = api_routes();
     let protected = protected.layer(axum::middleware::from_fn_with_state(

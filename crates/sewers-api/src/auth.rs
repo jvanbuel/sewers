@@ -48,6 +48,17 @@ pub enum Principal {
     User(String),
 }
 
+impl Principal {
+    /// Who this is, as recorded (e.g. as who registered a DAG version).
+    pub fn name(&self) -> &str {
+        match self {
+            Principal::Anonymous => "anonymous",
+            Principal::Admin => "admin",
+            Principal::User(name) => name,
+        }
+    }
+}
+
 /// What a request wants to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -67,6 +78,9 @@ pub enum Action {
     Clear,
     /// Set tasks of a finished run to success or failure.
     Mark,
+    /// Register a new definition of a DAG (push one, or go back to an
+    /// earlier one). Only admins have it unless granted.
+    Push,
     /// Manage users and access policies.
     Admin,
 }

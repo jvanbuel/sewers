@@ -1159,3 +1159,40 @@ fn a_broken_dag_program_says_what_it_printed() {
     assert!(err.contains("DAG program"), "{err}");
     assert!(err.contains("no warehouse configured"), "{err}");
 }
+
+#[cfg(all(unix, feature = "process"))]
+#[test]
+fn pushed_dags_are_served() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tick.yaml"),
+        "name: tick\nschedule: \"* * * * * *\"\ntasks:\n  - { id: t, run: { type: process, command: [\"true\"] } }\n",
+    )
+    .unwrap();
+    let out = ok(dir.path(), &["push", "tick.yaml"]);
+    assert!(out.contains("tick: pushed version "), "{out}");
+    let out = ok(dir.path(), &["push", "tick.yaml"]);
+    assert!(out.contains("tick: unchanged"), "{out}");
+
+    // Checked before anything is pushed.
+    std::fs::write(
+        dir.path().join("bad.yaml"),
+        "name: bad\ntasks:\n  - { id: t, run: { type: process, comand: [\"true\"] } }\n",
+    )
+    .unwrap();
+    let out = sewers(dir.path())
+        .args(["push", "tick.yaml", "bad.yaml"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("bad.yaml") && err.contains("comand"), "{err}");
+
+    // `serve` without files serves what was pushed.
+    serve_until(dir.path(), &[], |log| {
+        log.matches("run finished").count() >= 2
+    });
+    let status = ok(dir.path(), &["status"]);
+    assert!(status.contains("tick"), "{status}");
+    assert!(!status.contains("bad"), "{status}");
+}

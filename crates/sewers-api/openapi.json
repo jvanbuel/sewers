@@ -410,6 +410,86 @@
           }
         }
       },
+      "put": {
+        "tags": [
+          "dags"
+        ],
+        "summary": "Push a DAG: make this its current definition, which schedulers serve\nfrom then on (runs already created keep theirs). It is checked as a DAG\nfile is, relative paths resolved against the API's DAG root. `201` for\na new DAG.",
+        "operationId": "push_dag",
+        "parameters": [
+          {
+            "name": "dag",
+            "in": "path",
+            "description": "DAG name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "The DAG, in the format of a DAG file (see `sewers schema`)",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PushedDag"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "A new DAG",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PushedDag"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Not a valid DAG",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "One of its outputs is written by another DAG",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "This API has no runners to check DAGs with",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
       "patch": {
         "tags": [
           "dags"
@@ -751,6 +831,177 @@
             }
           },
           "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/dags/{dag}/versions": {
+      "get": {
+        "tags": [
+          "dags"
+        ],
+        "summary": "A DAG's definitions, newest (the current one) first: one per push that\nchanged it, going back to an earlier one included.",
+        "operationId": "list_dag_versions",
+        "parameters": [
+          {
+            "name": "dag",
+            "in": "path",
+            "description": "DAG name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "At most this many (default 50, at most 500).",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DagVersionList"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/dags/{dag}/versions/{hash}": {
+      "get": {
+        "tags": [
+          "dags"
+        ],
+        "summary": "One definition of a DAG, as stored.",
+        "operationId": "get_dag_version",
+        "parameters": [
+          {
+            "name": "dag",
+            "in": "path",
+            "description": "DAG name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "hash",
+            "in": "path",
+            "description": "The version's `dag_hash`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DagDefinition"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/dags/{dag}/versions/{hash}/activate": {
+      "post": {
+        "tags": [
+          "dags"
+        ],
+        "summary": "Make an earlier definition of a DAG its current one again (a new\nversion, like a push).",
+        "operationId": "activate_dag_version",
+        "parameters": [
+          {
+            "name": "dag",
+            "in": "path",
+            "description": "DAG name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "hash",
+            "in": "path",
+            "description": "The version's `dag_hash`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PushedDag"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "This API's runners can't run it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "One of its outputs is now written by another DAG",
             "content": {
               "application/json": {
                 "schema": {
@@ -2273,6 +2524,23 @@
           }
         }
       },
+      "DagDefinition": {
+        "type": "object",
+        "description": "A definition of a DAG, as stored: relative paths resolved.",
+        "required": [
+          "dag_hash",
+          "definition"
+        ],
+        "properties": {
+          "dag_hash": {
+            "type": "string"
+          },
+          "definition": {
+            "type": "object",
+            "description": "The DAG, in the format of a DAG file (JSON)."
+          }
+        }
+      },
       "DagDetail": {
         "type": "object",
         "description": "A DAG's current definition and settings.",
@@ -2403,7 +2671,7 @@
           "last_seen_at": {
             "type": "string",
             "format": "date-time",
-            "description": "Schedulers re-register the DAGs they serve periodically; a stale\nvalue means no scheduler is serving it."
+            "description": "When it was last registered, whether or not that changed it."
           },
           "latest_run": {
             "oneOf": [
@@ -2435,11 +2703,12 @@
           },
           "registered_at": {
             "type": "string",
-            "format": "date-time"
+            "format": "date-time",
+            "description": "When its current definition became current."
           },
           "registered_by": {
             "type": "string",
-            "description": "Scheduler that registered it last."
+            "description": "Who registered it last: a user (a push), a scheduler (`sewers serve`\nwith DAG files) or a tool."
           },
           "schedule": {
             "type": [
@@ -2451,6 +2720,60 @@
           "task_count": {
             "type": "integer",
             "minimum": 0
+          }
+        }
+      },
+      "DagVersion": {
+        "type": "object",
+        "description": "One definition a DAG had.",
+        "required": [
+          "dag_hash",
+          "registered_at",
+          "registered_by",
+          "current",
+          "task_count"
+        ],
+        "properties": {
+          "current": {
+            "type": "boolean",
+            "description": "Whether it is the DAG's current definition."
+          },
+          "dag_hash": {
+            "type": "string"
+          },
+          "registered_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When it became current."
+          },
+          "registered_by": {
+            "type": "string",
+            "description": "The user, scheduler or tool that registered it."
+          },
+          "schedule": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "task_count": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "DagVersionList": {
+        "type": "object",
+        "description": "A DAG's definitions, newest first.",
+        "required": [
+          "versions"
+        ],
+        "properties": {
+          "versions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DagVersion"
+            }
           }
         }
       },
@@ -3029,6 +3352,23 @@
           "type": {
             "type": "string",
             "description": "Always `about:blank`: the status says what kind of problem it is."
+          }
+        }
+      },
+      "PushedDag": {
+        "type": "object",
+        "description": "After `PUT /dags/{dag}` or going back to an earlier version.",
+        "required": [
+          "changed",
+          "dag"
+        ],
+        "properties": {
+          "changed": {
+            "type": "boolean",
+            "description": "Whether the DAG's current definition changed (false: it already\nwas this one)."
+          },
+          "dag": {
+            "$ref": "#/components/schemas/DagDetail"
           }
         }
       },

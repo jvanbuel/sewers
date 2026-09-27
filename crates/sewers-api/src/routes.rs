@@ -18,10 +18,11 @@ use utoipa::IntoParams;
 
 use crate::auth::{Action, Principal, Resource, SESSION_TTL, SharedAuth};
 use crate::dto::{
-    Asset, AssetDetail, AssetList, Backfill, ClearTask, CommandAccepted, DagDetail, DagList,
-    DagPatch, DagSummary, Graph, Grid, GridCell, GridRun, Health, Login, MarkTask, Materialization,
-    MaterializationList, NewBackfill, NewMaterialization, NewRun, PartitionStatus,
-    PartitionStatusList, Run, RunList, RunState, TaskRun, TaskRunList,
+    Asset, AssetDetail, AssetList, Backfill, ClearTask, CommandAccepted, DagDefinition, DagDetail,
+    DagList, DagPatch, DagSummary, DagVersion, DagVersionList, Graph, Grid, GridCell, GridRun,
+    Health, Login, MarkTask, Materialization, MaterializationList, NewBackfill, NewMaterialization,
+    NewRun, PartitionStatus, PartitionStatusList, PushedDag, Run, RunList, RunState, TaskRun,
+    TaskRunList,
 };
 use crate::error::{ApiError, ApiResult, Problem};
 use crate::store::DynStore;
@@ -32,6 +33,7 @@ pub(crate) struct AppState {
     pub store: Arc<dyn DynStore>,
     pub auth: SharedAuth,
     pub logs: Option<Arc<dyn sewers_core::LogStore>>,
+    pub dags: Option<Arc<crate::DagChecks>>,
 }
 
 impl AppState {
@@ -67,6 +69,33 @@ impl AppState {
             .ok_or_else(|| ApiError::not_found(format!("DAG `{name}` is not registered")))?;
         let dag = self.snapshot(&record.dag_hash).await?;
         Ok((record, dag))
+    }
+
+    /// Makes `spec` its DAG's current definition, registered by
+    /// `principal`: `201` if the DAG is new, and whether it changed.
+    async fn register(
+        &self,
+        principal: &Principal,
+        spec: &sewers_core::DagSpec,
+    ) -> ApiResult<(StatusCode, bool)> {
+        let before = self.store.get_dag(&spec.name).await?;
+        let after = self.store.register_dag(spec, principal.name()).await?;
+        let status = match before {
+            None => StatusCode::CREATED,
+            Some(_) => StatusCode::OK,
+        };
+        let changed = before.is_none_or(|b| b.dag_hash != after.dag_hash);
+        Ok((status, changed))
+    }
+
+    /// The definition `hash` of DAG `name`.
+    async fn version(&self, name: &str, hash: &str) -> ApiResult<sewers_core::DagSpec> {
+        let missing = || ApiError::not_found(format!("DAG `{name}` has no version {hash}"));
+        let spec = self.store.dag_snapshot(hash).await?.ok_or_else(missing)?;
+        if spec.name != name {
+            return Err(missing());
+        }
+        Ok(spec)
     }
 
     async fn snapshot(&self, hash: &str) -> ApiResult<Dag> {
@@ -583,6 +612,150 @@ pub(crate) async fn patch_dag(
     let (record, dag) = state.dag(&name).await?;
     let allowed = state.allowed_on_dag(&principal, &name);
     Ok(Json(DagDetail::new(record, &dag, allowed)))
+}
+
+/// Push a DAG: make this its current definition, which schedulers serve
+/// from then on (runs already created keep theirs). It is checked as a DAG
+/// file is, relative paths resolved against the API's DAG root. `201` for
+/// a new DAG.
+#[utoipa::path(put, path = "/api/v1/dags/{dag}", tag = "dags",
+    params(("dag" = String, Path, description = "DAG name")),
+    request_body(content = Object, description = "The DAG, in the format of a DAG file (see `sewers schema`)"),
+    responses(
+        (status = OK, body = PushedDag),
+        (status = CREATED, body = PushedDag, description = "A new DAG"),
+        (status = BAD_REQUEST, body = Problem, description = "Not a valid DAG"),
+        (status = CONFLICT, body = Problem, description = "One of its outputs is written by another DAG"),
+        (status = NOT_IMPLEMENTED, body = Problem, description = "This API has no runners to check DAGs with"),
+    ))]
+pub(crate) async fn push_dag(
+    State(state): State<AppState>,
+    principal: axum::Extension<Principal>,
+    Path(name): Path<String>,
+    Json(body): Json<serde_json::Value>,
+) -> ApiResult<(StatusCode, Json<PushedDag>)> {
+    state.authorize(&principal, Action::Push, Resource::Dag(name.clone()))?;
+    let Some(checks) = &state.dags else {
+        return Err(ApiError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "this API can't check DAGs: push through a `sewers serve --listen` or `sewers api` with the schedulers' runners",
+        ));
+    };
+    let mut spec: sewers_core::DagSpec = serde_json::from_value(body)
+        .map_err(|e| ApiError::bad_request(format!("invalid DAG: {e}")))?;
+    if spec.name != name {
+        return Err(ApiError::bad_request(format!(
+            "the DAG is named `{}`, not `{name}`",
+            spec.name
+        )));
+    }
+    checks
+        .runners
+        .prepare(&mut spec, &checks.base_dir)
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    Dag::from_spec(spec.clone()).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let (status, changed) = state.register(&principal, &spec).await?;
+    let (record, dag) = state.dag(&name).await?;
+    let allowed = state.allowed_on_dag(&principal, &name);
+    Ok((
+        status,
+        Json(PushedDag {
+            changed,
+            dag: DagDetail::new(record, &dag, allowed),
+        }),
+    ))
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+pub(crate) struct VersionsQuery {
+    /// At most this many (default 50, at most 500).
+    limit: Option<usize>,
+}
+
+/// A DAG's definitions, newest (the current one) first: one per push that
+/// changed it, going back to an earlier one included.
+#[utoipa::path(get, path = "/api/v1/dags/{dag}/versions", tag = "dags",
+    params(("dag" = String, Path, description = "DAG name"), VersionsQuery),
+    responses((status = OK, body = DagVersionList), (status = NOT_FOUND, body = Problem)))]
+pub(crate) async fn list_dag_versions(
+    State(state): State<AppState>,
+    principal: axum::Extension<Principal>,
+    Path(name): Path<String>,
+    Query(query): Query<VersionsQuery>,
+) -> ApiResult<Json<DagVersionList>> {
+    state.authorize(&principal, Action::Read, Resource::Dag(name.clone()))?;
+    let (record, _) = state.dag(&name).await?;
+    let limit = query.limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
+    let mut versions = Vec::new();
+    for v in state.store.dag_versions(&name, limit).await? {
+        let dag = state.snapshot(&v.dag_hash).await?;
+        versions.push(DagVersion {
+            current: v.dag_hash == record.dag_hash,
+            task_count: dag.len(),
+            schedule: dag.spec().schedule.as_ref().map(ToString::to_string),
+            dag_hash: v.dag_hash,
+            registered_at: v.registered_at,
+            registered_by: v.registered_by,
+        });
+    }
+    Ok(Json(DagVersionList { versions }))
+}
+
+/// One definition of a DAG, as stored.
+#[utoipa::path(get, path = "/api/v1/dags/{dag}/versions/{hash}", tag = "dags",
+    params(
+        ("dag" = String, Path, description = "DAG name"),
+        ("hash" = String, Path, description = "The version's `dag_hash`"),
+    ),
+    responses((status = OK, body = DagDefinition), (status = NOT_FOUND, body = Problem)))]
+pub(crate) async fn get_dag_version(
+    State(state): State<AppState>,
+    principal: axum::Extension<Principal>,
+    Path((name, hash)): Path<(String, String)>,
+) -> ApiResult<Json<DagDefinition>> {
+    state.authorize(&principal, Action::Read, Resource::Dag(name.clone()))?;
+    let spec = state.version(&name, &hash).await?;
+    let definition = serde_json::to_value(&spec)
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(DagDefinition {
+        dag_hash: hash,
+        definition,
+    }))
+}
+
+/// Make an earlier definition of a DAG its current one again (a new
+/// version, like a push).
+#[utoipa::path(post, path = "/api/v1/dags/{dag}/versions/{hash}/activate", tag = "dags",
+    params(
+        ("dag" = String, Path, description = "DAG name"),
+        ("hash" = String, Path, description = "The version's `dag_hash`"),
+    ),
+    responses(
+        (status = OK, body = PushedDag),
+        (status = BAD_REQUEST, body = Problem, description = "This API's runners can't run it"),
+        (status = NOT_FOUND, body = Problem),
+        (status = CONFLICT, body = Problem, description = "One of its outputs is now written by another DAG"),
+    ))]
+pub(crate) async fn activate_dag_version(
+    State(state): State<AppState>,
+    principal: axum::Extension<Principal>,
+    Path((name, hash)): Path<(String, String)>,
+) -> ApiResult<Json<PushedDag>> {
+    state.authorize(&principal, Action::Push, Resource::Dag(name.clone()))?;
+    let spec = state.version(&name, &hash).await?;
+    if let Some(checks) = &state.dags {
+        checks
+            .runners
+            .check(&spec)
+            .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    }
+    let (_, changed) = state.register(&principal, &spec).await?;
+    let (record, dag) = state.dag(&name).await?;
+    let allowed = state.allowed_on_dag(&principal, &name);
+    Ok(Json(PushedDag {
+        changed,
+        dag: DagDetail::new(record, &dag, allowed),
+    }))
 }
 
 /// Queue a run of a DAG's current definition, for a scheduler to start.

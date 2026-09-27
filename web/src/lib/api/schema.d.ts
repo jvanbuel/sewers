@@ -126,7 +126,13 @@ export interface paths {
         };
         /** A DAG's current definition and settings. */
         get: operations["get_dag"];
-        put?: never;
+        /**
+         * Push a DAG: make this its current definition, which schedulers serve
+         *     from then on (runs already created keep theirs). It is checked as a DAG
+         *     file is, relative paths resolved against the API's DAG root. `201` for
+         *     a new DAG.
+         */
+        put: operations["push_dag"];
         post?: never;
         delete?: never;
         options?: never;
@@ -204,6 +210,63 @@ export interface paths {
         put?: never;
         /** Queue a run of a DAG's current definition, for a scheduler to start. */
         post: operations["trigger_run"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/dags/{dag}/versions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * A DAG's definitions, newest (the current one) first: one per push that
+         *     changed it, going back to an earlier one included.
+         */
+        get: operations["list_dag_versions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/dags/{dag}/versions/{hash}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** One definition of a DAG, as stored. */
+        get: operations["get_dag_version"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/dags/{dag}/versions/{hash}/activate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Make an earlier definition of a DAG its current one again (a new
+         *     version, like a push).
+         */
+        post: operations["activate_dag_version"];
         delete?: never;
         options?: never;
         head?: never;
@@ -661,6 +724,12 @@ export interface components {
             name: string;
             token: string;
         };
+        /** @description A definition of a DAG, as stored: relative paths resolved. */
+        DagDefinition: {
+            dag_hash: string;
+            /** @description The DAG, in the format of a DAG file (JSON). */
+            definition: Record<string, never>;
+        };
         /** @description A DAG's current definition and settings. */
         DagDetail: {
             /**
@@ -700,8 +769,7 @@ export interface components {
             description?: string | null;
             /**
              * Format: date-time
-             * @description Schedulers re-register the DAGs they serve periodically; a stale
-             *     value means no scheduler is serving it.
+             * @description When it was last registered, whether or not that changed it.
              */
             last_seen_at: string;
             latest_run?: components["schemas"]["Run"] | null;
@@ -711,13 +779,38 @@ export interface components {
             /** Format: date-time */
             next_fire?: string | null;
             paused: boolean;
-            /** Format: date-time */
+            /**
+             * Format: date-time
+             * @description When its current definition became current.
+             */
             registered_at: string;
-            /** @description Scheduler that registered it last. */
+            /**
+             * @description Who registered it last: a user (a push), a scheduler (`sewers serve`
+             *     with DAG files) or a tool.
+             */
             registered_by: string;
             /** @description Cron expression (UTC). */
             schedule?: string | null;
             task_count: number;
+        };
+        /** @description One definition a DAG had. */
+        DagVersion: {
+            /** @description Whether it is the DAG's current definition. */
+            current: boolean;
+            dag_hash: string;
+            /**
+             * Format: date-time
+             * @description When it became current.
+             */
+            registered_at: string;
+            /** @description The user, scheduler or tool that registered it. */
+            registered_by: string;
+            schedule?: string | null;
+            task_count: number;
+        };
+        /** @description A DAG's definitions, newest first. */
+        DagVersionList: {
+            versions: components["schemas"]["DagVersion"][];
         };
         /**
          * @description What kind of failure a task's last error was: `user` (the task's own
@@ -917,6 +1010,15 @@ export interface components {
             title: string;
             /** @description Always `about:blank`: the status says what kind of problem it is. */
             type: string;
+        };
+        /** @description After `PUT /dags/{dag}` or going back to an earlier version. */
+        PushedDag: {
+            /**
+             * @description Whether the DAG's current definition changed (false: it already
+             *     was this one).
+             */
+            changed: boolean;
+            dag: components["schemas"]["DagDetail"];
         };
         /** @description A run of a DAG. */
         Run: {
@@ -1310,6 +1412,69 @@ export interface operations {
             };
         };
     };
+    push_dag: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description DAG name */
+                dag: string;
+            };
+            cookie?: never;
+        };
+        /** @description The DAG, in the format of a DAG file (see `sewers schema`) */
+        requestBody: {
+            content: {
+                "application/json": Record<string, never>;
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PushedDag"];
+                };
+            };
+            /** @description A new DAG */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PushedDag"];
+                };
+            };
+            /** @description Not a valid DAG */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description One of its outputs is written by another DAG */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description This API has no runners to check DAGs with */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     patch_dag: {
         parameters: {
             query?: never;
@@ -1533,6 +1698,121 @@ export interface operations {
                 };
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_dag_versions: {
+        parameters: {
+            query?: {
+                /** @description At most this many (default 50, at most 500). */
+                limit?: number | null;
+            };
+            header?: never;
+            path: {
+                /** @description DAG name */
+                dag: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DagVersionList"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_dag_version: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description DAG name */
+                dag: string;
+                /** @description The version's `dag_hash` */
+                hash: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DagDefinition"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    activate_dag_version: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description DAG name */
+                dag: string;
+                /** @description The version's `dag_hash` */
+                hash: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PushedDag"];
+                };
+            };
+            /** @description This API's runners can't run it */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description One of its outputs is now written by another DAG */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

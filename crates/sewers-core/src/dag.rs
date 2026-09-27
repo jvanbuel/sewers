@@ -441,6 +441,14 @@ pub fn is_valid_asset_key(key: &str) -> bool {
     })
 }
 
+impl DagSpec {
+    /// Parses a DAG file's text (YAML or JSON) without checking its tasks'
+    /// settings or resolving their paths (see [`RunnerRegistry::prepare`]).
+    pub fn parse(text: &str) -> Result<Self, DagError> {
+        serde_yaml_ng::from_str(text).map_err(DagError::Yaml)
+    }
+}
+
 impl Dag {
     /// Loads a DAG from a YAML file, or from what a DAG program prints (see
     /// [`crate::source`]). Each task's runner config is validated
@@ -467,7 +475,7 @@ impl Dag {
         base_dir: &Path,
         runners: &RunnerRegistry,
     ) -> Result<Self, DagError> {
-        let mut spec: DagSpec = serde_yaml_ng::from_str(text).map_err(DagError::Yaml)?;
+        let mut spec = DagSpec::parse(text)?;
         runners.prepare(&mut spec, base_dir)?;
         Self::from_spec(spec)
     }

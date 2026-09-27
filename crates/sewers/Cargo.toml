@@ -13,6 +13,8 @@ axum = { workspace = true, optional = true }
 chrono.workspace = true
 clap.workspace = true
 getrandom = "0.3"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"], optional = true }
+serde.workspace = true
 serde_json.workspace = true
 sewers-api = { path = "../sewers-api", optional = true }
 sewers-core = { path = "../sewers-core" }
@@ -29,7 +31,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [features]
-default = ["process", "wasm", "postgres", "api", "ui", "aws", "gcp", "azure"]
+default = ["process", "wasm", "postgres", "api", "ui", "aws", "gcp", "azure", "remote"]
 process = ["dep:sewers-runner-process"]
 wasm = ["dep:sewers-runner-wasm"]
 postgres = ["dep:sewers-store-postgres"]
@@ -39,6 +41,8 @@ gcp = ["sewers-logs/gcp"]
 azure = ["sewers-logs/azure"]
 # The REST API (`serve --listen`, `sewers api`).
 api = ["dep:sewers-api", "dep:axum", "tokio/net"]
+# `sewers push --api`: pushing DAGs to a remote API (HTTP client).
+remote = ["dep:reqwest"]
 # The web UI at `/` of the API (embeds web/build; a placeholder if unbuilt).
 ui = ["api", "sewers-api/ui"]
 

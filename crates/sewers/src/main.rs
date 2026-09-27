@@ -101,6 +101,26 @@ enum Command {
         #[command(flatten)]
         api: ApiArgs,
     },
+    /// Make DAG files (or programs) their DAGs' current definitions, which
+    /// every `sewers serve` serves from then on. Each file is checked
+    /// first; if one is invalid, none is pushed.
+    Push {
+        #[arg(required = true)]
+        dags: Vec<PathBuf>,
+        /// Push through the REST API at this URL (e.g. from CI), instead of
+        /// writing to `--db`. Relative paths in the DAGs are then resolved
+        /// on the server, against its `--dag-root`.
+        #[arg(long, env = "SEWERS_API_URL")]
+        api: Option<String>,
+        /// The API token to push with (a user's, with the `push` permission).
+        #[arg(long, env = "SEWERS_API_TOKEN", hide_env_values = true)]
+        token: Option<String>,
+        /// Without `--api`: resolve relative paths in the DAGs against this
+        /// directory, where the schedulers find the files they name
+        /// (default: each file's own directory).
+        #[arg(long)]
+        dag_root: Option<PathBuf>,
+    },
     /// Serve only the REST API, for schedulers running elsewhere. Needs a
     /// PostgreSQL `--db` (a redb file can't be shared between processes;
     /// use `serve --listen` instead).
@@ -203,7 +223,7 @@ enum UserCommand {
 enum PolicyCommand {
     /// Add a rule: `p <subject> <object> <action>` lets a user or role do
     /// an action (`read`, `trigger`, `pause`, `backfill`, `cancel`, `clear`,
-    /// `mark`, `materialize`, `admin` or `*`) to `dag/<name>`,
+    /// `mark`, `materialize`, `push`, `admin` or `*`) to `dag/<name>`,
     /// `asset/<key>` or `all`, where a trailing `*` matches a prefix;
     /// `g <user or role> <role>` grants a role.
     Add {
@@ -244,6 +264,11 @@ struct ApiArgs {
     /// localhost (e.g. behind a proxy that terminates TLS elsewhere).
     #[arg(long)]
     insecure_cookies: bool,
+    /// Where relative paths in DAGs pushed to the API are resolved: the
+    /// directory holding the files they name on the schedulers' hosts
+    /// (default: the current directory).
+    #[arg(long, env = "SEWERS_DAG_ROOT")]
+    dag_root: Option<PathBuf>,
 }
 
 /// Where to listen and how to authenticate, checked before anything starts.
@@ -252,6 +277,7 @@ struct ApiPlan {
     listen: std::net::SocketAddr,
     token: Option<String>,
     secure_cookies: bool,
+    dag_root: PathBuf,
 }
 
 impl ApiArgs {
@@ -279,6 +305,10 @@ impl ApiArgs {
             listen,
             token,
             secure_cookies: !self.insecure_cookies,
+            dag_root: match &self.dag_root {
+                Some(dir) => std::path::absolute(dir)?,
+                None => std::env::current_dir()?,
+            },
         }))
     }
 }
@@ -404,6 +434,16 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             println!("{}", serde_json::to_string_pretty(&schema)?);
             Ok(ExitCode::SUCCESS)
         }
+        Command::Push {
+            dags,
+            api: Some(url),
+            token,
+            ..
+        } => {
+            let files = load_for_push(dags, &runners)?;
+            push_to_api(url, token.as_deref(), files).await?;
+            Ok(ExitCode::SUCCESS)
+        }
         _ => {
             let db = cli.db.to_string_lossy().into_owned();
             if matches!(cli.command, Command::Api { .. }) && !is_postgres_url(&db) {
@@ -449,8 +489,32 @@ async fn with_store<S: MetadataStore>(
         sched = sched.with_log_store(logs.clone());
     }
     match &cli.command {
-        Command::Validate { .. } | Command::Graph { .. } | Command::Schema => {
+        Command::Validate { .. }
+        | Command::Graph { .. }
+        | Command::Schema
+        | Command::Push { api: Some(_), .. } => {
             unreachable!("handled without a store")
+        }
+        Command::Push { dags, dag_root, .. } => {
+            for (path, mut spec) in load_for_push(dags, sched.runners())? {
+                let base = match dag_root {
+                    Some(dir) => std::path::absolute(dir)?,
+                    None => file_dir(&path),
+                };
+                sched.runners().prepare(&mut spec, &base)?;
+                let before = sched.store().get_dag(&spec.name).await?;
+                let after = sched
+                    .store()
+                    .register_dag(&spec, "sewers push")
+                    .await
+                    .with_context(|| format!("{}", path.display()))?;
+                report_push(
+                    &spec.name,
+                    before.map(|b| b.dag_hash).as_deref(),
+                    &after.dag_hash,
+                );
+            }
+            Ok(ExitCode::SUCCESS)
         }
         Command::Run { dag, partition } => {
             let dag = Dag::from_yaml_file(dag, sched.runners())?;
@@ -508,7 +572,14 @@ async fn with_store<S: MetadataStore>(
             let plan = api.plan(Some("127.0.0.1:8080"))?.expect("has a default");
             let stop = Stop::on_signal();
             // Only a shared log store is readable from here.
-            serve_api(sched.store().clone(), log_store, plan, stop.wait()).await?;
+            serve_api(
+                sched.store().clone(),
+                log_store,
+                sched.runners().clone(),
+                plan,
+                stop.wait(),
+            )
+            .await?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Serve { dags: files, api } => {
@@ -536,7 +607,13 @@ async fn with_store<S: MetadataStore>(
                     let logs = log_store.clone().unwrap_or_else(|| {
                         Arc::new(sewers_logs::LocalLogs::new(&cli.logs)) as Arc<dyn LogStore>
                     });
-                    let server = serve_api(sched.store().clone(), Some(logs), plan, stop.wait());
+                    let server = serve_api(
+                        sched.store().clone(),
+                        Some(logs),
+                        sched.runners().clone(),
+                        plan,
+                        stop.wait(),
+                    );
                     Some(tokio::spawn(server))
                 }
                 None => None,
@@ -888,6 +965,7 @@ impl Stop {
 async fn serve_api<S: MetadataStore>(
     store: S,
     logs: Option<Arc<dyn LogStore>>,
+    runners: RunnerRegistry,
     plan: ApiPlan,
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
@@ -895,7 +973,8 @@ async fn serve_api<S: MetadataStore>(
         Some(token) => sewers_api::Auth::Token(token),
         None => sewers_api::Auth::Disabled,
     };
-    let mut config = sewers_api::ApiConfig::new(auth);
+    let mut config =
+        sewers_api::ApiConfig::new(auth).with_dags(Arc::new(runners), plan.dag_root.clone());
     config.secure_cookies = plan.secure_cookies;
     config.logs = logs;
     let listener = tokio::net::TcpListener::bind(plan.listen)
@@ -913,10 +992,113 @@ async fn serve_api<S: MetadataStore>(
 async fn serve_api<S: MetadataStore>(
     _: S,
     _: Option<Arc<dyn LogStore>>,
+    _: RunnerRegistry,
     _: ApiPlan,
     _: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
     anyhow::bail!("this sewers was built without the `api` feature")
+}
+
+/// The directory a DAG file's relative paths are relative to.
+fn file_dir(path: &std::path::Path) -> PathBuf {
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from("."), ToOwned::to_owned);
+    std::path::absolute(&dir).unwrap_or(dir)
+}
+
+/// Reads each DAG file (running DAG programs) and checks it as `validate`
+/// would; returns them as written, relative paths unresolved, for whoever
+/// stores them to resolve.
+fn load_for_push(
+    files: &[PathBuf],
+    runners: &RunnerRegistry,
+) -> anyhow::Result<Vec<(PathBuf, sewers::DagSpec)>> {
+    let mut loaded = Vec::new();
+    for path in files {
+        let check = || -> anyhow::Result<sewers::DagSpec> {
+            let text = sewers::source::read(path)?;
+            let spec = sewers::DagSpec::parse(&text)?;
+            Dag::from_yaml_str(&text, &file_dir(path), runners)?;
+            Ok(spec)
+        };
+        let spec = check().with_context(|| format!("{}", path.display()))?;
+        loaded.push((path.clone(), spec));
+    }
+    Ok(loaded)
+}
+
+fn report_push(name: &str, before: Option<&str>, after: &str) {
+    let short = |h: &str| h.chars().take(12).collect::<String>();
+    match before {
+        Some(b) if b == after => println!("{name}: unchanged"),
+        Some(b) => println!("{name}: pushed version {} (was {})", short(after), short(b)),
+        None => println!("{name}: pushed version {} (new DAG)", short(after)),
+    }
+}
+
+#[cfg(feature = "remote")]
+async fn push_to_api(
+    url: &str,
+    token: Option<&str>,
+    files: Vec<(PathBuf, sewers::DagSpec)>,
+) -> anyhow::Result<()> {
+    #[derive(serde::Deserialize)]
+    struct Pushed {
+        changed: bool,
+        dag: PushedDag,
+    }
+    #[derive(serde::Deserialize)]
+    struct PushedDag {
+        dag_hash: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Problem {
+        detail: String,
+    }
+    let client = reqwest::Client::new();
+    let base = url.trim_end_matches('/');
+    for (path, spec) in files {
+        let mut req = client
+            .put(format!("{base}/api/v1/dags/{}", spec.name))
+            .json(&spec);
+        if let Some(token) = token {
+            req = req.bearer_auth(token);
+        }
+        let res = req
+            .send()
+            .await
+            .with_context(|| format!("cannot reach the API at {base}"))?;
+        let status = res.status();
+        if !status.is_success() {
+            let detail = res
+                .json::<Problem>()
+                .await
+                .map(|p| p.detail)
+                .unwrap_or_default();
+            anyhow::bail!("{}: the API answered {status}: {detail}", path.display());
+        }
+        let pushed: Pushed = res.json().await.context("unexpected answer from the API")?;
+        let hash: String = pushed.dag.dag_hash.chars().take(12).collect();
+        if !pushed.changed {
+            println!("{}: unchanged", spec.name);
+        } else if status == reqwest::StatusCode::CREATED {
+            println!("{}: pushed version {hash} (new DAG)", spec.name);
+        } else {
+            println!("{}: pushed version {hash}", spec.name);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "remote"))]
+async fn push_to_api(
+    _: &str,
+    _: Option<&str>,
+    _: Vec<(PathBuf, sewers::DagSpec)>,
+) -> anyhow::Result<()> {
+    anyhow::bail!("this sewers was built without the `remote` feature (needed for --api)")
 }
 
 /// Ctrl-C, or SIGTERM (what systemd, `docker stop` and Kubernetes send):

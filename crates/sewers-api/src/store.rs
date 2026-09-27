@@ -7,9 +7,9 @@ use std::pin::Pin;
 
 use sewers_core::ops::{Backfill, OpsError, PartitionStatus};
 use sewers_core::{
-    AssetRecord, Change, ChangeCursor, CommandRecord, Dag, DagRecord, DagSpec, Materialization,
-    MaterializationQuery, MetadataStore, PolicyRule, Pool, PoolStatus, RunCommand, RunPage,
-    RunQuery, RunRecord, StoreError, TaskInstance, TaskState, User,
+    AssetRecord, Change, ChangeCursor, CommandRecord, Dag, DagRecord, DagSpec, DagVersion,
+    Materialization, MaterializationQuery, MetadataStore, PolicyRule, Pool, PoolStatus, RunCommand,
+    RunPage, RunQuery, RunRecord, StoreError, TaskInstance, TaskState, User,
 };
 
 pub(crate) type StoreFuture<'a, T> =
@@ -46,6 +46,8 @@ pub(crate) trait DynStore: Send + Sync + 'static {
         by: &'a str,
     ) -> StoreFuture<'a, Materialization>;
     fn set_dag_paused<'a>(&'a self, name: &'a str, paused: bool) -> StoreFuture<'a, DagRecord>;
+    fn register_dag<'a>(&'a self, dag: &'a DagSpec, owner: &'a str) -> StoreFuture<'a, DagRecord>;
+    fn dag_versions<'a>(&'a self, name: &'a str, limit: usize) -> StoreFuture<'a, Vec<DagVersion>>;
     fn push_command<'a>(
         &'a self,
         run_id: &'a str,
@@ -149,6 +151,12 @@ impl<S: MetadataStore> DynStore for S {
         Box::pin(MetadataStore::record_external_materialization(
             self, asset, partition, by,
         ))
+    }
+    fn register_dag<'a>(&'a self, dag: &'a DagSpec, owner: &'a str) -> StoreFuture<'a, DagRecord> {
+        Box::pin(MetadataStore::register_dag(self, dag, owner))
+    }
+    fn dag_versions<'a>(&'a self, name: &'a str, limit: usize) -> StoreFuture<'a, Vec<DagVersion>> {
+        Box::pin(MetadataStore::dag_versions(self, name, limit))
     }
     fn set_dag_paused<'a>(&'a self, name: &'a str, paused: bool) -> StoreFuture<'a, DagRecord> {
         Box::pin(MetadataStore::set_dag_paused(self, name, paused))

@@ -200,11 +200,12 @@ pub struct DagSummary {
     pub paused: bool,
     pub max_active_runs: u32,
     pub task_count: usize,
-    /// Scheduler that registered it last.
+    /// Who registered it last: a user (a push), a scheduler (`sewers serve`
+    /// with DAG files) or a tool.
     pub registered_by: String,
+    /// When its current definition became current.
     pub registered_at: DateTime<Utc>,
-    /// Schedulers re-register the DAGs they serve periodically; a stale
-    /// value means no scheduler is serving it.
+    /// When it was last registered, whether or not that changed it.
     pub last_seen_at: DateTime<Utc>,
     pub next_fire: Option<DateTime<Utc>>,
     pub latest_run: Option<Run>,
@@ -502,6 +503,44 @@ impl From<sewers_core::Materialization> for Materialization {
 #[serde(deny_unknown_fields)]
 pub struct DagPatch {
     pub paused: Option<bool>,
+}
+
+/// After `PUT /dags/{dag}` or going back to an earlier version.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct PushedDag {
+    /// Whether the DAG's current definition changed (false: it already
+    /// was this one).
+    pub changed: bool,
+    pub dag: DagDetail,
+}
+
+/// One definition a DAG had.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct DagVersion {
+    pub dag_hash: String,
+    /// When it became current.
+    pub registered_at: DateTime<Utc>,
+    /// The user, scheduler or tool that registered it.
+    pub registered_by: String,
+    /// Whether it is the DAG's current definition.
+    pub current: bool,
+    pub task_count: usize,
+    pub schedule: Option<String>,
+}
+
+/// A DAG's definitions, newest first.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct DagVersionList {
+    pub versions: Vec<DagVersion>,
+}
+
+/// A definition of a DAG, as stored: relative paths resolved.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct DagDefinition {
+    pub dag_hash: String,
+    /// The DAG, in the format of a DAG file (JSON).
+    #[schema(value_type = Object)]
+    pub definition: serde_json::Value,
 }
 
 /// `POST /dags/{dag}/runs`.

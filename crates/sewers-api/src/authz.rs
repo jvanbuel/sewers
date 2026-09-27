@@ -9,7 +9,7 @@
 //! |---|---|
 //! | `viewer` | read everything |
 //! | `operator` | read, and trigger, pause, backfill, cancel, clear, mark and report materializations, on everything |
-//! | `admin` | anything, including managing users and policies |
+//! | `admin` | anything, including pushing DAGs and managing users and policies |
 //!
 //! Objects are `dag/<name>`, `asset/<key>` and `all` (the whole system,
 //! e.g. for managing users); rules may end in `*` to match a prefix
@@ -68,12 +68,13 @@ impl Action {
             Action::Cancel => "cancel",
             Action::Clear => "clear",
             Action::Mark => "mark",
+            Action::Push => "push",
             Action::Admin => "admin",
         }
     }
 
     /// Every action, for listing what a caller may do.
-    pub const ALL: [Action; 9] = [
+    pub const ALL: [Action; 10] = [
         Action::Read,
         Action::Materialize,
         Action::Pause,
@@ -82,6 +83,7 @@ impl Action {
         Action::Cancel,
         Action::Clear,
         Action::Mark,
+        Action::Push,
         Action::Admin,
     ];
 }

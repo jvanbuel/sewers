@@ -431,3 +431,76 @@ fn users_and_policies_are_managed_from_the_cli() {
     run_ok(dir.path(), &["user", "remove", "alice"]);
     assert!(!run_ok(dir.path(), &["user", "list"]).contains("alice"));
 }
+
+/// A plain HTTP/1.1 GET of JSON.
+fn get_json(addr: &str, path: &str) -> serde_json::Value {
+    let (status, body) = get(addr, path, Some(TOKEN));
+    assert_eq!(status, 200, "{path}: {body}");
+    serde_json::from_str(&body).unwrap()
+}
+
+#[test]
+fn pushing_to_the_api_deploys_a_dag() {
+    let dir = tempfile::tempdir().unwrap();
+    // Where the schedulers' copies of the files DAGs name are.
+    let root = dir.path().join("root");
+    std::fs::create_dir_all(root.join("work")).unwrap();
+    let mut server = Server::start({
+        let mut cmd = sewers(dir.path());
+        cmd.args(["serve", "--listen", "127.0.0.1:0", "--dag-root"])
+            .arg(&root)
+            .env("SEWERS_API_TOKEN", TOKEN)
+            .env("RUST_LOG", "info");
+        cmd
+    });
+    let addr = server.addr();
+
+    // Pushed from elsewhere (a CI job's checkout, say).
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(src.join("work")).unwrap();
+    std::fs::write(
+        src.join("tick.yaml"),
+        "name: tick\nschedule: \"* * * * * *\"\ntasks:\n  - { id: t, run: { type: process, command: [\"true\"], cwd: work } }\n",
+    )
+    .unwrap();
+    let push = |token: &str| {
+        let mut cmd = sewers(&src);
+        cmd.args(["push", "tick.yaml", "--api"])
+            .arg(format!("http://{addr}"))
+            .args(["--token", token])
+            .env_remove("SEWERS_DB")
+            .output()
+            .unwrap()
+    };
+    let out = push("wrong");
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("401"), "{err}");
+
+    let out = push(TOKEN);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{text}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(text.contains("tick: pushed version "), "{text}");
+    server.wait_for("serving a new version");
+    server.wait_for("run finished");
+
+    // Relative paths resolved on the server, against its DAG root.
+    let versions = get_json(&addr, "/api/v1/dags/tick/versions");
+    let hash = versions["versions"][0]["dag_hash"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let version = get_json(&addr, &format!("/api/v1/dags/tick/versions/{hash}"));
+    assert_eq!(
+        version["definition"]["tasks"][0]["run"]["cwd"],
+        root.join("work").to_str().unwrap()
+    );
+
+    let out = push(TOKEN);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("tick: unchanged"));
+    server.stop();
+}

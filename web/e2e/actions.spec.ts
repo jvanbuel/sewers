@@ -150,3 +150,42 @@ test('an admin creates and resizes a pool, and sees it fill', async ({ page }) =
 	await page.getByRole('button', { name: `Save ${name}` }).click();
 	await expect(row).toContainText('0 / 5');
 });
+
+test("a pushed version shows up, and an earlier one can be made current again", async ({
+  page,
+  request,
+}) => {
+  const headers = { Authorization: `Bearer ${TOKEN}` };
+  const first = (await (await request.get("/api/v1/dags/orders", { headers })).json())
+    .dag_hash as string;
+  const stored = await (
+    await request.get(`/api/v1/dags/orders/versions/${first}`, { headers })
+  ).json();
+  // What `sewers push` does, from CI say.
+  const pushed = await request.put("/api/v1/dags/orders", {
+    headers,
+    data: { ...stored.definition, description: "Second version" },
+  });
+  expect(pushed.status()).toBe(200);
+  const second = (await pushed.json()).dag.dag_hash as string;
+
+  await logIn(page);
+  await page.goto("/dags/orders");
+  await expect(page.getByText("Second version")).toBeVisible();
+  await page.getByRole("tab", { name: "Versions" }).click();
+  const rows = page.getByRole("row");
+  await expect(rows).toHaveCount(3);
+  await expect(rows.nth(1)).toContainText(second.slice(0, 12));
+  await expect(rows.nth(1)).toContainText("current");
+  await expect(rows.nth(1)).toContainText("admin");
+  await expect(rows.nth(2)).toContainText(first.slice(0, 12));
+
+  await rows.nth(2).getByRole("button", { name: "View" }).click();
+  await expect(page.locator("pre")).toContainText('"name": "orders"');
+
+  await confirm(page, "Make current");
+  await expect(rows).toHaveCount(4);
+  await expect(rows.nth(1)).toContainText(first.slice(0, 12));
+  await expect(rows.nth(1)).toContainText("current");
+  await expect(page.getByText("Second version")).toHaveCount(0);
+});

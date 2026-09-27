@@ -431,9 +431,7 @@
           "description": "The DAG, in the format of a DAG file (see `sewers schema`)",
           "content": {
             "application/json": {
-              "schema": {
-                "type": "object"
-              }
+              "schema": {}
             }
           },
           "required": true
@@ -2536,7 +2534,6 @@
             "type": "string"
           },
           "definition": {
-            "type": "object",
             "description": "The DAG, in the format of a DAG file (JSON)."
           }
         }

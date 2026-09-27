@@ -7,6 +7,9 @@ export type RunState = S["RunState"];
 export type TaskState = S["TaskState"];
 export type DagSummary = S["DagSummary"];
 export type DagDetail = S["DagDetail"];
+export type DagVersion = S["DagVersion"];
+export type DagDefinition = S["DagDefinition"];
+export type PushedDag = S["PushedDag"];
 export type Graph = S["Graph"];
 export type Grid = S["Grid"];
 export type RunList = S["RunList"];
@@ -158,6 +161,28 @@ export function createApi(opts: ApiOptions = {}) {
         client.PATCH("/api/v1/dags/{dag}", {
           params: { path: { dag } },
           body: { paused },
+        }),
+      ),
+    /** A DAG's definitions, newest (the current one) first. */
+    versions: async (dag: string, limit = 50) =>
+      (
+        await ok(
+          client.GET("/api/v1/dags/{dag}/versions", {
+            params: { path: { dag }, query: { limit } },
+          }),
+        )
+      ).versions,
+    version: (dag: string, hash: string) =>
+      ok(
+        client.GET("/api/v1/dags/{dag}/versions/{hash}", {
+          params: { path: { dag, hash } },
+        }),
+      ),
+    /** Makes an earlier definition of `dag` current again. */
+    activate: (dag: string, hash: string) =>
+      ok(
+        client.POST("/api/v1/dags/{dag}/versions/{hash}/activate", {
+          params: { path: { dag, hash } },
         }),
       ),
     trigger: (dag: string, partition?: string) =>

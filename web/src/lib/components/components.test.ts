@@ -10,6 +10,7 @@ import {
   ApiError,
   type DagDetail,
   type DagSummary,
+  type DagVersion,
   type Grid,
   type PoolInfo,
   type Run,
@@ -24,6 +25,7 @@ import TaskList from "./TaskList.svelte";
 import AssetList from "./AssetList.svelte";
 import Confirm from "./Confirm.svelte";
 import DagActions from "./DagActions.svelte";
+import DagVersions from "./DagVersions.svelte";
 import PartitionStrip from "./PartitionStrip.svelte";
 import RunActions from "./RunActions.svelte";
 import TaskActions from "./TaskActions.svelte";
@@ -446,6 +448,7 @@ const ALL = [
   "cancel",
   "clear",
   "mark",
+  "push",
 ];
 
 const detail = (over: Partial<DagDetail> = {}): DagDetail => ({
@@ -777,5 +780,73 @@ describe("AssetList", () => {
       "/dags/orders",
     );
     expect(screen.getByText("external")).toBeInTheDocument();
+  });
+});
+
+describe("DagVersions", () => {
+  const version = (hash: string, over: Partial<DagVersion> = {}): DagVersion => ({
+    dag_hash: hash,
+    registered_at: "2026-09-25T03:00:00Z",
+    registered_by: "alice",
+    current: false,
+    task_count: 2,
+    schedule: null,
+    ...over,
+  });
+  const api = () => ({
+    versions: vi.fn(async () => [
+      version("h2aaaaaaaaaaaaaaaa", { current: true, registered_by: "ci" }),
+      version("h1bbbbbbbbbbbbbbbb", { task_count: 1 }),
+    ]),
+    version: vi.fn(async (_: string, hash: string) => ({
+      dag_hash: hash,
+      definition: { name: "orders", tasks: [] },
+    })),
+    activate: vi.fn(async () => ({
+      changed: true,
+      dag: detail({ dag_hash: "h1bbbbbbbbbbbbbbbb" }),
+    })),
+  });
+
+  it("lists versions, newest first, marking the current one", async () => {
+    render(DagVersions, { dag: detail(), api: api() });
+    await screen.findByText("h2aaaaaaaaaa");
+    const rows = screen.getAllByRole("row");
+    expect(rows).toHaveLength(3);
+    expect(within(rows[1]).getByText("h2aaaaaaaaaa")).toBeTruthy();
+    expect(within(rows[1]).getByText(/current/i)).toBeTruthy();
+    expect(within(rows[1]).getByText("ci")).toBeTruthy();
+    expect(
+      within(rows[1]).queryByRole("button", { name: /make current/i }),
+    ).toBeNull();
+    expect(within(rows[2]).getByText("h1bbbbbbbbbb")).toBeTruthy();
+  });
+
+  it("shows a version's definition", async () => {
+    const a = api();
+    render(DagVersions, { dag: detail(), api: a });
+    await screen.findByText("h1bbbbbbbbbb");
+    const row = screen.getAllByRole("row")[2];
+    await fireEvent.click(within(row).getByRole("button", { name: /view/i }));
+    await screen.findByText(/"name": "orders"/);
+    expect(a.version).toHaveBeenCalledWith("orders", "h1bbbbbbbbbbbbbbbb");
+  });
+
+  it("makes an earlier version current", async () => {
+    const a = api();
+    const onChange = vi.fn();
+    render(DagVersions, { dag: detail(), api: a, onChange });
+    await screen.findByText("h1bbbbbbbbbb");
+    await confirm(/make current/i);
+    await waitFor(() =>
+      expect(a.activate).toHaveBeenCalledWith("orders", "h1bbbbbbbbbbbbbbbb"),
+    );
+    expect(onChange).toHaveBeenCalled();
+  });
+
+  it("offers going back only to those who may push", async () => {
+    render(DagVersions, { dag: detail({ allowed: ["read"] }), api: api() });
+    await screen.findByText("h1bbbbbbbbbb");
+    expect(screen.queryByRole("button", { name: /make current/i })).toBeNull();
   });
 });

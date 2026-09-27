@@ -121,5 +121,11 @@ Tests:
   `sdk/typescript`) have their own tests, which `crates/sewers-sdkgen/tests/sdk.rs`
   runs (with mypy and tsc, skipped where missing), next to checks of the
   generated types. See `docs/design/sdk.md`.
+- Pushing DAGs and versions (the store is the source of truth; see
+  `docs/design/push.md`): the conformance suite's
+  `keeps_a_history_of_versions`, the daemon's following of new versions in
+  `crates/sewers-scheduler/tests/daemon.rs`, the API in
+  `crates/sewers-api/tests/push.rs`, the CLI in `pushed_dags_are_served`
+  and `pushing_to_the_api_deploys_a_dag`.
 - Real processes, Wasm and redb together: `crates/sewers/tests/end_to_end.rs`;
   the CLI binary: `crates/sewers/tests/cli.rs`.

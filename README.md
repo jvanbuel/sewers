@@ -396,8 +396,45 @@ cargo run -p sewers -- asset marts/revenue --from 2026-09-01 --to 2026-09-07
 cargo run -p sewers -- status                           # list runs
 cargo run -p sewers -- status <run_id>                  # task instances of one run
 cargo run -p sewers -- resume <run_id>                  # continue after a crash / Ctrl-C
-cargo run -p sewers -- serve dags/*.yaml                # fire runs on each DAG's schedule
+cargo run -p sewers -- serve dags/*.yaml                # push these, then serve every DAG
+cargo run -p sewers -- push dags/etl.py                 # deploy a new version (see below)
+cargo run -p sewers -- push dags/*.yaml --api https://sewers.example.com --token …
 ```
+
+### Deploying DAGs: `push`
+
+The database holds every DAG's current definition, and every `serve` on it
+serves exactly those: it fires their schedules, and switches to a DAG's
+new version as soon as one is registered. `sewers push FILE…` registers
+new versions: it checks every file first (running DAG programs, as
+`validate` does) and pushes none if one is invalid; a file identical to
+the current version changes nothing.
+
+- **Where to.** Without `--api`, straight into `--db`. With `--api URL
+  --token T` (a user's token with the `push` permission), through the
+  REST API, e.g. from CI, which needs neither database access nor, for DAG
+  programs, Python or Node on the schedulers' hosts.
+- **Paths.** Relative paths in a DAG (`module:`, `cwd:`) are resolved by
+  whoever stores it: the API against its `--dag-root` (env
+  `SEWERS_DAG_ROOT`, default its working directory), which is where the
+  schedulers find the files DAGs name; `push` to `--db` against each file's
+  directory, or `--dag-root`.
+- **Versions.** Every push that changes a DAG is a new version, kept with
+  who pushed it and when (`GET /api/v1/dags/{dag}/versions`, and the DAG
+  page's *Versions* tab). Any earlier version can be made current again,
+  which is a new version too. Runs keep the definition they were created
+  with.
+- **`serve FILE…`** pushes its files once, at start, then serves everything
+  in the database, like `serve` without files. The last registration wins,
+  so restarting a `serve` with old files puts their versions back; with
+  `push`, start `serve` without files. A version that a scheduler's runners
+  can't run (a plugin that host lacks) isn't served there; the version
+  before it is.
+- **Removing a DAG from the files no longer stops it**: pause it
+  (`PATCH /api/v1/dags/{dag}`, or the UI) to stop its runs.
+
+See `docs/design/push.md` for why push (and not reloading or re-reading
+files on a timer), and what it costs.
 
 ### Several schedulers on one database
 
@@ -426,9 +463,9 @@ With PostgreSQL (`--db postgres://…`) any number of `sewers serve` / `run` /
 ### `serve`
 
 `serve` is event-driven like the run loop: it sleeps until the earliest cron
-fire time, a run finishing, or Ctrl-C. It registers the DAGs it serves in
-the database (other processes can then list, pause and queue runs of
-them), and starts queued runs while a DAG has fewer than `max_active_runs`
+fire time, a run finishing, a new DAG version, or Ctrl-C. It serves every
+DAG registered in the database (see [`push`](#deploying-dags-push)), and
+starts queued runs while a DAG has fewer than `max_active_runs`
 running; a paused DAG neither fires nor starts queued runs. A cron tick
 that lands while the DAG already has `max_active_runs` unfinished runs is
 skipped and logged, and cron ticks missed while no daemon was up, or while
@@ -467,6 +504,8 @@ Server-Sent Events at `/api/v1/events`, and takes actions:
 | Clear a task (and downstream) | `POST /api/v1/runs/{run}/tasks/{task}/clear` `{"downstream": true}` (finished runs) |
 | Mark a task | `POST /api/v1/runs/{run}/tasks/{task}/mark` `{"state": "success"}` (finished runs) |
 | Report an external materialization | `POST /api/v1/assets/{key}/materializations` |
+| Push a DAG (a new version) | `PUT /api/v1/dags/{dag}` with the DAG as JSON (checked like a file) |
+| Make an earlier version current | `POST /api/v1/dags/{dag}/versions/{hash}/activate` |
 
 Serve it next to the scheduler, or on its own:
 
@@ -496,7 +535,8 @@ sewers user remove alice                   # her token and sessions stop working
 
 Three roles are built in: `viewer` reads everything; `operator` also
 triggers, pauses, backfills, cancels, clears, marks and reports
-materializations; `admin` may do anything. Define your own with policy
+materializations; `admin` may do anything, including pushing DAGs. Grant
+`push` to let others deploy DAGs (`sewers policy add p ci 'dag/*' push`). Define your own with policy
 rules ([Casbin](https://casbin.org) RBAC): `p` rules say a user or role
 may do an action to an object, `g` rules grant roles.
 
@@ -511,7 +551,8 @@ sewers policy list
 
 Objects are `dag/<name>`, `asset/<key>` and `all` (users and policies);
 a trailing `*` matches a prefix. Actions are `read`, `trigger`, `pause`,
-`backfill`, `cancel`, `clear`, `mark`, `materialize`, `admin`, or `*`.
+`backfill`, `cancel`, `clear`, `mark`, `materialize`, `push`, `admin`, or
+`*`.
 Lists and the event stream only show what the caller may read, and the UI
 hides the actions they may not take (`DagDetail.allowed`). The same is
 available over the API to admins (`/api/v1/users`, `/api/v1/policies`);
@@ -714,6 +755,7 @@ to `run()` for each attempt. A store implementation should pass
   them with `cargo build -p sewers-runner-k8s -p sewers-runner-docker` and
   point `--plugin-dir` at them.
 
+- Deleting a DAG: pause it instead (its record and versions stay).
 - Clearing or marking tasks of a run that is still running (only finished
   runs, for now), and a record of each backfill (its runs are tagged with
   its id).

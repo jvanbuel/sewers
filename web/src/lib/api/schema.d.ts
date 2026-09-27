@@ -728,7 +728,7 @@ export interface components {
         DagDefinition: {
             dag_hash: string;
             /** @description The DAG, in the format of a DAG file (JSON). */
-            definition: Record<string, never>;
+            definition: unknown;
         };
         /** @description A DAG's current definition and settings. */
         DagDetail: {
@@ -1425,7 +1425,7 @@ export interface operations {
         /** @description The DAG, in the format of a DAG file (see `sewers schema`) */
         requestBody: {
             content: {
-                "application/json": Record<string, never>;
+                "application/json": unknown;
             };
         };
         responses: {

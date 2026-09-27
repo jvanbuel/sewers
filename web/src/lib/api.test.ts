@@ -206,6 +206,21 @@ describe("api", () => {
       });
     });
 
+    it("lists versions, reads one and makes one current", async () => {
+      const { api: a, calls } = api({
+        "GET /api/v1/dags/etl/versions": () =>
+          json({ versions: [{ dag_hash: "h2", current: true }] }),
+        "GET /api/v1/dags/etl/versions/h1": () =>
+          json({ dag_hash: "h1", definition: { name: "etl" } }),
+        "POST /api/v1/dags/etl/versions/h1/activate": () =>
+          json({ changed: true, dag: { dag_hash: "h1" } }),
+      });
+      expect((await a.versions("etl"))[0].dag_hash).toBe("h2");
+      expect((await a.version("etl", "h1")).definition).toEqual({ name: "etl" });
+      expect((await a.activate("etl", "h1")).dag.dag_hash).toBe("h1");
+      expect(calls[2].method).toBe("POST");
+    });
+
     it("triggers runs, with a partition when given", async () => {
       const { api: a, calls } = api({
         "POST /api/v1/dags/orders/runs": () =>

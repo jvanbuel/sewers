@@ -51,9 +51,10 @@ Rust, and each SDK learns about it when someone notices.
 
 ## Costs, and what could be done instead
 
-- **The scheduler's host needs the interpreter** (and the SDK installed) to
-  load a DAG program. The container image has neither yet; a build step,
-  as above, avoids it.
+- **Whoever loads a DAG program needs the interpreter** (and the SDK).
+  With `sewers push --api` that is the machine pushing (a CI job), not the
+  schedulers' hosts (see [push.md](push.md)); `serve FILE.py` still needs
+  them on the scheduler's host.
 - **A program runs code at load time**, with the scheduler's user and
   environment, like the plugins. DAG files were already trusted (a `process`
   task runs anything), so this doesn't change who must be trusted, but it

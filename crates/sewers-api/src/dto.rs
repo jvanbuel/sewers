@@ -539,7 +539,6 @@ pub struct DagVersionList {
 pub struct DagDefinition {
     pub dag_hash: String,
     /// The DAG, in the format of a DAG file (JSON).
-    #[schema(value_type = Object)]
     pub definition: serde_json::Value,
 }
 

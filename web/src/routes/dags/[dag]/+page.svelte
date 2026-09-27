@@ -5,6 +5,7 @@
 	import { api, live } from '$lib/app.svelte';
 	import type { DagDetail, Graph, Grid } from '$lib/api';
 	import DagActions from '$lib/components/DagActions.svelte';
+	import DagVersions from '$lib/components/DagVersions.svelte';
 	import GraphView from '$lib/components/GraphView.svelte';
 	import GridView from '$lib/components/GridView.svelte';
 	import { applyToGrid } from '$lib/live';
@@ -13,7 +14,7 @@
 	let dag = $state<DagDetail | null>(null);
 	let grid = $state<Grid | null>(null);
 	let graph = $state<Graph | null>(null);
-	let tab = $state<'grid' | 'graph'>('grid');
+	let tab = $state<'grid' | 'graph' | 'versions'>('grid');
 	let error = $state<string | null>(null);
 
 	async function load(dagName: string) {
@@ -74,12 +75,17 @@
 	<div class="tabs" role="tablist">
 		<button role="tab" aria-selected={tab === 'grid'} onclick={() => (tab = 'grid')}>Grid</button>
 		<button role="tab" aria-selected={tab === 'graph'} onclick={() => (tab = 'graph')}>Graph</button>
+		<button role="tab" aria-selected={tab === 'versions'} onclick={() => (tab = 'versions')}
+			>Versions</button
+		>
 		<a href="/runs?dag={encodeURIComponent(dag.name)}">All runs</a>
 	</div>
 	{#if tab === 'grid' && grid}
 		{#if grid.runs.length}<GridView {grid} />{:else}<p class="muted">No runs yet.</p>{/if}
 	{:else if tab === 'graph' && graph}
 		<GraphView {graph} />
+	{:else if tab === 'versions'}
+		<DagVersions {dag} {api} onChange={() => load(name)} />
 	{/if}
 {:else}
 	<p class="muted">Loading…</p>

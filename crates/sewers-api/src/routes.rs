@@ -620,7 +620,7 @@ pub(crate) async fn patch_dag(
 /// a new DAG.
 #[utoipa::path(put, path = "/api/v1/dags/{dag}", tag = "dags",
     params(("dag" = String, Path, description = "DAG name")),
-    request_body(content = Object, description = "The DAG, in the format of a DAG file (see `sewers schema`)"),
+    request_body(content = serde_json::Value, description = "The DAG, in the format of a DAG file (see `sewers schema`)"),
     responses(
         (status = OK, body = PushedDag),
         (status = CREATED, body = PushedDag, description = "A new DAG"),

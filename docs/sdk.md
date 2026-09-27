@@ -75,6 +75,14 @@ The same builder, with options objects instead of keyword arguments, and
 `after` instead of `>>`. `onAssets(keys, mapping?)`, `cronWindows`,
 `staticKeys` are the camel-cased helpers.
 
+## Deploying them
+
+`sewers push etl.py` runs the program where you are (your machine, a CI
+job) and registers the DAG it prints as the DAG's new version; every
+`sewers serve` switches to it. With `--api URL --token T` it goes through
+the REST API, so the schedulers' hosts need neither Python nor Node, nor
+the SDK. See the README's "Deploying DAGs".
+
 ## How sewers runs them
 
 `sewers validate`, `run` and `serve` load a `.py` file with `python3`
@@ -85,7 +93,7 @@ file's directory, and read the DAG it prints (see
 longer than 60 s is an error, with the end of its stderr.
 
 - **The program describes; it doesn't run tasks.** It runs whenever the file
-  is loaded (for `serve`, at startup), and its output is stored like a YAML
+  is loaded (`push`, `validate`, or `serve` given the file), and its output is stored like a YAML
   file's: runs keep the DAG as it was when they were created.
 - **Paths are relative to the file**, as in YAML (`wasm(module="m.wasm")`).
 - **Keep it deterministic.** Reading a config file or listing regions is

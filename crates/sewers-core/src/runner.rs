@@ -201,28 +201,6 @@ pub trait TaskRunner: Send + Sync + 'static {
         false
     }
 
-    /// The portable payload types (see [`crate::payload`]) this runner can
-    /// run, e.g. `container`.
-    fn payloads(&self) -> Vec<String> {
-        Vec::new()
-    }
-
-    /// Turns a task's payload of type `payload` (already checked), plus the
-    /// deployment's `settings` for this backend, into this runner's own
-    /// config, which is then [`TaskRunner::prepare`]d as usual.
-    fn lower(
-        &self,
-        payload: &str,
-        _config: RunConfig,
-        _settings: &RunConfig,
-        _base_dir: &Path,
-    ) -> Result<RunConfig, ConfigError> {
-        Err(ConfigError::new(format!(
-            "`{}` can't run `{payload}` tasks",
-            self.kind()
-        )))
-    }
-
     /// Stops an attempt on purpose (the task was cancelled). Runners whose
     /// attempts die with the future dropped by the scheduler don't need it.
     fn cancel<'a>(&'a self, _config: &'a RunConfig, _ctx: &'a TaskContext) -> CancelFuture<'a> {
@@ -286,8 +264,8 @@ impl TaskRunner for EmptyRunner {
 #[derive(Clone)]
 pub struct RunnerRegistry {
     runners: HashMap<String, Arc<dyn TaskRunner>>,
-    /// Payload type -> the backend that runs it here.
-    bindings: HashMap<String, crate::payload::Binding>,
+    /// Runner type -> this environment's default settings for it.
+    defaults: HashMap<String, RunConfig>,
 }
 
 impl Default for RunnerRegistry {
@@ -301,7 +279,7 @@ impl RunnerRegistry {
     pub fn new() -> Self {
         let mut registry = Self {
             runners: HashMap::new(),
-            bindings: HashMap::new(),
+            defaults: HashMap::new(),
         };
         registry.register(EmptyRunner);
         registry
@@ -318,49 +296,23 @@ impl RunnerRegistry {
         self
     }
 
-    /// Has `binding.backend` run tasks of the `payload` type.
-    pub fn bind(
+    /// Uses `env`'s default settings for its runners' tasks. Every runner
+    /// it names must be registered.
+    pub fn set_environment(
         &mut self,
-        payload: &str,
-        binding: crate::payload::Binding,
-    ) -> Result<&mut Self, ConfigError> {
-        use crate::payload;
-        if !payload::KINDS.contains(&payload) {
+        env: &crate::environment::Environment,
+    ) -> Result<(), ConfigError> {
+        if let Some(kind) = env.runners.keys().find(|k| !self.runners.contains_key(*k)) {
             return Err(ConfigError::new(format!(
-                "`{payload}` is not a payload type (known: {})",
-                payload::KINDS.join(", ")
-            )));
-        }
-        let backend = &binding.backend;
-        let Some(runner) = self.runners.get(backend) else {
-            return Err(ConfigError::new(format!(
-                "no backend `{backend}` to run `{payload}` tasks (known: {})",
+                "the environment has settings for `{kind}`, which isn't a runner type here (known: {})",
                 self.kinds().join(", ")
             )));
-        };
-        if !runner.payloads().iter().any(|p| p == payload) {
-            return Err(ConfigError::new(format!(
-                "`{backend}` can't run `{payload}` tasks"
-            )));
         }
-        if let Some(key) = binding
-            .settings
-            .keys()
-            .find(|k| payload::fields(payload).contains(&k.as_str()))
-        {
-            return Err(ConfigError::new(format!(
-                "the settings for `{payload}` tasks can't set `{key}`: each task's payload does"
-            )));
-        }
-        self.bindings.insert(payload.to_owned(), binding);
-        Ok(self)
-    }
-
-    /// Applies every binding of a deployment.
-    pub fn apply(&mut self, deployment: &crate::payload::Deployment) -> Result<(), ConfigError> {
-        for (payload, binding) in &deployment.bind {
-            self.bind(payload, binding.clone())?;
-        }
+        self.defaults = env
+            .runners
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         Ok(())
     }
 
@@ -377,39 +329,16 @@ impl RunnerRegistry {
 
     /// Has each task's runner validate and normalise its config.
     ///
-    /// A task whose type is a payload type (e.g. `container`) is first
-    /// lowered to the backend bound to it, so the prepared spec (and the
-    /// stored snapshot) says where it runs.
+    /// The environment's defaults for a task's runner are filled in first,
+    /// so the prepared spec (and the stored snapshot) holds each task's
+    /// complete settings.
     pub fn prepare(&self, spec: &mut DagSpec, base_dir: &Path) -> Result<(), DagError> {
         for task in &mut spec.tasks {
-            if crate::payload::KINDS.contains(&task.run.kind.as_str()) {
-                let payload = task.run.kind.clone();
-                crate::payload::check(&payload, &task.run.config).map_err(|reason| {
-                    DagError::InvalidRunConfig {
-                        task: task.id.clone(),
-                        kind: payload.clone(),
-                        reason,
-                    }
-                })?;
-                let binding =
-                    self.bindings
-                        .get(&payload)
-                        .ok_or_else(|| DagError::UnboundPayload {
-                            task: task.id.clone(),
-                            payload: payload.clone(),
-                        })?;
-                let backend = self.lookup(&task.id, &binding.backend)?;
-                let config = std::mem::take(&mut task.run.config);
-                task.run.config = backend
-                    .lower(&payload, config, &binding.settings, base_dir)
-                    .map_err(|e| DagError::InvalidRunConfig {
-                        task: task.id.clone(),
-                        kind: binding.backend.clone(),
-                        reason: e.0,
-                    })?;
-                task.run.kind = binding.backend.clone();
-            }
             let runner = self.lookup(&task.id, &task.run.kind)?;
+            if let Some(defaults) = self.defaults.get(&task.run.kind) {
+                let config = std::mem::take(&mut task.run.config);
+                task.run.config = crate::environment::with_defaults(defaults, config);
+            }
             runner
                 .prepare(&mut task.run.config, base_dir)
                 .map_err(|e| DagError::InvalidRunConfig {

@@ -335,45 +335,41 @@ async fn futures_all<F: std::future::Future + Unpin>(mut futs: Vec<F>) -> Vec<F:
 }
 
 #[tokio::test]
-async fn container_payloads_become_jobs_where_the_deployment_says() {
+async fn the_environment_says_where_jobs_go_and_the_task_wins() {
     let c = Cluster::new();
-    assert_eq!(c.plugin.payloads(), ["container"]);
-    let payload: RunConfig = serde_json::from_str(
-        r#"{"image":"fake/ok","command":["./load"],"env":{"REGION":"eu"},
-            "resources":{"cpu":"500m","memory":"1Gi"}}"#,
+    let mut registry = sewers_core::RunnerRegistry::new();
+    registry.register(c.plugin.clone());
+    let env: sewers_core::Environment = serde_json::from_value(serde_json::json!({
+        "runners": {"k8s": {"namespace": "data", "service_account": "etl",
+                            "env": {"TIER": "batch", "REGION": "us"}}}
+    }))
+    .unwrap();
+    registry.set_environment(&env).unwrap();
+    let dag = sewers_core::Dag::from_yaml_str(
+        "name: d\ntasks:\n\
+         - { id: a, run: { type: k8s, image: fake/ok, env: { REGION: eu } } }\n\
+         - { id: b, run: { type: k8s, image: fake/ok, namespace: finance } }\n",
+        c.dir.path(),
+        &registry,
     )
     .unwrap();
-    let settings: RunConfig = serde_json::from_str(
-        r#"{"namespace":"data","service_account":"etl","env":{"REGION":"us","TIER":"batch"}}"#,
-    )
-    .unwrap();
-    let mut config = c
-        .plugin
-        .lower("container", payload, &settings, c.dir.path())
-        .unwrap();
-    c.plugin.prepare(&mut config, c.dir.path()).unwrap();
-    let ctx = c.ctx(None);
-    assert_eq!(c.plugin.run(&config, &ctx).await, TaskOutcome::Success);
-    let job = c.job(&ctx).unwrap();
-    assert_eq!(job["namespace"], "data");
-    let pod = &job["manifest"]["spec"]["template"]["spec"];
+    let mut jobs = Vec::new();
+    for (i, task) in dag.spec().tasks.iter().enumerate() {
+        let mut ctx = c.ctx(None);
+        ctx.task_id = task.id.clone();
+        ctx.try_number = i as u32 + 1;
+        assert_eq!(
+            c.plugin.run(&task.run.config, &ctx).await,
+            TaskOutcome::Success
+        );
+        jobs.push(c.job(&ctx).unwrap());
+    }
+    assert_eq!(jobs[0]["namespace"], "data");
+    assert_eq!(jobs[1]["namespace"], "finance", "the task's own wins");
+    let pod = &jobs[0]["manifest"]["spec"]["template"]["spec"];
     assert_eq!(pod["serviceAccountName"], "etl");
-    let container = &pod["containers"][0];
-    assert_eq!(container["image"], "fake/ok");
-    assert_eq!(
-        container["resources"],
-        serde_json::json!({"requests": {"cpu": "500m", "memory": "1Gi"}, "limits": {"memory": "1Gi"}})
-    );
-    let env = container["env"].to_string();
-    // The task's variables win over the deployment's.
+    let env = pod["containers"][0]["env"].to_string();
+    // Variables merged, the task's winning.
     assert!(env.contains(r#"{"name":"REGION","value":"eu"}"#), "{env}");
     assert!(env.contains(r#"{"name":"TIER","value":"batch"}"#), "{env}");
-    // Settings that make no sense for a Job are refused.
-    let bad: RunConfig = serde_json::from_str(r#"{"namespce":"data"}"#).unwrap();
-    let payload: RunConfig = serde_json::from_str(r#"{"image":"x"}"#).unwrap();
-    let err = c
-        .plugin
-        .lower("container", payload, &bad, c.dir.path())
-        .unwrap_err();
-    assert!(err.0.contains("namespce"), "{err}");
 }

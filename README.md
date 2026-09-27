@@ -217,45 +217,32 @@ memory and unusable images are the task's fault and aren't retried, an
 image that keeps failing to pull is external. See
 `docs/design/plugins.md` for the design.
 
-### Portable tasks: `type: container`, bound by the deployment
+### Environment files: where, per environment
 
-A task that says *where* it runs (`type: k8s`, `namespace: data`) can only
-run there. A **portable** task says only *what* it runs:
-
-```yaml
-tasks:
-  - id: load
-    run:
-      type: container
-      image: ghcr.io/acme/etl:1.4
-      command: [python, load.py]
-      env: { REGION: eu }
-      resources: { cpu: 500m, memory: 2Gi }   # Kubernetes quantities
-```
-
-and a **deployment file** says which backend runs containers here, and
-with what settings:
+A task names the runner it uses (`type: k8s`), and says what to run. What
+differs between environments, the same for every task of a runner (the
+Kubernetes context and namespace, the service account, the Docker
+network), goes in an **environment file**:
 
 ```yaml
-# deploy/laptop.yaml                     # deploy/prod.yaml
-bind:                                    bind:
-  container:                               container:
-    backend: docker                          backend: k8s
-    settings: { network: host }              settings: { namespace: data, service_account: etl }
+# env/prod.yaml                          # env/laptop.yaml
+runners:                                 runners:
+  k8s:                                     k8s:
+    context: prod-eu                         context: kind-dev
+    namespace: data                          namespace: default
+    service_account: etl
 ```
 
 ```sh
-sewers --plugin-dir plugins --deployment deploy/prod.yaml serve dags/
+sewers --plugin-dir plugins --environment env/prod.yaml serve dags/
 ```
 
-Loading the DAG *lowers* each container task to the bound backend's own
-settings (resources become a Job's requests and memory limit, or
-`--cpus`/`--memory`), so the same DAG runs on a laptop and in production
-unchanged. The stored snapshot records the lowered task, so a run is
-re-run where it ran, and a DAG whose binding changed counts as changed.
-The deployment's settings can't override the task's image, command or
-resources; its `env` is a default the task's own variables win over. A
-container task with nothing bound to `container` is refused, saying so.
+When a DAG is loaded, each task's runner settings are filled in from the
+environment; **a task's own settings win**, and maps such as `env` or
+`labels` are merged key by key (the task's keys winning). The stored
+snapshot holds each task's complete settings, so a run is re-run as it
+ran, and changing the environment file changes the DAG's version.
+Settings for a runner type that doesn't exist stop sewers at startup.
 
 ### Trigger rules
 

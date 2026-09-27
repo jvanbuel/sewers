@@ -45,7 +45,7 @@ Workspace crates (see `docs/design/crate-split.md`):
 
 | Crate | Role |
 |---|---|
-| `crates/sewers-core` | DAG model, state machine, trigger rules, `TaskRunner`/`RunnerRegistry` (with payload bindings, `payload`), `MetadataStore` + `MemoryStore`, store conformance suite (feature `testing`). No tokio. |
+| `crates/sewers-core` | DAG model, state machine, trigger rules, `TaskRunner`/`RunnerRegistry` (with environment defaults, `environment`), `MetadataStore` + `MemoryStore`, store conformance suite (feature `testing`). No tokio. |
 | `crates/sewers-scheduler` | Run loop and cron daemon, generic over the store. Must not depend on backends or runners. |
 | `crates/sewers-store-redb` | `RedbStore`. |
 | `crates/sewers-store-postgres` | `PgStore` (sqlx; migrations in `migrations/`). |
@@ -87,11 +87,11 @@ Tests:
   locally when touching plugins; `dockerd` works in this sandbox, and if
   Docker Hub rate-limits, pull `mirror.gcr.io/library/busybox:1.36` and
   tag it `busybox:1.36`): `crates/sewers-runner-docker/tests/docker.rs`.
-- Portable payloads and deployment bindings (lowering at load time):
-  `crates/sewers-core/src/payload.rs`; each plugin's lowering in its
-  tests (`plugins_lower_the_payloads_they_run`,
-  `container_payloads_become_jobs_where_the_deployment_says`,
-  `container_payloads_run_on_docker_when_bound_to_it`); the CLI's
-  `--deployment` in `a_deployment_file_decides_where_containers_run`.
+- Environment files (per-runner defaults merged at load time, the task's
+  settings winning): `crates/sewers-core/src/environment.rs`; with real
+  plugins in `the_environment_says_where_jobs_go_and_the_task_wins`
+  (Kubernetes, fake) and `the_environment_fills_in_docker_settings`
+  (Docker); the CLI's `--environment` in
+  `an_environment_file_fills_in_runner_settings`.
 - Real processes, Wasm and redb together: `crates/sewers/tests/end_to_end.rs`;
   the CLI binary: `crates/sewers/tests/cli.rs`.

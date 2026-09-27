@@ -14,11 +14,11 @@
 pub mod asset;
 pub mod breaker;
 pub mod dag;
+pub mod environment;
 pub mod logs;
 mod memory;
 pub mod ops;
 pub mod partition;
-pub mod payload;
 pub mod runner;
 mod signal;
 pub mod state;
@@ -33,10 +33,10 @@ pub use breaker::Breaker;
 pub use dag::{
     AssetSchedule, Dag, DagError, DagSpec, Mapping, RunSpec, ScheduleSpec, TaskDefaults, TaskSpec,
 };
+pub use environment::Environment;
 pub use logs::{AttemptRef, LogError, LogFuture, LogStore, MemoryLogs};
 pub use memory::MemoryStore;
 pub use partition::{Partition, PartitionError, Partitions, PartitionsDef, Window};
-pub use payload::{Binding, Deployment};
 pub use runner::{
     CancelFuture, ConfigError, EmptyRunner, Failure, FailureKind, RunConfig, RunFuture,
     RunnerRegistry, TaskContext, TaskOutcome, TaskRunner,

@@ -50,7 +50,6 @@ pub struct PluginRunner {
     kind: String,
     path: PathBuf,
     reattach: bool,
-    payloads: Vec<String>,
     /// Version 2: the plugin submits, the scheduler waits.
     remote: Option<Arc<RemoteRunner<ProcessBackend>>>,
 }
@@ -93,7 +92,6 @@ impl PluginRunner {
             path: path.to_owned(),
             // Version-2 attempts are remote by design.
             reattach: d.reattach || remote.is_some(),
-            payloads: d.payloads,
             remote,
         })
     }
@@ -312,43 +310,12 @@ impl TaskRunner for PluginRunner {
         let request = PrepareRequest {
             config: config.clone(),
             base_dir: base_dir.to_owned(),
-            payload: None,
-            settings: RunConfig::new(),
         };
         match call_sync(&self.path, "prepare", Some(&request)).map_err(ConfigError::new)? {
             PrepareResponse::Config { config: c } => {
                 *config = c;
                 Ok(())
             }
-            PrepareResponse::Error { error } => Err(ConfigError::new(error)),
-        }
-    }
-
-    fn payloads(&self) -> Vec<String> {
-        self.payloads.clone()
-    }
-
-    fn lower(
-        &self,
-        payload: &str,
-        config: RunConfig,
-        settings: &RunConfig,
-        base_dir: &Path,
-    ) -> Result<RunConfig, ConfigError> {
-        if !self.payloads.iter().any(|p| p == payload) {
-            return Err(ConfigError::new(format!(
-                "`{}` can't run `{payload}` tasks",
-                self.kind
-            )));
-        }
-        let request = PrepareRequest {
-            config,
-            base_dir: base_dir.to_owned(),
-            payload: Some(payload.to_owned()),
-            settings: settings.clone(),
-        };
-        match call_sync(&self.path, "prepare", Some(&request)).map_err(ConfigError::new)? {
-            PrepareResponse::Config { config } => Ok(config),
             PrepareResponse::Error { error } => Err(ConfigError::new(error)),
         }
     }

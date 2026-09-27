@@ -49,10 +49,11 @@ struct Cli {
         value_delimiter = ':'
     )]
     plugin_dirs: Vec<PathBuf>,
-    /// A deployment file saying which backend runs each portable task
-    /// type, e.g. `bind: { container: { backend: k8s, settings: { namespace: data } } }`.
-    #[arg(long, global = true, env = "SEWERS_DEPLOYMENT")]
-    deployment: Option<PathBuf>,
+    /// An environment file: default settings per runner type for this
+    /// environment, e.g. `runners: { k8s: { context: prod, namespace: data } }`.
+    /// A task's own settings win.
+    #[arg(long, global = true, env = "SEWERS_ENVIRONMENT")]
+    environment: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -310,10 +311,10 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     let runners = default_runners(DefaultRunnerOptions {
         wasm_cache_dir: cli.wasm_cache.clone(),
         plugin_dirs: cli.plugin_dirs.clone(),
-        deployment: cli
-            .deployment
+        environment: cli
+            .environment
             .as_deref()
-            .map(sewers::Deployment::from_yaml_file)
+            .map(sewers::Environment::from_yaml_file)
             .transpose()
             .map_err(anyhow::Error::msg)?,
     })?;

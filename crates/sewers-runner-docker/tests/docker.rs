@@ -347,28 +347,29 @@ async fn a_scheduler_taking_over_reattaches_to_the_container() {
     let _ = Command::new("docker").args(["rm", "-f", &attempt]).output();
 }
 
-/// `type: container`, bound to Docker by the deployment, through the
-/// scheduler: the snapshot says docker, and the resources arrive.
+/// Through the scheduler: the environment's settings for docker tasks
+/// arrive on the container, next to the task's own.
 #[tokio::test(flavor = "multi_thread")]
-async fn container_payloads_run_on_docker_when_bound_to_it() {
-    let Some(d) = Docker::new("payload", None) else {
+async fn the_environment_fills_in_docker_settings() {
+    let Some(d) = Docker::new("environment", None) else {
         return;
     };
-    assert_eq!(d.plugin.payloads(), ["container"]);
     let mut registry = RunnerRegistry::new();
     registry.register(d.plugin.clone());
     registry
-        .apply(&serde_json::from_value(serde_json::json!({
-            "bind": {"container": {"backend": "docker", "settings": {"pull": "never", "network": "none"}}}
-        })).unwrap())
+        .set_environment(
+            &serde_json::from_value(serde_json::json!({
+                "runners": {"docker": {"pull": "never", "network": "none"}}
+            }))
+            .unwrap(),
+        )
         .unwrap();
     let registry = Arc::new(registry);
     let yaml = format!(
-        "name: {}\ntasks:\n  - {{ id: t, run: {{ type: container, image: {IMAGE}, command: [sh, -c, 'echo hi from a container'], resources: {{ cpu: 500m, memory: 64Mi }} }} }}\n",
+        "name: {}\ntasks:\n  - {{ id: t, run: {{ type: docker, image: {IMAGE}, command: [sh, -c, 'echo hi from a container'], cpus: 0.5, memory: 64m }} }}\n",
         d.run_id
     );
     let dag = Dag::from_yaml_str(&yaml, d.dir.path(), &registry).unwrap();
-    assert_eq!(dag.spec().tasks[0].run.kind, "docker");
     let store = MemoryStore::new();
     let sched = Scheduler::new(store.clone(), registry.clone(), d.dir.path().join("logs"));
     let (run_id, state) = sched.trigger(&dag).await.unwrap();

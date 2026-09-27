@@ -957,12 +957,12 @@ fn files_under(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
 
 #[cfg(unix)]
 #[test]
-fn a_deployment_file_decides_where_containers_run() {
+fn an_environment_file_fills_in_runner_settings() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let plugins = dir.path().join("plugins");
     std::fs::create_dir(&plugins).unwrap();
-    // A backend that "runs" containers by saying where it would.
+    // A runner that needs a `zone`, and says where it ran.
     let plugin = plugins.join("sewers-runner-fakepod");
     std::fs::write(
         &plugin,
@@ -970,16 +970,15 @@ fn a_deployment_file_decides_where_containers_run() {
 import json, sys
 call = sys.argv[1]
 if call == "describe":
-    print(json.dumps({"protocol": 1, "payloads": ["container"]}))
+    print(json.dumps({"protocol": 1}))
 elif call == "prepare":
-    req = json.load(sys.stdin)
-    config = req["config"]
-    if req.get("payload") == "container":
-        config = {"image": config["image"], "zone": req["settings"]["zone"]}
-    print(json.dumps({"config": config}))
+    config = json.load(sys.stdin)["config"]
+    if "zone" in config:
+        print(json.dumps({"config": config}))
+    else:
+        print(json.dumps({"error": "`zone` is required"}))
 elif call == "run":
-    req = json.load(sys.stdin)
-    c = req["config"]
+    c = json.load(sys.stdin)["config"]
     sys.stderr.write("ran %s in %s\n" % (c["image"], c["zone"]))
     print(json.dumps({"outcome": "success"}))
 "#,
@@ -988,16 +987,18 @@ elif call == "run":
     std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::write(
         dir.path().join("etl.yaml"),
-        "name: etl\ntasks:\n  - { id: load, run: { type: container, image: etl:1.4 } }\n",
+        "name: etl\ntasks:\n\
+         - { id: here, run: { type: fakepod, image: etl:1.4 } }\n\
+         - { id: there, run: { type: fakepod, image: etl:1.4, zone: us-east } }\n",
     )
     .unwrap();
     std::fs::write(
-        dir.path().join("deploy.yaml"),
-        "bind:\n  container: { backend: fakepod, settings: { zone: eu-west } }\n",
+        dir.path().join("prod.yaml"),
+        "runners:\n  fakepod: { zone: eu-west }\n",
     )
     .unwrap();
 
-    // Without a deployment, nothing runs containers.
+    // Without the environment, the task is incomplete.
     let out = sewers(dir.path())
         .env("SEWERS_PLUGIN_DIR", &plugins)
         .args(["validate", "etl.yaml"])
@@ -1005,11 +1006,11 @@ elif call == "run":
         .unwrap();
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("no backend runs `container` tasks"), "{err}");
+    assert!(err.contains("`zone` is required"), "{err}");
 
     let out = sewers(dir.path())
         .env("SEWERS_PLUGIN_DIR", &plugins)
-        .env("SEWERS_DEPLOYMENT", dir.path().join("deploy.yaml"))
+        .env("SEWERS_ENVIRONMENT", dir.path().join("prod.yaml"))
         .args(["run", "etl.yaml"])
         .output()
         .unwrap();
@@ -1019,19 +1020,25 @@ elif call == "run":
         String::from_utf8_lossy(&out.stderr)
     );
     let logs = files_under(&dir.path().join("logs"));
-    let log = std::fs::read_to_string(logs.iter().find(|p| p.ends_with("attempt-1.log")).unwrap())
-        .unwrap();
-    assert_eq!(log.trim(), "ran etl:1.4 in eu-west");
+    let log_of = |task: &str| {
+        let path = logs
+            .iter()
+            .find(|p| p.ends_with("attempt-1.log") && p.parent().unwrap().ends_with(task))
+            .unwrap();
+        std::fs::read_to_string(path).unwrap()
+    };
+    assert_eq!(log_of("here").trim(), "ran etl:1.4 in eu-west");
+    assert_eq!(
+        log_of("there").trim(),
+        "ran etl:1.4 in us-east",
+        "the task wins"
+    );
 
-    // A binding to a backend that doesn't exist stops sewers at once.
-    std::fs::write(
-        dir.path().join("bad.yaml"),
-        "bind:\n  container: { backend: nomad }\n",
-    )
-    .unwrap();
+    // Settings for a runner that doesn't exist stop sewers at once.
+    std::fs::write(dir.path().join("bad.yaml"), "runners:\n  nomad: {}\n").unwrap();
     let out = sewers(dir.path())
         .env("SEWERS_PLUGIN_DIR", &plugins)
-        .args(["--deployment", "bad.yaml", "validate", "etl.yaml"])
+        .args(["--environment", "bad.yaml", "validate", "etl.yaml"])
         .output()
         .unwrap();
     assert!(!out.status.success());

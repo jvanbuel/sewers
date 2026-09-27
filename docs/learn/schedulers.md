@@ -311,12 +311,15 @@ the pool's row (`claim_pool_slots`, `docs/design/pools.md`).
   number; sewers names the Job after a hash of run, task and try, and
   relies on "create fails if it exists"). The same idea underlies
   idempotency keys in payment APIs.
-- **What vs where**: keep the task's *what* (an image and a command) apart
-  from the deployment's *where* (a Kubernetes namespace, a Docker network),
-  and bind them per environment, as Dagster's resources and Terraform's
-  providers do. The question is *when* to bind: at load time (the record
-  says where it ran; sewers) or at dispatch (portable records, but "what
-  did it do?" depends on today's config).
+- **What vs where**: a DAG can name where a task runs (Airflow's
+  `KubernetesPodOperator`) or leave it to configuration (Airflow's
+  executors, Dagster's resources). Leaving it to config makes DAGs
+  portable but hides a decision that matters, and raises the question of
+  *when* it is made (at load time, so the record says where a run ran, or
+  at dispatch, so today's config decides). sewers names the runner in the
+  DAG and keeps only the *details* that differ between environments
+  (context, namespace, network) in an environment file, relying on
+  dev/prod parity (the same runner everywhere) instead of portability.
 - **Detach vs cancel**: when a scheduler stops watching, it must let remote
   work run on (someone will reattach); when a user cancels, it must stop
   it. Conflating the two either kills work on every restart or leaks it on

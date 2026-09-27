@@ -109,7 +109,6 @@ fn main() {
         "describe" => answer(&Describe {
             protocol: 2,
             reattach: true,
-            payloads: vec![sewers_core::payload::CONTAINER.into()],
             poll_ms: std::env::var("SEWERS_K8S_POLL_MS")
                 .ok()
                 .and_then(|v| v.parse().ok()),
@@ -151,15 +150,7 @@ fn parse_config(config: &sewers_core::RunConfig) -> Result<Config, String> {
 
 fn prepare(req: PrepareRequest) -> PrepareResponse {
     let check = || -> Result<Config, String> {
-        let config = match req.payload.as_deref() {
-            None => req.config.clone(),
-            Some(sewers_core::payload::CONTAINER) => {
-                let payload = serde_json::from_value(Value::Object(req.config.clone()))
-                    .map_err(|e| e.to_string())?;
-                lower_container(payload, &req.settings)?
-            }
-            Some(other) => return Err(format!("can't run `{other}` tasks")),
-        };
+        let config = req.config.clone();
         let c = parse_config(&config)?;
         if c.image.trim().is_empty() {
             return Err("`image` must not be empty".into());
@@ -182,51 +173,6 @@ fn prepare(req: PrepareRequest) -> PrepareResponse {
         },
         Err(error) => PrepareResponse::Error { error },
     }
-}
-
-/// A portable container, run with the deployment's `settings` for
-/// Kubernetes (e.g. `namespace`, `service_account`). Its resources are
-/// requested, and its memory is also the limit (going over it is an
-/// OOMKill, a clear failure; CPU over the request is only throttled).
-fn lower_container(
-    p: sewers_core::payload::Container,
-    settings: &sewers_core::RunConfig,
-) -> Result<sewers_core::RunConfig, String> {
-    let mut c = settings.clone();
-    c.insert("image".into(), p.image.into());
-    if !p.command.is_empty() {
-        c.insert("command".into(), json!(p.command));
-    }
-    if !p.args.is_empty() {
-        c.insert("args".into(), json!(p.args));
-    }
-    // The deployment's variables, then the task's.
-    let mut env: BTreeMap<String, String> = match settings.get("env") {
-        Some(e) => serde_json::from_value(e.clone()).map_err(|e| format!("settings `env`: {e}"))?,
-        None => BTreeMap::new(),
-    };
-    env.extend(p.env);
-    if !env.is_empty() {
-        c.insert("env".into(), json!(env));
-    }
-    if let Some(r) = p.resources {
-        let mut requests = BTreeMap::new();
-        let mut limits = BTreeMap::new();
-        if let Some(cpu) = r.cpu {
-            sewers_core::payload::cpu_millis(&cpu)?;
-            requests.insert("cpu", cpu);
-        }
-        if let Some(memory) = r.memory {
-            sewers_core::payload::memory_bytes(&memory)?;
-            requests.insert("memory", memory.clone());
-            limits.insert("memory", memory);
-        }
-        c.insert(
-            "resources".into(),
-            json!({ "requests": requests, "limits": limits }),
-        );
-    }
-    Ok(c)
 }
 
 /// The Job for one attempt.

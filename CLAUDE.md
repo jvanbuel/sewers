@@ -46,7 +46,12 @@ with `npm run api:types` (CI fails if they differ).
 When changing the Dockerfile, compose files, example DAGs or CLI flags they
 use, also run `scripts/quickstart-test.sh` and
 `scripts/quickstart-test.sh deploy/compose/postgres.yml` (needs Docker; CI
-runs both).
+runs both). In this sandbox, start `dockerd`, build the image yourself and pass
+`QUICKSTART_NO_BUILD=1`: Docker Hub rate-limits, so point the `FROM`s at
+`mirror.gcr.io/library/…` in a copy of the Dockerfile, and build it with
+`--network host`, `--secret id=ca,src=/root/.ccr/ca-bundle.crt` and the
+`HTTPS_PROXY`/`https_proxy` build args (`-t sewers:local`); pull
+`postgres:16-alpine` from the mirror and tag it too.
 
 Postgres-backed tests (`sewers-store-postgres`, and the CLI's Postgres test)
 skip unless `SEWERS_TEST_POSTGRES_URL` points at a server, e.g.

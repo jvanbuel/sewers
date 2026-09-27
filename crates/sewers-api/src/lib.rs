@@ -154,6 +154,7 @@ fn api_routes() -> (OpenApiRouter<AppState>, OpenApiRouter<AppState>) {
         ))
         .routes(routes!(routes::list_dag_versions))
         .routes(routes!(routes::get_dag_version))
+        .routes(routes!(routes::diff_dag_version))
         .routes(routes!(routes::activate_dag_version))
         .routes(routes!(routes::trigger_run))
         .routes(routes!(routes::create_backfill))

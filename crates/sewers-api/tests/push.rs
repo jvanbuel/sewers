@@ -444,3 +444,53 @@ async fn archiving_takes_a_dag_out_of_service_until_restored() {
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn a_version_shows_what_it_changed() {
+    let api = Api::new().await;
+    let (_, v1) = api.push(ROOT, "etl", one_task()).await;
+    let v1 = v1["dag"]["dag_hash"].as_str().unwrap().to_owned();
+    let (_, v2) = api.push(ROOT, "etl", two_tasks()).await;
+    let v2 = v2["dag"]["dag_hash"].as_str().unwrap().to_owned();
+    let get = |path: String| {
+        let api = &api;
+        async move { api.call(ROOT, Method::GET, &path, None).await }
+    };
+
+    // Against the version before it, by default.
+    let (status, d) = get(format!("/api/v1/dags/etl/versions/{v2}/diff")).await;
+    assert_eq!(status, StatusCode::OK, "{d}");
+    assert_eq!(d["from"], v1.as_str());
+    assert_eq!(d["to"], v2.as_str());
+    assert_eq!(d["tasks_added"], json!(["b"]));
+    assert_eq!(d["tasks_removed"], json!([]));
+
+    // The first version has nothing before it.
+    let (_, d) = get(format!("/api/v1/dags/etl/versions/{v1}/diff")).await;
+    assert_eq!(d["from"], Value::Null);
+    assert_eq!(d["tasks_added"], json!(["a"]));
+
+    // Or against any other.
+    let (_, d) = get(format!("/api/v1/dags/etl/versions/{v1}/diff?against={v2}")).await;
+    assert_eq!(d["tasks_removed"], json!(["b"]));
+
+    // A version that was current again later still compares with what
+    // came before it the last time.
+    api.call(
+        ROOT,
+        Method::POST,
+        &format!("/api/v1/dags/etl/versions/{v1}/activate"),
+        None,
+    )
+    .await;
+    let (_, d) = get(format!("/api/v1/dags/etl/versions/{v1}/diff")).await;
+    assert_eq!(d["from"], v2.as_str());
+    assert_eq!(d["tasks_removed"], json!(["b"]));
+
+    for path in [
+        "/api/v1/dags/etl/versions/0000/diff".to_owned(),
+        format!("/api/v1/dags/etl/versions/{v1}/diff?against=0000"),
+    ] {
+        assert_eq!(get(path.clone()).await.0, StatusCode::NOT_FOUND, "{path}");
+    }
+}

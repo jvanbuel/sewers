@@ -206,6 +206,17 @@ describe("api", () => {
       });
     });
 
+    it("compares a version with another", async () => {
+      const { api: a, calls } = api({
+        "GET /api/v1/dags/etl/versions/h2/diff": () =>
+          json({ from: "h1", to: "h2", fields: [], tasks_added: ["b"], tasks_removed: [], tasks_changed: [] }),
+      });
+      expect((await a.diff("etl", "h2", "h1")).tasks_added).toEqual(["b"]);
+      expect(new URL(BASE + calls[0].url).searchParams.get("against")).toBe("h1");
+      await a.diff("etl", "h2");
+      expect(new URL(BASE + calls[1].url).searchParams.get("against")).toBeNull();
+    });
+
     it("archives and restores DAGs, and lists archived ones on request", async () => {
       const { api: a, calls } = api({
         "DELETE /api/v1/dags/etl": () => json({ archived: true }),

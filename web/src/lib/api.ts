@@ -10,6 +10,7 @@ export type DagDetail = S["DagDetail"];
 export type DagVersion = S["DagVersion"];
 export type DagDefinition = S["DagDefinition"];
 export type PushedDag = S["PushedDag"];
+export type DagDiff = S["DagDiff"];
 export type Graph = S["Graph"];
 export type Grid = S["Grid"];
 export type RunList = S["RunList"];
@@ -183,6 +184,13 @@ export function createApi(opts: ApiOptions = {}) {
       ok(
         client.GET("/api/v1/dags/{dag}/versions/{hash}", {
           params: { path: { dag, hash } },
+        }),
+      ),
+    /** What version `hash` changed, from `against` (default: the one before). */
+    diff: (dag: string, hash: string, against?: string) =>
+      ok(
+        client.GET("/api/v1/dags/{dag}/versions/{hash}/diff", {
+          params: { path: { dag, hash }, query: against ? { against } : {} },
         }),
       ),
     /** Makes an earlier definition of `dag` current again. */

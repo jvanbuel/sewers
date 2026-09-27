@@ -139,7 +139,8 @@ Tests:
   suite's `archives_and_restores_dags`, the daemon's
   `archived_dags_are_not_served_until_restored`, the API's
   `archiving_takes_a_dag_out_of_service_until_restored`, the CLI's
-  `archive_takes_a_dag_out_of_service`.
+  `archive_takes_a_dag_out_of_service`. Diffs between versions:
+  `crates/sewers-core/src/diff.rs`, the API's `a_version_shows_what_it_changed`.
 - Notifications: `crates/sewers-notify/tests/notify.rs` (a real scheduler
   and a local webhook server), the conformance suite's
   `claims_each_notification_once`, the environment file's parsing in

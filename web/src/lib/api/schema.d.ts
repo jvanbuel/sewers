@@ -281,6 +281,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/dags/{dag}/versions/{hash}/diff": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** What a version of a DAG changed. */
+        get: operations["diff_dag_version"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/events": {
         parameters: {
             query?: never;
@@ -794,6 +811,16 @@ export interface components {
             /** @description In execution order. */
             tasks: components["schemas"]["TaskDef"][];
         };
+        /** @description What a version changed, from `from` (null: nothing before it) to `to`. */
+        DagDiff: {
+            /** @description The DAG's own settings. */
+            fields: components["schemas"]["FieldChange"][];
+            from?: string | null;
+            tasks_added: string[];
+            tasks_changed: components["schemas"]["TaskChange"][];
+            tasks_removed: string[];
+            to: string;
+        };
         DagList: {
             dags: components["schemas"]["DagSummary"][];
         };
@@ -860,6 +887,16 @@ export interface components {
          * @enum {string}
          */
         FailureKind: "user" | "external" | "timeout" | "task" | "unknown";
+        /**
+         * @description A setting that differs between two definitions; `old` or `new` is
+         *     missing if it was added or removed.
+         */
+        FieldChange: {
+            new?: unknown;
+            old?: unknown;
+            /** @description Dotted path, e.g. `run.image`; lists are compared whole. */
+            path: string;
+        };
         Graph: {
             edges: components["schemas"]["GraphEdge"][];
             /** @description In execution order. */
@@ -1090,6 +1127,10 @@ export interface components {
         };
         /** @enum {string} */
         RunState: "queued" | "running" | "success" | "failed";
+        TaskChange: {
+            fields: components["schemas"]["FieldChange"][];
+            task_id: string;
+        };
         /** @description A task of a DAG definition. */
         TaskDef: {
             depends_on: string[];
@@ -1887,6 +1928,44 @@ export interface operations {
             };
             /** @description One of its outputs is now written by another DAG */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    diff_dag_version: {
+        parameters: {
+            query?: {
+                /**
+                 * @description The version to compare with; default: the one current before
+                 *     `hash` (the last time it became current).
+                 */
+                against?: string | null;
+            };
+            header?: never;
+            path: {
+                /** @description DAG name */
+                dag: string;
+                /** @description The version's `dag_hash` */
+                hash: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DagDiff"];
+                };
+            };
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

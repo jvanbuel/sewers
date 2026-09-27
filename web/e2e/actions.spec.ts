@@ -180,6 +180,12 @@ test("a pushed version shows up, and an earlier one can be made current again", 
   await expect(rows.nth(1)).toContainText("admin");
   await expect(rows.nth(2)).toContainText(first.slice(0, 12));
 
+  await rows.nth(1).getByRole("button", { name: "Changes" }).click();
+  const changes = page.getByRole("region", { name: /^Changes in/ });
+  await expect(changes).toContainText("description");
+  await expect(changes).toContainText('"Second version"');
+  await rows.nth(1).getByRole("button", { name: "Hide changes" }).click();
+
   await rows.nth(2).getByRole("button", { name: "View" }).click();
   await expect(page.locator("pre")).toContainText('"name": "orders"');
 

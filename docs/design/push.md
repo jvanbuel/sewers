@@ -66,8 +66,9 @@ that cost would be sewers' too.
 - **The API needs the schedulers' runners and file layout** to check pushed
   DAGs: a standalone `sewers api` must be given the same `--plugin-dir`
   and a `--dag-root` matching the schedulers'.
-- **No diff between versions** in the API or UI yet; each version's
-  definition can be read, and compared by hand.
+- **Diffs are structural, not textual**: settings by path and tasks by
+  id (`sewers_core::diff`), so moving a task in a file or reformatting it
+  isn't a change, but lists (`depends_on`, `command`) are compared whole.
 
 ## Tests
 

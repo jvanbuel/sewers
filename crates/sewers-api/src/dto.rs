@@ -542,6 +542,59 @@ pub struct DagVersionList {
     pub versions: Vec<DagVersion>,
 }
 
+/// A setting that differs between two definitions; `old` or `new` is
+/// missing if it was added or removed.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct FieldChange {
+    /// Dotted path, e.g. `run.image`; lists are compared whole.
+    pub path: String,
+    pub old: Option<serde_json::Value>,
+    pub new: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct TaskChange {
+    pub task_id: String,
+    pub fields: Vec<FieldChange>,
+}
+
+/// What a version changed, from `from` (null: nothing before it) to `to`.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct DagDiff {
+    pub from: Option<String>,
+    pub to: String,
+    /// The DAG's own settings.
+    pub fields: Vec<FieldChange>,
+    pub tasks_added: Vec<String>,
+    pub tasks_removed: Vec<String>,
+    pub tasks_changed: Vec<TaskChange>,
+}
+
+impl DagDiff {
+    pub(crate) fn new(from: Option<String>, to: String, d: sewers_core::diff::DagDiff) -> Self {
+        let field = |f: sewers_core::diff::FieldChange| FieldChange {
+            path: f.path,
+            old: f.old,
+            new: f.new,
+        };
+        Self {
+            from,
+            to,
+            fields: d.fields.into_iter().map(field).collect(),
+            tasks_added: d.tasks_added,
+            tasks_removed: d.tasks_removed,
+            tasks_changed: d
+                .tasks_changed
+                .into_iter()
+                .map(|t| TaskChange {
+                    task_id: t.task_id,
+                    fields: t.fields.into_iter().map(field).collect(),
+                })
+                .collect(),
+        }
+    }
+}
+
 /// A definition of a DAG, as stored: relative paths resolved.
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct DagDefinition {

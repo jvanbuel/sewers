@@ -835,6 +835,22 @@ describe("DagVersions", () => {
       changed: true,
       dag: detail({ dag_hash: "h1bbbbbbbbbbbbbbbb" }),
     })),
+    diff: vi.fn(async (_: string, hash: string, against?: string) => ({
+      from: against ?? null,
+      to: hash,
+      fields: [{ path: "schedule", old: "0 3 * * *", new: "0 4 * * *" }],
+      tasks_added: ["check"],
+      tasks_removed: [],
+      tasks_changed: [
+        {
+          task_id: "load",
+          fields: [
+            { path: "run.image", old: "etl:1.3", new: "etl:1.4" },
+            { path: "run.namespace", old: "data", new: null },
+          ],
+        },
+      ],
+    })),
   });
 
   it("lists versions, newest first, marking the current one", async () => {
@@ -859,6 +875,28 @@ describe("DagVersions", () => {
     await fireEvent.click(within(row).getByRole("button", { name: /view/i }));
     await screen.findByText(/"name": "orders"/);
     expect(a.version).toHaveBeenCalledWith("orders", "h1bbbbbbbbbbbbbbbb");
+  });
+
+  it("shows what a version changed from the one before it", async () => {
+    const a = api();
+    render(DagVersions, { dag: detail(), api: a });
+    await screen.findByText("h2aaaaaaaaaa");
+    const row = screen.getAllByRole("row")[1];
+    await fireEvent.click(within(row).getByRole("button", { name: /changes/i }));
+    const changes = await screen.findByRole("region", { name: /changes in h2aaaaaaaaaa/i });
+    expect(a.diff).toHaveBeenCalledWith(
+      "orders",
+      "h2aaaaaaaaaaaaaaaa",
+      "h1bbbbbbbbbbbbbbbb",
+    );
+    const text = changes.textContent!;
+    expect(text).toContain("h1bbbbbbbbbb");
+    expect(text).toContain("schedule");
+    expect(text).toContain('"0 4 * * *"');
+    expect(text).toContain("check");
+    expect(text).toContain("run.image");
+    expect(text).toContain('"etl:1.4"');
+    expect(text).toContain("run.namespace");
   });
 
   it("makes an earlier version current", async () => {

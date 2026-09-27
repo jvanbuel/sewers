@@ -745,6 +745,48 @@ pub(crate) async fn get_dag_version(
     }))
 }
 
+#[derive(Debug, Deserialize, IntoParams)]
+pub(crate) struct DiffQuery {
+    /// The version to compare with; default: the one current before
+    /// `hash` (the last time it became current).
+    against: Option<String>,
+}
+
+/// What a version of a DAG changed.
+#[utoipa::path(get, path = "/api/v1/dags/{dag}/versions/{hash}/diff", tag = "dags",
+    params(
+        ("dag" = String, Path, description = "DAG name"),
+        ("hash" = String, Path, description = "The version's `dag_hash`"),
+        DiffQuery,
+    ),
+    responses((status = OK, body = crate::dto::DagDiff), (status = NOT_FOUND, body = Problem)))]
+pub(crate) async fn diff_dag_version(
+    State(state): State<AppState>,
+    principal: axum::Extension<Principal>,
+    Path((name, hash)): Path<(String, String)>,
+    Query(query): Query<DiffQuery>,
+) -> ApiResult<Json<crate::dto::DagDiff>> {
+    state.authorize(&principal, Action::Read, Resource::Dag(name.clone()))?;
+    let to = state.version(&name, &hash).await?;
+    let from = match query.against {
+        Some(against) => Some(against),
+        None => {
+            let versions = state.store.dag_versions(&name, usize::MAX).await?;
+            versions
+                .iter()
+                .position(|v| v.dag_hash == hash)
+                .and_then(|i| versions.get(i + 1))
+                .map(|v| v.dag_hash.clone())
+        }
+    };
+    let before = match &from {
+        Some(h) => Some(state.version(&name, h).await?),
+        None => None,
+    };
+    let d = sewers_core::diff::diff(before.as_ref(), &to);
+    Ok(Json(crate::dto::DagDiff::new(from, hash, d)))
+}
+
 /// Make an earlier definition of a DAG its current one again (a new
 /// version, like a push).
 #[utoipa::path(post, path = "/api/v1/dags/{dag}/versions/{hash}/activate", tag = "dags",

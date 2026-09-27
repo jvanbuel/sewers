@@ -1060,6 +1060,67 @@
         }
       }
     },
+    "/api/v1/dags/{dag}/versions/{hash}/diff": {
+      "get": {
+        "tags": [
+          "dags"
+        ],
+        "summary": "What a version of a DAG changed.",
+        "operationId": "diff_dag_version",
+        "parameters": [
+          {
+            "name": "dag",
+            "in": "path",
+            "description": "DAG name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "hash",
+            "in": "path",
+            "description": "The version's `dag_hash`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "against",
+            "in": "query",
+            "description": "The version to compare with; default: the one current before\n`hash` (the last time it became current).",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DagDiff"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/events": {
       "get": {
         "tags": [
@@ -2725,6 +2786,53 @@
           }
         }
       },
+      "DagDiff": {
+        "type": "object",
+        "description": "What a version changed, from `from` (null: nothing before it) to `to`.",
+        "required": [
+          "to",
+          "fields",
+          "tasks_added",
+          "tasks_removed",
+          "tasks_changed"
+        ],
+        "properties": {
+          "fields": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FieldChange"
+            },
+            "description": "The DAG's own settings."
+          },
+          "from": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tasks_added": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "tasks_changed": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TaskChange"
+            }
+          },
+          "tasks_removed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "to": {
+            "type": "string"
+          }
+        }
+      },
       "DagList": {
         "type": "object",
         "required": [
@@ -2902,6 +3010,21 @@
           "task",
           "unknown"
         ]
+      },
+      "FieldChange": {
+        "type": "object",
+        "description": "A setting that differs between two definitions; `old` or `new` is\nmissing if it was added or removed.",
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "new": {},
+          "old": {},
+          "path": {
+            "type": "string",
+            "description": "Dotted path, e.g. `run.image`; lists are compared whole."
+          }
+        }
       },
       "Graph": {
         "type": "object",
@@ -3577,6 +3700,24 @@
           "success",
           "failed"
         ]
+      },
+      "TaskChange": {
+        "type": "object",
+        "required": [
+          "task_id",
+          "fields"
+        ],
+        "properties": {
+          "fields": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FieldChange"
+            }
+          },
+          "task_id": {
+            "type": "string"
+          }
+        }
       },
       "TaskDef": {
         "type": "object",

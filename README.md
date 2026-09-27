@@ -439,7 +439,10 @@ the current version changes nothing.
   directory, or `--dag-root`.
 - **Versions.** Every push that changes a DAG is a new version, kept with
   who pushed it and when (`GET /api/v1/dags/{dag}/versions`, and the DAG
-  page's *Versions* tab). Any earlier version can be made current again,
+  page's *Versions* tab), and what it changed: the DAG's settings, and
+  tasks added, removed or changed down to the setting
+  (`GET …/versions/{hash}/diff`, against the version before or
+  `?against=` another). Any earlier version can be made current again,
   which is a new version too. Runs keep the definition they were created
   with.
 - **`serve FILE…`** pushes its files once, at start, then serves everything

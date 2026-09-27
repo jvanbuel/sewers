@@ -69,6 +69,7 @@ where
     records_promotions(fresh().await).await;
     waiting_returns_at_once_when_changes_are_there(fresh().await).await;
     prunes_old_changes(fresh().await).await;
+    claims_each_notification_once(fresh().await).await;
     clears_tasks_of_finished_runs(fresh().await).await;
     refuses_to_clear_active_runs_or_unknown_tasks(fresh().await).await;
     marks_tasks_of_finished_runs(fresh().await).await;
@@ -1128,6 +1129,20 @@ async fn waiting_returns_at_once_when_changes_are_there(store: impl MetadataStor
     let first = store.change_head().await.unwrap().unwrap();
     store.create_run("r2", &two_task_dag("d")).await.unwrap();
     store.wait_for_changes(Some(&first)).await.unwrap();
+}
+
+async fn claims_each_notification_once(store: impl MetadataStore) {
+    assert!(store.claim_notification("slack:42").await.unwrap());
+    assert!(!store.claim_notification("slack:42").await.unwrap());
+    assert!(store.claim_notification("email:42").await.unwrap());
+    std::thread::sleep(Duration::from_millis(20));
+    let cutoff = chrono::Utc::now();
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(store.claim_notification("slack:43").await.unwrap());
+    // Claims older than the feed's changes are no longer needed.
+    assert_eq!(store.prune_notification_claims(cutoff).await.unwrap(), 2);
+    assert!(!store.claim_notification("slack:43").await.unwrap());
+    assert!(store.claim_notification("slack:42").await.unwrap());
 }
 
 async fn prunes_old_changes(store: impl MetadataStore) {

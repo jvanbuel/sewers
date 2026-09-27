@@ -1163,6 +1163,23 @@ pub trait MetadataStore: Clone + Send + Sync + 'static {
         before: DateTime<Utc>,
     ) -> impl Future<Output = Result<u64, StoreError>> + Send;
 
+    // --- Notifications ---
+
+    /// Records that this process sends the notification `key` (e.g. a
+    /// webhook's name and a change's cursor): true the first time, false if
+    /// any process claimed it before, so each is sent once however many
+    /// schedulers follow the change feed.
+    fn claim_notification(
+        &self,
+        key: &str,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Forgets claims made before `before`; returns how many.
+    fn prune_notification_claims(
+        &self,
+        before: DateTime<Utc>,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
     // --- DAG registry ---
 
     /// Makes `dag` the current definition of its name, storing its snapshot,

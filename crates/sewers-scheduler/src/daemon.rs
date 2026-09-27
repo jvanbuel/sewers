@@ -267,6 +267,10 @@ impl<S: MetadataStore> Daemon<S> {
                     if let Err(e) = self.sched.store().prune_changes(horizon).await {
                         tracing::warn!("could not prune the change feed: {e}");
                     }
+                    // Claims outlive the changes they were for.
+                    if let Err(e) = self.sched.store().prune_notification_claims(horizon).await {
+                        tracing::warn!("could not prune notification claims: {e}");
+                    }
                     let driving: HashSet<&str> = owners.values().map(|(_, r)| r.as_str()).collect();
                     let mut orphans = Vec::new();
                     let mut with_queue = BTreeSet::new();

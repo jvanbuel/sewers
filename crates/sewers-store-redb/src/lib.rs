@@ -46,6 +46,8 @@ const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
 const LAST_COMMAND_ID: &str = "last_command_id";
 /// DAG name -> JSON [`DagRecord`]
 const REGISTRY: TableDefinition<&str, &str> = TableDefinition::new("dag_registry");
+/// Notification key -> when it was claimed (µs since the epoch).
+const NOTIFICATION_CLAIMS: TableDefinition<&str, i64> = TableDefinition::new("notification_claims");
 /// (DAG name, when it became current in µs) -> [`DagVersion`] (JSON).
 const DAG_VERSIONS: TableDefinition<(&str, i64), &str> = TableDefinition::new("dag_versions");
 /// id -> JSON [`Materialization`]
@@ -454,6 +456,7 @@ impl RedbStore {
         db!(txn.open_table(POOL_SLOTS))?;
         db!(txn.open_table(POOL_WAITERS))?;
         db!(txn.open_table(BREAKERS))?;
+        db!(txn.open_table(NOTIFICATION_CLAIMS))?;
         migrate_producers(&txn)?;
         migrate_versions(&txn)?;
         // Files written before the indexes existed: build them once.
@@ -718,6 +721,41 @@ impl MetadataStore for RedbStore {
     async fn dag_versions(&self, name: &str, limit: usize) -> Result<Vec<DagVersion>, StoreError> {
         let name = name.to_owned();
         self.blocking(move |db| db.dag_versions(&name, limit)).await
+    }
+    async fn claim_notification(&self, key: &str) -> Result<bool, StoreError> {
+        let key = key.to_owned();
+        self.blocking(move |db| {
+            let txn = db!(db.db.begin_write())?;
+            let fresh = {
+                let mut claims = db!(txn.open_table(NOTIFICATION_CLAIMS))?;
+                let fresh = db!(claims.get(key.as_str()))?.is_none();
+                if fresh {
+                    db!(claims.insert(key.as_str(), Utc::now().timestamp_micros()))?;
+                }
+                fresh
+            };
+            db!(txn.commit())?;
+            Ok(fresh)
+        })
+        .await
+    }
+    async fn prune_notification_claims(
+        &self,
+        before: chrono::DateTime<chrono::Utc>,
+    ) -> Result<u64, StoreError> {
+        let before = before.timestamp_micros();
+        self.blocking(move |db| {
+            let txn = db!(db.db.begin_write())?;
+            let n = {
+                let mut claims = db!(txn.open_table(NOTIFICATION_CLAIMS))?;
+                let n = db!(claims.len())?;
+                db!(claims.retain(|_, at| at >= before))?;
+                n - db!(claims.len())?
+            };
+            db!(txn.commit())?;
+            Ok(n)
+        })
+        .await
     }
     async fn list_dags(&self) -> Result<Vec<DagRecord>, StoreError> {
         self.blocking(Inner::list_dags).await

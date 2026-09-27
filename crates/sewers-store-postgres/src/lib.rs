@@ -2095,6 +2095,31 @@ impl MetadataStore for PgStore {
             .collect()
     }
 
+    async fn claim_notification(&self, key: &str) -> Result<bool, StoreError> {
+        let inserted = sqlx::query(
+            "INSERT INTO notification_claims (key, claimed_at) VALUES ($1, now())
+             ON CONFLICT (key) DO NOTHING",
+        )
+        .bind(key)
+        .execute(&self.pool)
+        .await
+        .map_err(backend)?
+        .rows_affected();
+        Ok(inserted == 1)
+    }
+    async fn prune_notification_claims(
+        &self,
+        before: chrono::DateTime<chrono::Utc>,
+    ) -> Result<u64, StoreError> {
+        Ok(
+            sqlx::query("DELETE FROM notification_claims WHERE claimed_at < $1")
+                .bind(before)
+                .execute(&self.pool)
+                .await
+                .map_err(backend)?
+                .rows_affected(),
+        )
+    }
     async fn list_dags(&self) -> Result<Vec<DagRecord>, StoreError> {
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {DAG_COLUMNS} FROM dags ORDER BY name COLLATE \"C\""

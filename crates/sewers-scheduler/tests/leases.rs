@@ -432,6 +432,15 @@ impl MetadataStore for Stealable {
     ) -> Result<Vec<sewers_core::DagVersion>, StoreError> {
         self.inner.dag_versions(name, limit).await
     }
+    async fn claim_notification(&self, key: &str) -> Result<bool, StoreError> {
+        self.inner.claim_notification(key).await
+    }
+    async fn prune_notification_claims(
+        &self,
+        before: chrono::DateTime<chrono::Utc>,
+    ) -> Result<u64, StoreError> {
+        self.inner.prune_notification_claims(before).await
+    }
     async fn list_dags(&self) -> Result<Vec<DagRecord>, StoreError> {
         self.inner.list_dags().await
     }

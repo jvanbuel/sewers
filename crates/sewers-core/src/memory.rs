@@ -31,6 +31,8 @@ struct Inner {
     /// Snapshots by hash.
     dags: HashMap<String, DagSpec>,
     registry: BTreeMap<String, DagRecord>,
+    /// Notification key -> when it was claimed.
+    notification_claims: BTreeMap<String, chrono::DateTime<Utc>>,
     /// Per DAG, its definitions, oldest first.
     versions: BTreeMap<String, Vec<crate::store::DagVersion>>,
     active: BTreeSet<String>,
@@ -761,6 +763,23 @@ impl MetadataStore for MemoryStore {
         let db = self.lock();
         let versions = db.versions.get(name).map(Vec::as_slice).unwrap_or_default();
         Ok(versions.iter().rev().take(limit).cloned().collect())
+    }
+    async fn claim_notification(&self, key: &str) -> Result<bool, StoreError> {
+        let mut db = self.lock();
+        if db.notification_claims.contains_key(key) {
+            return Ok(false);
+        }
+        db.notification_claims.insert(key.to_owned(), Utc::now());
+        Ok(true)
+    }
+    async fn prune_notification_claims(
+        &self,
+        before: chrono::DateTime<chrono::Utc>,
+    ) -> Result<u64, StoreError> {
+        let mut db = self.lock();
+        let n = db.notification_claims.len();
+        db.notification_claims.retain(|_, at| *at >= before);
+        Ok((n - db.notification_claims.len()) as u64)
     }
     async fn list_dags(&self) -> Result<Vec<DagRecord>, StoreError> {
         Ok(self.lock().registry.values().cloned().collect())

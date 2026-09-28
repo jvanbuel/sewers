@@ -50,6 +50,11 @@ export class DagBuilder {
   readonly #options: DagOptions;
   readonly #tasks: Task[] = [];
 
+  /** How sewers finds the DAG a module exports (see `sewers_core::source`). */
+  get [Symbol.for("sewers.dag")](): true {
+    return true;
+  }
+
   constructor(name: string, options: DagOptions = {}) {
     this.name = name;
     this.#options = options;

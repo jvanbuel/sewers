@@ -69,6 +69,9 @@ def dag(name: str, **options: Unpack[DagOptions]) -> DagBuilder:
 class DagBuilder:
     """A DAG being written."""
 
+    #: How sewers finds the DAG a file defines (see ``sewers_core::source``).
+    __sewers_dag__ = True
+
     def __init__(self, name: str, **options: Unpack[DagOptions]) -> None:
         self.name = name
         self._options = options

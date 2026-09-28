@@ -111,7 +111,7 @@ breaker counts it: `user` (the task's own fault: not retried), `external`
 (something it depends on), `timeout`, `task` (a bug in it) or `unknown`
 (the default). A `run` that exits without an answer fails as `unknown`.
 
-sewers enforces `timeout_secs` itself, counted from `started_at`: when it
+sewers enforces a task's `timeout` itself (`timeout_secs` in the request), counted from `started_at`: when it
 runs out, sewers kills the `run` process and calls `cancel`.
 
 ### `cancel`

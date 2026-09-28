@@ -114,6 +114,9 @@ export interface WasmRun {
 /** How the task runs: a runner `type`, and that runner's settings. */
 export type Run = DockerRun | EmptyRun | K8sRun | ProcessRun | WasmRun;
 
+/** Whole seconds (`90`), or amounts with units `d`, `h`, `m`, `s` (`"5m"`, `"1h30m"`). */
+export type Duration = number | string;
+
 /** When a task may run, given how its upstreams ended. */
 export type TriggerRule =
   /** Every upstream succeeded (the default). */
@@ -138,7 +141,7 @@ export interface Task {
   /** Tasks that must end first (see `trigger_rule`). */
   depends_on?: string[];
   /** Upper bound on a backed-off retry delay (default one day). */
-  max_retry_delay_secs?: number | null;
+  max_retry_delay?: Duration | null;
   /**
    * Assets this task writes (keys like `lake/orders`). When it succeeds,
    * each is recorded as materialised for the run's partition.
@@ -154,14 +157,14 @@ export interface Task {
   /** Overrides the DAG's default retries. */
   retries?: number | null;
   /** Overrides the DAG's default retry delay. */
-  retry_delay_secs?: number | null;
+  retry_delay?: Duration | null;
   /**
    * Double the retry delay after each failed attempt (up to
-   * `max_retry_delay_secs`), waiting between half and all of it.
+   * `max_retry_delay`), waiting between half and all of it.
    */
   retry_exponential_backoff?: boolean | null;
-  /** Seconds an attempt may run before it fails as `timeout`. */
-  timeout_secs?: number | null;
+  /** How long an attempt may run before it fails as `timeout`. */
+  timeout?: Duration | null;
   /** When the task may run given its upstreams' outcomes. */
   trigger_rule?: TriggerRule;
 }
@@ -172,17 +175,17 @@ export type TaskOptions = Omit<Task, "id" | "run">;
 /** Settings every task of the DAG gets unless it sets its own. */
 export interface TaskDefaults {
   /** Upper bound on a backed-off retry delay (default one day). */
-  max_retry_delay_secs?: number | null;
+  max_retry_delay?: Duration | null;
   /** The pool tasks join unless they name their own. */
   pool?: string | null;
   /** Retries after a failed attempt (default 0). */
   retries?: number | null;
-  /** Seconds to wait before a retry (default 0). */
-  retry_delay_secs?: number | null;
+  /** How long to wait before a retry (default none). */
+  retry_delay?: Duration | null;
   /** Double the retry delay after each failed attempt. */
   retry_exponential_backoff?: boolean | null;
-  /** Seconds an attempt may run before it fails as `timeout`. */
-  timeout_secs?: number | null;
+  /** How long an attempt may run before it fails as `timeout`. */
+  timeout?: Duration | null;
 }
 
 export interface Daily {

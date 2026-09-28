@@ -186,7 +186,7 @@ The metadata store is where orchestrators live or die.
 Things fail: tasks crash, machines die, networks partition. The vocabulary:
 
 - **Retries** with a **delay** (often exponential **backoff**). In sewers:
-  `retries` and `retry_delay_secs`, state `up_for_retry`.
+  `retries` and `retry_delay`, state `up_for_retry`.
 - **The thundering herd**: when many tasks fail together (the warehouse
   went down), a fixed retry delay makes them all come back together, and
   knock it over again. *Backoff* lowers the rate over time; *jitter*

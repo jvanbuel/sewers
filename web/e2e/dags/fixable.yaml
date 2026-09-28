@@ -1,7 +1,7 @@
 name: fixable
 description: Fails the first attempt of each run; clearing it succeeds.
 defaults:
-  retry_delay_secs: 0
+  retry_delay: 0
 tasks:
   - id: fix
     run:

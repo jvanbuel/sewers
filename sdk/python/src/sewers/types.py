@@ -15,6 +15,7 @@ __all__ = [
     "WasmRunPreopen",
     "WasmRun",
     "Run",
+    "Duration",
     "TriggerRule",
     "Task",
     "TaskOptions",
@@ -157,6 +158,10 @@ Run: TypeAlias = DockerRun | EmptyRun | K8sRun | ProcessRun | WasmRun
 """How the task runs: a runner `type`, and that runner's settings."""
 
 
+Duration: TypeAlias = int | str
+"""Whole seconds (`90`), or amounts with units `d`, `h`, `m`, `s` (`"5m"`, `"1h30m"`)."""
+
+
 TriggerRule: TypeAlias = Literal[
     "all_success",
     "all_done",
@@ -186,7 +191,7 @@ class Task(TypedDict):
     #: Tasks that must end first (see `trigger_rule`).
     depends_on: NotRequired[list[str]]
     #: Upper bound on a backed-off retry delay (default one day).
-    max_retry_delay_secs: NotRequired[int | None]
+    max_retry_delay: NotRequired[Duration | None]
     #: Assets this task writes (keys like `lake/orders`). When it succeeds,
     #: each is recorded as materialised for the run's partition.
     outputs: NotRequired[list[str]]
@@ -198,12 +203,12 @@ class Task(TypedDict):
     #: Overrides the DAG's default retries.
     retries: NotRequired[int | None]
     #: Overrides the DAG's default retry delay.
-    retry_delay_secs: NotRequired[int | None]
+    retry_delay: NotRequired[Duration | None]
     #: Double the retry delay after each failed attempt (up to
-    #: `max_retry_delay_secs`), waiting between half and all of it.
+    #: `max_retry_delay`), waiting between half and all of it.
     retry_exponential_backoff: NotRequired[bool | None]
-    #: Seconds an attempt may run before it fails as `timeout`.
-    timeout_secs: NotRequired[int | None]
+    #: How long an attempt may run before it fails as `timeout`.
+    timeout: NotRequired[Duration | None]
     #: When the task may run given its upstreams' outcomes.
     trigger_rule: NotRequired[TriggerRule]
 
@@ -214,7 +219,7 @@ class TaskOptions(TypedDict):
     #: Tasks that must end first (see `trigger_rule`).
     depends_on: NotRequired[list[str]]
     #: Upper bound on a backed-off retry delay (default one day).
-    max_retry_delay_secs: NotRequired[int | None]
+    max_retry_delay: NotRequired[Duration | None]
     #: Assets this task writes (keys like `lake/orders`). When it succeeds,
     #: each is recorded as materialised for the run's partition.
     outputs: NotRequired[list[str]]
@@ -226,12 +231,12 @@ class TaskOptions(TypedDict):
     #: Overrides the DAG's default retries.
     retries: NotRequired[int | None]
     #: Overrides the DAG's default retry delay.
-    retry_delay_secs: NotRequired[int | None]
+    retry_delay: NotRequired[Duration | None]
     #: Double the retry delay after each failed attempt (up to
-    #: `max_retry_delay_secs`), waiting between half and all of it.
+    #: `max_retry_delay`), waiting between half and all of it.
     retry_exponential_backoff: NotRequired[bool | None]
-    #: Seconds an attempt may run before it fails as `timeout`.
-    timeout_secs: NotRequired[int | None]
+    #: How long an attempt may run before it fails as `timeout`.
+    timeout: NotRequired[Duration | None]
     #: When the task may run given its upstreams' outcomes.
     trigger_rule: NotRequired[TriggerRule]
 
@@ -240,17 +245,17 @@ class TaskDefaults(TypedDict):
     """Settings every task of the DAG gets unless it sets its own."""
 
     #: Upper bound on a backed-off retry delay (default one day).
-    max_retry_delay_secs: NotRequired[int | None]
+    max_retry_delay: NotRequired[Duration | None]
     #: The pool tasks join unless they name their own.
     pool: NotRequired[str | None]
     #: Retries after a failed attempt (default 0).
     retries: NotRequired[int | None]
-    #: Seconds to wait before a retry (default 0).
-    retry_delay_secs: NotRequired[int | None]
+    #: How long to wait before a retry (default none).
+    retry_delay: NotRequired[Duration | None]
     #: Double the retry delay after each failed attempt.
     retry_exponential_backoff: NotRequired[bool | None]
-    #: Seconds an attempt may run before it fails as `timeout`.
-    timeout_secs: NotRequired[int | None]
+    #: How long an attempt may run before it fails as `timeout`.
+    timeout: NotRequired[Duration | None]
 
 
 class Daily(TypedDict):

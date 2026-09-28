@@ -15,6 +15,7 @@ pub mod asset;
 pub mod breaker;
 pub mod dag;
 pub mod diff;
+pub mod duration;
 pub mod environment;
 pub mod logs;
 mod memory;

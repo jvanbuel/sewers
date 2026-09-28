@@ -5,7 +5,7 @@ import { dag, process, wasm } from "../../sdk/typescript/src/index.ts";
 const etl = dag("etl_ts", {
   description: "Extract two sources in parallel, transform in Wasm, then load.",
   max_active_tasks: 4,
-  defaults: { retries: 1, retry_delay_secs: 1, timeout_secs: 60 },
+  defaults: { retries: 1, retry_delay: 1, timeout: 60 },
 });
 
 const orders = etl.task(
@@ -24,7 +24,7 @@ const transform = etl.task(
 );
 etl.task("load", process({ command: ["sh", "-c", "echo loading; sleep 2; echo done"] }), {
   after: [transform],
-  timeout_secs: 30,
+  timeout: 30,
 });
 
 etl.emit();

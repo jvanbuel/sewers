@@ -2,7 +2,7 @@ name: demo
 description: End-to-end test DAG.
 schedule: "*/2 * * * * *"
 defaults:
-  retry_delay_secs: 0
+  retry_delay: 0
 tasks:
   - id: greet
     run: { type: process, command: [sh, -c, "echo hello e2e"] }

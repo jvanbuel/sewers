@@ -135,7 +135,7 @@ does not depend on the YAML file on disk.
 - **WASI capabilities are opt-in**: only the declared `args`, `env` and
   `preopens` (optionally read-only) are visible; nothing is inherited, and
   there is no network access.
-- **CPU**: `fuel` gives a deterministic instruction budget; `timeout_secs` is
+- **CPU**: `fuel` gives a deterministic instruction budget; `timeout` is
   enforced with epoch interruption (10 ms granularity). Fuel metering is
   costly (a tight loop ran ~3x slower), so only tasks that set `fuel` run on
   the metered engine. Either traps the
@@ -159,10 +159,10 @@ max_active_runs: 1           # runs of this DAG executing at once (default 1)
 priority: 0                  # who gets a pool slot first (higher first; default 0)
 defaults:                    # inherited unless a task overrides them
   retries: 1
-  retry_delay_secs: 1
+  retry_delay: 1s              # durations: seconds (60) or with units (30s, 5m, 1h30m, 2d)
   retry_exponential_backoff: true   # 1 s, 2 s, 4 s… each waited for half to all of
-  max_retry_delay_secs: 300         #   it, so tasks failing together retry spread out
-  timeout_secs: 60
+  max_retry_delay: 5m          #   it, so tasks failing together retry spread out
+  timeout: 1m
 
 tasks:
   - id: extract
@@ -235,7 +235,7 @@ process each.
 ```yaml
 tasks:
   - id: load
-    timeout_secs: 3600
+    timeout: 1h
     retries: 2
     run:
       type: k8s
@@ -254,7 +254,7 @@ The Job (or container) is named after the attempt, and the plugin creates
 it or, if it already exists, attaches to it. So when a scheduler dies
 mid-task, the Job keeps running, and the scheduler that takes the run over *reattaches*
 to it (same attempt, same log) instead of counting it as failed and
-starting a second one. Cancelling the task or running past `timeout_secs`
+starting a second one. Cancelling the task or running past `timeout`
 deletes the Job. Kubernetes doesn't retry; sewers does, by the kind of
 failure: the container's exit code (read by `sysexits.h`), running out of
 memory and unusable images are the task's fault and aren't retried, an
@@ -739,7 +739,7 @@ retried. Tasks report it with their exit code, following `sysexits.h`
 | 64, 65, 66, 78 (usage, data, no input, configuration) | `user`: the task's own fault | no: it would fail the same way again |
 | 69, 75 (unavailable, temporary failure) | `external`: something it depends on | yes |
 | 70 (software) | `task`: a bug in it | yes |
-| killed at `timeout_secs` | `timeout`: too slow, or what it waits for is | yes |
+| killed at `timeout` | `timeout`: too slow, or what it waits for is | yes |
 | anything else (e.g. 1) | `unknown` | yes |
 
 A command that doesn't exist, or a pool that doesn't exist, is a `user`

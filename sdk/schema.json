@@ -20,6 +20,19 @@
       ],
       "type": "object"
     },
+    "Duration": {
+      "anyOf": [
+        {
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "pattern": "^([0-9]+[dhms])+$",
+          "type": "string"
+        }
+      ],
+      "description": "Whole seconds (`90`), or amounts with units `d`, `h`, `m`, `s` (`\"5m\"`, `\"1h30m\"`)."
+    },
     "Mapping": {
       "description": "Which input partitions a partition of an asset-triggered DAG needs.",
       "oneOf": [
@@ -518,14 +531,16 @@
           "description": "Unique within the DAG.",
           "type": "string"
         },
-        "max_retry_delay_secs": {
-          "description": "Upper bound on a backed-off retry delay (default one day).",
-          "format": "uint64",
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
+        "max_retry_delay": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Duration"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Upper bound on a backed-off retry delay (default one day)."
         },
         "outputs": {
           "description": "Assets this task writes (keys like `lake/orders`). When it succeeds,\neach is recorded as materialised for the run's partition.",
@@ -558,17 +573,19 @@
             "null"
           ]
         },
-        "retry_delay_secs": {
-          "description": "Overrides the DAG's default retry delay.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
+        "retry_delay": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Duration"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Overrides the DAG's default retry delay."
         },
         "retry_exponential_backoff": {
-          "description": "Double the retry delay after each failed attempt (up to\n`max_retry_delay_secs`), waiting between half and all of it.",
+          "description": "Double the retry delay after each failed attempt (up to\n`max_retry_delay`), waiting between half and all of it.",
           "type": [
             "boolean",
             "null"
@@ -578,14 +595,16 @@
           "$ref": "#/$defs/Run",
           "description": "How the task runs: a runner `type`, and its settings."
         },
-        "timeout_secs": {
-          "description": "Seconds an attempt may run before it fails as `timeout`.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
+        "timeout": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Duration"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How long an attempt may run before it fails as `timeout`."
         },
         "trigger_rule": {
           "$ref": "#/$defs/TriggerRule",
@@ -602,14 +621,16 @@
       "additionalProperties": false,
       "description": "Settings every task of the DAG gets unless it sets its own.",
       "properties": {
-        "max_retry_delay_secs": {
-          "description": "Upper bound on a backed-off retry delay (default one day).",
-          "format": "uint64",
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
+        "max_retry_delay": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Duration"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Upper bound on a backed-off retry delay (default one day)."
         },
         "pool": {
           "description": "The pool tasks join unless they name their own.",
@@ -627,14 +648,16 @@
             "null"
           ]
         },
-        "retry_delay_secs": {
-          "description": "Seconds to wait before a retry (default 0).",
-          "format": "uint64",
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
+        "retry_delay": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Duration"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How long to wait before a retry (default none)."
         },
         "retry_exponential_backoff": {
           "description": "Double the retry delay after each failed attempt.",
@@ -643,14 +666,16 @@
             "null"
           ]
         },
-        "timeout_secs": {
-          "description": "Seconds an attempt may run before it fails as `timeout`.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
+        "timeout": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Duration"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How long an attempt may run before it fails as `timeout`."
         }
       },
       "type": "object"

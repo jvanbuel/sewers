@@ -4,7 +4,7 @@ description: Says hello, then reports how many runs this instance has done.
 schedule: "*/15 * * * * *"
 defaults:
   retries: 1
-  timeout_secs: 30
+  timeout: 30
 
 tasks:
   - id: greet

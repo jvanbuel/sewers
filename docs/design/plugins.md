@@ -42,7 +42,7 @@ first.
   attempt's future when it stops watching (shutdown, lost lease) and when
   a task is cancelled; only in the second case does it now also call
   `TaskRunner::cancel`. For `process` both still kill the process group.
-- **The scheduler owns timeouts.** The plugin host counts `timeout_secs`
+- **The scheduler owns timeouts.** The plugin host counts `timeout`
   from the attempt's start (kept across reattaching), kills `run` and
   calls `cancel`. Plugins may also pass the deadline on (the Kubernetes
   plugin sets `activeDeadlineSeconds`), which holds even if no scheduler

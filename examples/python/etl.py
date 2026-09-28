@@ -10,7 +10,7 @@ etl = dag(
     "etl_py",
     description="Extract two sources in parallel, transform in Wasm, then load.",
     max_active_tasks=4,
-    defaults={"retries": 1, "retry_delay_secs": 1, "timeout_secs": 60},
+    defaults={"retries": 1, "retry_delay": 1, "timeout": 60},
 )
 
 orders = etl.task(
@@ -29,7 +29,7 @@ transform = etl.task(
 load = etl.task(
     "load",
     process(command=["sh", "-c", "echo loading; sleep 2; echo done"]),
-    timeout_secs=30,
+    timeout=30,
 )
 
 [orders, customers] >> transform >> load

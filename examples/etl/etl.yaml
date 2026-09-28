@@ -3,8 +3,8 @@ description: Extract two sources in parallel, transform in Wasm, then load.
 max_active_tasks: 4
 defaults:
   retries: 1
-  retry_delay_secs: 1
-  timeout_secs: 60
+  retry_delay: 1
+  timeout: 60
 
 tasks:
   - id: extract_orders
@@ -28,7 +28,7 @@ tasks:
 
   - id: load
     depends_on: [transform]
-    timeout_secs: 30
+    timeout: 30
     run:
       type: process
       command: [sh, -c, "echo loading; sleep 2; echo done"]

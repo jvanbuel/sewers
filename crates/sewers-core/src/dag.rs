@@ -151,17 +151,38 @@ pub struct TaskDefaults {
     /// Retries after a failed attempt (default 0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retries: Option<u32>,
-    /// Seconds to wait before a retry (default 0).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// How long to wait before a retry (default none).
+    #[serde(
+        rename = "retry_delay",
+        alias = "retry_delay_secs",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::duration::opt"
+    )]
+    #[schemars(with = "Option<crate::duration::Schema>")]
     pub retry_delay_secs: Option<u64>,
-    /// Seconds an attempt may run before it fails as `timeout`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// How long an attempt may run before it fails as `timeout`.
+    #[serde(
+        rename = "timeout",
+        alias = "timeout_secs",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::duration::opt"
+    )]
+    #[schemars(with = "Option<crate::duration::Schema>")]
     pub timeout_secs: Option<u64>,
     /// Double the retry delay after each failed attempt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_exponential_backoff: Option<bool>,
     /// Upper bound on a backed-off retry delay (default one day).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "max_retry_delay",
+        alias = "max_retry_delay_secs",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::duration::opt"
+    )]
+    #[schemars(with = "Option<crate::duration::Schema>")]
     pub max_retry_delay_secs: Option<u64>,
     /// The pool tasks join unless they name their own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -182,17 +203,38 @@ pub struct TaskSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retries: Option<u32>,
     /// Overrides the DAG's default retry delay.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "retry_delay",
+        alias = "retry_delay_secs",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::duration::opt"
+    )]
+    #[schemars(with = "Option<crate::duration::Schema>")]
     pub retry_delay_secs: Option<u64>,
-    /// Seconds an attempt may run before it fails as `timeout`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// How long an attempt may run before it fails as `timeout`.
+    #[serde(
+        rename = "timeout",
+        alias = "timeout_secs",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::duration::opt"
+    )]
+    #[schemars(with = "Option<crate::duration::Schema>")]
     pub timeout_secs: Option<u64>,
     /// Double the retry delay after each failed attempt (up to
-    /// `max_retry_delay_secs`), waiting between half and all of it.
+    /// `max_retry_delay`), waiting between half and all of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_exponential_backoff: Option<bool>,
     /// Upper bound on a backed-off retry delay (default one day).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "max_retry_delay",
+        alias = "max_retry_delay_secs",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::duration::opt"
+    )]
+    #[schemars(with = "Option<crate::duration::Schema>")]
     pub max_retry_delay_secs: Option<u64>,
     /// When the task may run given its upstreams' outcomes.
     #[serde(default, skip_serializing_if = "is_default")]
@@ -1550,5 +1592,40 @@ tasks:
         assert_eq!(ids(dag.downstream_positions(a).collect()), ["b", "c"]);
         assert_eq!(dag.upstream_positions(a).count(), 0);
         assert_eq!(dag.position("nope"), None);
+    }
+
+    #[test]
+    fn durations_are_seconds_or_amounts_with_units() {
+        let yaml = "name: d\ndefaults: { timeout: 1h30m, retry_delay: 30s, max_retry_delay: 3600 }\ntasks:\n  - { id: t, timeout: 5m, run: { type: empty } }\n  - { id: old, timeout_secs: 7, retry_delay_secs: 2, max_retry_delay_secs: 9, run: { type: empty } }\n";
+        let dag = Dag::from_yaml_str(yaml, Path::new("."), &registry()).unwrap();
+        let spec = dag.spec();
+        assert_eq!(spec.defaults.timeout_secs, Some(5400));
+        assert_eq!(spec.defaults.retry_delay_secs, Some(30));
+        assert_eq!(spec.defaults.max_retry_delay_secs, Some(3600));
+        assert_eq!(spec.tasks[0].timeout_secs, Some(300));
+        // The old names still load (files and stored versions).
+        let old = &spec.tasks[1];
+        assert_eq!(
+            (
+                old.timeout_secs,
+                old.retry_delay_secs,
+                old.max_retry_delay_secs
+            ),
+            (Some(7), Some(2), Some(9))
+        );
+        // Written back as seconds, under the new names.
+        let json = serde_json::to_value(spec).unwrap();
+        assert_eq!(json["defaults"]["timeout"], 5400);
+        assert_eq!(json["tasks"][1]["retry_delay"], 2);
+        assert!(json["tasks"][1].get("timeout_secs").is_none());
+
+        let err = Dag::from_yaml_str(
+            "name: d\ntasks:\n  - { id: t, timeout: 5 minutes, run: { type: empty } }\n",
+            Path::new("."),
+            &registry(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("5 minutes"), "{err}");
     }
 }

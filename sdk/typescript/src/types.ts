@@ -55,24 +55,24 @@ export interface K8sRun {
   /** Environment variables, next to the `SEWERS_*` ones. */
   env?: Record<string, string>;
   /** When to pull the image. */
-  image_pull_policy?: "Always" | "IfNotPresent" | "Never" | null;
+  imagePullPolicy?: "Always" | "IfNotPresent" | "Never" | null;
   /** Labels for the Job and its pod. */
   labels?: Record<string, string>;
   /** The Job's namespace; default: the context's. */
   namespace?: string | null;
   /** Labels a node must have to run the pod. */
-  node_selector?: Record<string, string>;
+  nodeSelector?: Record<string, string>;
   /**
    * How long an image may keep failing to pull before the attempt
    * fails as `external`, in seconds (default 300).
    */
-  pull_timeout_secs?: number | null;
+  pullTimeoutSecs?: number | null;
   /** The container's resource requests and limits. */
   resources?: K8sRunResources | null;
   /** The pod's service account. */
-  service_account?: string | null;
+  serviceAccount?: string | null;
   /** How long a finished Job is kept, in seconds (default 3600). */
-  ttl_secs?: number | null;
+  ttlSecs?: number | null;
 }
 
 /** Runs a program on the scheduler's host, in its own process group. */
@@ -91,7 +91,7 @@ export interface WasmRunPreopen {
   host: string;
   /** Where the guest sees it. */
   guest: string;
-  read_only?: boolean;
+  readOnly?: boolean;
 }
 
 /** Runs a WASI module in a sandbox, with bounded fuel and memory. */
@@ -106,7 +106,7 @@ export interface WasmRun {
   /** Instruction budget; the task traps once it is exhausted. */
   fuel?: number | null;
   /** Maximum size of any linear memory, in MiB. */
-  max_memory_mb?: number | null;
+  maxMemoryMb?: number | null;
   /** Host directories exposed to the guest. Nothing else is reachable. */
   preopens?: WasmRunPreopen[];
 }
@@ -139,9 +139,9 @@ export interface Task {
   /** How the task runs: a runner `type`, and its settings. */
   run: Run;
   /** Tasks that must end first (see `trigger_rule`). */
-  depends_on?: string[];
+  dependsOn?: string[];
   /** Upper bound on a backed-off retry delay (default one day). */
-  max_retry_delay?: Duration | null;
+  maxRetryDelay?: Duration | null;
   /**
    * Assets this task writes (keys like `lake/orders`). When it succeeds,
    * each is recorded as materialised for the run's partition.
@@ -157,16 +157,16 @@ export interface Task {
   /** Overrides the DAG's default retries. */
   retries?: number | null;
   /** Overrides the DAG's default retry delay. */
-  retry_delay?: Duration | null;
+  retryDelay?: Duration | null;
   /**
    * Double the retry delay after each failed attempt (up to
    * `max_retry_delay`), waiting between half and all of it.
    */
-  retry_exponential_backoff?: boolean | null;
+  retryExponentialBackoff?: boolean | null;
   /** How long an attempt may run before it fails as `timeout`. */
   timeout?: Duration | null;
   /** When the task may run given its upstreams' outcomes. */
-  trigger_rule?: TriggerRule;
+  triggerRule?: TriggerRule;
 }
 
 /** The optional fields of a `Task`. */
@@ -175,15 +175,15 @@ export type TaskOptions = Omit<Task, "id" | "run">;
 /** Settings every task of the DAG gets unless it sets its own. */
 export interface TaskDefaults {
   /** Upper bound on a backed-off retry delay (default one day). */
-  max_retry_delay?: Duration | null;
+  maxRetryDelay?: Duration | null;
   /** The pool tasks join unless they name their own. */
   pool?: string | null;
   /** Retries after a failed attempt (default 0). */
   retries?: number | null;
   /** How long to wait before a retry (default none). */
-  retry_delay?: Duration | null;
+  retryDelay?: Duration | null;
   /** Double the retry delay after each failed attempt. */
-  retry_exponential_backoff?: boolean | null;
+  retryExponentialBackoff?: boolean | null;
   /** How long an attempt may run before it fails as `timeout`. */
   timeout?: Duration | null;
 }
@@ -273,9 +273,9 @@ export interface Dag {
    * Upper bound on the number of this DAG's runs executing at once;
    * further runs wait `queued`.
    */
-  max_active_runs?: number;
+  maxActiveRuns?: number;
   /** Upper bound on the number of tasks of a single run executing at once. */
-  max_active_tasks?: number;
+  maxActiveTasks?: number;
   /**
    * Splits the DAG's runs, and the assets its tasks write, into
    * partitions; each run is for one of them.
@@ -342,4 +342,86 @@ export function process(settings: Omit<ProcessRun, "type">): ProcessRun {
  */
 export function wasm(settings: Omit<WasmRun, "type">): WasmRun {
   return { type: "wasm", ...settings };
+}
+
+// How DAG files spell each type's fields, and what types they hold.
+type Shape = string | null | { list: Shape } | { map: Shape } | { union: Shape[] };
+interface RecordShape {
+  fields: Record<string, [string, Shape]>;
+  tag?: [string, string];
+}
+const RECORDS: Record<string, RecordShape> = {
+  DockerRun: { fields: { type: ["type", null], image: ["image", null], args: ["args", null], command: ["command", null], cpus: ["cpus", null], env: ["env", null], memory: ["memory", null], network: ["network", null], pull: ["pull", null], user: ["user", null], volumes: ["volumes", null], workdir: ["workdir", null] }, tag: ["type", "docker"] },
+  EmptyRun: { fields: { type: ["type", null] }, tag: ["type", "empty"] },
+  K8sRunResources: { fields: { limits: ["limits", null], requests: ["requests", null] } },
+  K8sRun: { fields: { type: ["type", null], image: ["image", null], args: ["args", null], command: ["command", null], context: ["context", null], env: ["env", null], imagePullPolicy: ["image_pull_policy", null], labels: ["labels", null], namespace: ["namespace", null], nodeSelector: ["node_selector", null], pullTimeoutSecs: ["pull_timeout_secs", null], resources: ["resources", { union: ["K8sRunResources", null] }], serviceAccount: ["service_account", null], ttlSecs: ["ttl_secs", null] }, tag: ["type", "k8s"] },
+  ProcessRun: { fields: { type: ["type", null], command: ["command", null], cwd: ["cwd", null], env: ["env", null] }, tag: ["type", "process"] },
+  WasmRunPreopen: { fields: { host: ["host", null], guest: ["guest", null], readOnly: ["read_only", null] } },
+  WasmRun: { fields: { type: ["type", null], module: ["module", null], args: ["args", null], env: ["env", null], fuel: ["fuel", null], maxMemoryMb: ["max_memory_mb", null], preopens: ["preopens", { list: "WasmRunPreopen" }] }, tag: ["type", "wasm"] },
+  Task: { fields: { id: ["id", null], run: ["run", "Run"], dependsOn: ["depends_on", null], maxRetryDelay: ["max_retry_delay", null], outputs: ["outputs", null], pool: ["pool", null], priority: ["priority", null], retries: ["retries", null], retryDelay: ["retry_delay", null], retryExponentialBackoff: ["retry_exponential_backoff", null], timeout: ["timeout", null], triggerRule: ["trigger_rule", null] } },
+  TaskDefaults: { fields: { maxRetryDelay: ["max_retry_delay", null], pool: ["pool", null], retries: ["retries", null], retryDelay: ["retry_delay", null], retryExponentialBackoff: ["retry_exponential_backoff", null], timeout: ["timeout", null] } },
+  Daily: { fields: { start: ["start", null] } },
+  DailyPartitions: { fields: { daily: ["daily", "Daily"] } },
+  Hourly: { fields: { start: ["start", null] } },
+  HourlyPartitions: { fields: { hourly: ["hourly", "Hourly"] } },
+  Cron: { fields: { schedule: ["schedule", null], start: ["start", null] } },
+  CronPartitions: { fields: { cron: ["cron", "Cron"] } },
+  StaticPartitions: { fields: { static: ["static", null] } },
+  AssetSchedule: { fields: { assets: ["assets", null], mapping: ["mapping", null] } },
+  Dag: { fields: { name: ["name", null], tasks: ["tasks", { list: "Task" }], catchup: ["catchup", null], defaults: ["defaults", "TaskDefaults"], description: ["description", null], maxActiveRuns: ["max_active_runs", null], maxActiveTasks: ["max_active_tasks", null], partitions: ["partitions", { union: ["Partitions", null] }], priority: ["priority", null], schedule: ["schedule", { union: ["Schedule", null] }] } },
+};
+const ALIASES: Record<string, Shape> = {
+  Run: { union: ["DockerRun", "EmptyRun", "K8sRun", "ProcessRun", "WasmRun"] },
+  Partitions: { union: ["DailyPartitions", "HourlyPartitions", "CronPartitions", "StaticPartitions"] },
+  Schedule: { union: [null, "AssetSchedule"] },
+};
+
+/** The types `toWire` knows. */
+export type TypeName = "DockerRun" | "EmptyRun" | "K8sRunResources" | "K8sRun" | "ProcessRun" | "WasmRunPreopen" | "WasmRun" | "Task" | "TaskDefaults" | "Daily" | "DailyPartitions" | "Hourly" | "HourlyPartitions" | "Cron" | "CronPartitions" | "StaticPartitions" | "AssetSchedule" | "Dag" | "Run" | "Partitions" | "Schedule";
+
+const isObject = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+
+/** The record type of `union` that `value` is: by its tag, else by its keys. */
+function variant(value: Record<string, unknown>, union: Shape[]): RecordShape | undefined {
+  const records = union
+    .filter((s): s is string => typeof s === "string" && s in RECORDS)
+    .map((s) => RECORDS[s]);
+  return (
+    records.find((r) => r.tag !== undefined && value[r.tag[0]] === r.tag[1]) ??
+    records.find((r) => r.tag === undefined && Object.keys(value).every((k) => k in r.fields))
+  );
+}
+
+function convert(value: unknown, shape: Shape): unknown {
+  if (shape === null || value === null || value === undefined) return value;
+  if (typeof shape === "string") {
+    const record = RECORDS[shape];
+    if (record === undefined) return convert(value, ALIASES[shape] ?? null);
+    if (!isObject(value)) return value;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (v === undefined) continue;
+      const field = record.fields[k];
+      if (field === undefined) out[k] = v;
+      else out[field[0]] = convert(v, field[1]);
+    }
+    return out;
+  }
+  if ("list" in shape) return Array.isArray(value) ? value.map((v) => convert(v, shape.list)) : value;
+  if ("map" in shape) {
+    return isObject(value)
+      ? Object.fromEntries(Object.entries(value).map(([k, v]) => [k, convert(v, shape.map)]))
+      : value;
+  }
+  if (!isObject(value)) return value;
+  const record = variant(value, shape.union);
+  if (record === undefined) return value;
+  const name = Object.keys(RECORDS).find((n) => RECORDS[n] === record)!;
+  return convert(value, name);
+}
+
+/** `value`, a `type`, as DAG files spell it (`camelCase` back to `snake_case`). */
+export function toWire(value: unknown, type: TypeName): unknown {
+  return convert(value, type);
 }

@@ -4,6 +4,7 @@ task's ``run`` block."""
 
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import Any, Literal, NotRequired, TypeAlias, TypedDict, cast
 
 __all__ = [
@@ -158,7 +159,7 @@ Run: TypeAlias = DockerRun | EmptyRun | K8sRun | ProcessRun | WasmRun
 """How the task runs: a runner `type`, and that runner's settings."""
 
 
-Duration: TypeAlias = int | str
+Duration: TypeAlias = int | str | timedelta
 """Whole seconds (`90`), or amounts with units `d`, `h`, `m`, `s` (`"5m"`, `"1h30m"`)."""
 
 
@@ -401,8 +402,8 @@ def _run(kind: str, settings: dict[str, Any]) -> dict[str, Any]:
 
 
 def docker(
-    *,
     image: str,
+    *,
     args: list[str] | None = None,
     command: list[str] | None = None,
     cpus: float | None = None,
@@ -457,8 +458,8 @@ def empty() -> EmptyRun:
 
 
 def k8s(
-    *,
     image: str,
+    *,
     args: list[str] | None = None,
     command: list[str] | None = None,
     context: str | None = None,
@@ -511,8 +512,8 @@ def k8s(
 
 
 def process(
-    *,
     command: list[str],
+    *,
     cwd: str | None = None,
     env: dict[str, str] | None = None,
 ) -> ProcessRun:
@@ -534,8 +535,8 @@ def process(
 
 
 def wasm(
-    *,
     module: str,
+    *,
     args: list[str] | None = None,
     env: dict[str, str] | None = None,
     fuel: int | None = None,

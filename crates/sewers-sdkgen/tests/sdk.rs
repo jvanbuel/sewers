@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use sewers_sdkgen::{Output, outputs, standard_schema};
 
 fn root() -> PathBuf {
@@ -115,26 +115,32 @@ fn text(out: &std::process::Output) -> String {
 
 const GOOD_TS: &str = r#"
 import type { Dag } from "./types.ts";
-import { k8s, process, wasm } from "./types.ts";
+import { k8s, process, toWire, wasm } from "./types.ts";
 
 const dag: Dag = {
   name: "etl",
   schedule: "0 * * * *",
   partitions: { daily: { start: "2026-01-01" } },
-  defaults: { retries: 2 },
+  maxActiveTasks: 4,
+  defaults: { retries: 2, retryDelay: "30s", timeout: 600 },
   tasks: [
-    { id: "extract", run: process({ command: ["python", "extract.py"], env: { A: "1" } }) },
+    { id: "extract", run: process({ command: ["python", "extract.py"], env: { MY_VAR: "1" } }) },
     {
       id: "load",
-      depends_on: ["extract"],
-      trigger_rule: "all_done",
-      run: k8s({ image: "etl:1", resources: { limits: { memory: "2Gi" } }, image_pull_policy: "Never" }),
+      dependsOn: ["extract"],
+      triggerRule: "all_done",
+      run: k8s({
+        image: "etl:1",
+        resources: { limits: { memory: "2Gi" } },
+        imagePullPolicy: "Never",
+        nodeSelector: { "kubernetes.io/os": "linux" },
+      }),
     },
-    { id: "wasm", run: wasm({ module: "m.wasm", preopens: [{ host: "d", guest: "/d" }] }) },
+    { id: "wasm", run: wasm({ module: "m.wasm", maxMemoryMb: 64, preopens: [{ host: "d", guest: "/d", readOnly: true }] }) },
     { id: "noop", run: { type: "empty" } },
   ],
 };
-console.log(JSON.stringify(dag));
+console.log(JSON.stringify(toWire(dag, "Dag")));
 "#;
 
 const BAD_TS: &str = r#"
@@ -142,7 +148,7 @@ import type { Dag } from "./types.ts";
 import { process } from "./types.ts";
 
 export const a: Dag = { name: "a", tasks: [{ id: "t", run: process({ comand: ["x"] }) }] };
-export const b: Dag = { name: "b", tasks: [{ id: "t", run: { type: "empty" }, trigger_rule: "sometimes" }] };
+export const b: Dag = { name: "b", tasks: [{ id: "t", run: { type: "empty" }, triggerRule: "sometimes" }] };
 export const c: Dag = { name: "c", tasks: [{ id: "t", run: { type: "k8s" } }] };
 "#;
 
@@ -189,7 +195,20 @@ fn generated_typescript_checks_dags() {
     assert!(out.status.success(), "{}", text(&out));
     let dag: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(errors(&validator(), &dag), Vec::<String>::new());
-    assert_eq!(dag["tasks"][1]["run"]["type"], "k8s");
+    // Written as DAG files spell it; keys of maps are the user's.
+    assert_eq!(dag["max_active_tasks"], 4);
+    assert_eq!(dag["defaults"]["retry_delay"], "30s");
+    let load = &dag["tasks"][1];
+    assert_eq!(load["depends_on"], json!(["extract"]));
+    assert_eq!(load["trigger_rule"], "all_done");
+    assert_eq!(load["run"]["image_pull_policy"], "Never");
+    assert_eq!(
+        load["run"]["node_selector"],
+        json!({ "kubernetes.io/os": "linux" })
+    );
+    assert_eq!(dag["tasks"][0]["run"]["env"], json!({ "MY_VAR": "1" }));
+    assert_eq!(dag["tasks"][2]["run"]["max_memory_mb"], 64);
+    assert_eq!(dag["tasks"][2]["run"]["preopens"][0]["read_only"], true);
 }
 
 const GOOD_PY: &str = r#"
@@ -200,16 +219,16 @@ dag: Dag = {
     "name": "etl",
     "schedule": "0 * * * *",
     "partitions": {"daily": {"start": "2026-01-01"}},
-    "defaults": {"retries": 2},
+    "defaults": {"retries": 2, "timeout": "10m"},
     "tasks": [
-        {"id": "extract", "run": process(command=["python", "extract.py"], env={"A": "1"})},
+        {"id": "extract", "run": process(["python", "extract.py"], env={"A": "1"})},
         {
             "id": "load",
             "depends_on": ["extract"],
             "trigger_rule": "all_done",
-            "run": k8s(image="etl:1", resources={"limits": {"memory": "2Gi"}}, image_pull_policy="Never"),
+            "run": k8s("etl:1", resources={"limits": {"memory": "2Gi"}}, image_pull_policy="Never"),
         },
-        {"id": "wasm", "run": wasm(module="m.wasm", preopens=[{"host": "d", "guest": "/d"}])},
+        {"id": "wasm", "run": wasm("m.wasm", preopens=[{"host": "d", "guest": "/d"}])},
         {"id": "noop", "run": {"type": "empty"}},
     ],
 }

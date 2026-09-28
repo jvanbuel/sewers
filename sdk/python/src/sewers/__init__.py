@@ -2,20 +2,24 @@
 
 .. code-block:: python
 
-    from sewers import dag, daily, k8s, process
+    from datetime import timedelta
+    from sewers import dag, daily, defaults, k8s, process
 
-    etl = dag("etl", schedule="partitions", partitions=daily("2026-01-01"))
-    extract = etl.task("extract", process(command=["python", "extract.py"]))
-    load = etl.task("load", k8s(image="ghcr.io/acme/etl:1.4"), outputs=["lake/orders"])
+    etl = dag(
+        "etl",
+        schedule="partitions",
+        partitions=daily("2026-01-01"),
+        defaults=defaults(retries=2, timeout=timedelta(minutes=30)),
+    )
+    extract = etl.task("extract", process(["python", "extract.py"]))
+    load = etl.task("load", k8s("ghcr.io/acme/etl:1.4"), outputs=["lake/orders"])
     extract >> load
 
-    if __name__ == "__main__":
-        etl.emit()
-
-``sewers validate etl.py`` (and ``run``, ``serve``) runs the file and
-reads the DAG it prints. The types, and a function per runner (``process``,
-``k8s``, ...), are generated from the DAG schema (``sewers.types``); this
-module only adds the builder.
+``sewers validate etl.py`` (and ``push``, ``serve``) runs the file and
+takes the DAG it defines at module level; there is nothing to call. The
+types, and a function per runner (``process``, ``k8s``, ...), are
+generated from the DAG schema (``sewers.types``); this module only adds
+the builder.
 """
 
 from __future__ import annotations
@@ -24,6 +28,7 @@ import copy
 import json
 import sys
 from collections.abc import Iterable
+from datetime import timedelta
 from typing import IO, Unpack, cast, overload
 
 from .types import (
@@ -37,6 +42,7 @@ from .types import (
     Run,
     StaticPartitions,
     Task,
+    TaskDefaults,
     TaskOptions,
     docker,
     empty,
@@ -51,6 +57,7 @@ __all__ = [
     "cron_windows",
     "dag",
     "daily",
+    "defaults",
     "docker",
     "empty",
     "hourly",
@@ -79,26 +86,27 @@ class DagBuilder:
 
     def task(
         self,
-        id: str,
+        task_id: str,
         run: Run,
+        /,
         *,
         after: Iterable[TaskRef | str] = (),
         **options: Unpack[TaskOptions],
     ) -> TaskRef:
         """Adds a task that runs ``run`` (``process(...)``, ``k8s(...)``, ...)
         after the tasks in ``after`` (and ``depends_on``)."""
-        if any(t["id"] == id for t in self._tasks):
-            raise ValueError(f"DAG `{self.name}` has a task `{id}` twice")
-        task = cast(Task, {"id": id, "run": run, **options})
+        if any(t["id"] == task_id for t in self._tasks):
+            raise ValueError(f"DAG `{self.name}` has a task `{task_id}` twice")
+        task = cast(Task, {"id": task_id, "run": run, **options})
         self._tasks.append(task)
         ref = TaskRef(self, task)
         ref.after(*after)
         return ref
 
     def to_dict(self) -> Dag:
-        """The DAG, as sewers reads it (a copy)."""
-        d = cast(Dag, {"name": self.name, **self._options, "tasks": self._tasks})
-        return copy.deepcopy(d)
+        """The DAG, as sewers reads it (a copy, durations in seconds)."""
+        d = {"name": self.name, **self._options, "tasks": self._tasks}
+        return cast(Dag, _plain(copy.deepcopy(d)))
 
     def to_json(self) -> str:
         return json.dumps(self.to_dict())
@@ -148,6 +156,25 @@ class TaskRef:
 
     def __repr__(self) -> str:
         return f"TaskRef({self.dag.name}.{self.id})"
+
+
+def defaults(**settings: Unpack[TaskDefaults]) -> TaskDefaults:
+    """What every task of a DAG gets unless it says otherwise."""
+    return settings
+
+
+def _plain(value: object) -> object:
+    """``value`` with timedeltas as whole seconds."""
+    if isinstance(value, timedelta):
+        seconds = value.total_seconds()
+        if seconds != int(seconds) or seconds < 0:
+            raise ValueError(f"durations are whole seconds, not {value}")
+        return int(seconds)
+    if isinstance(value, dict):
+        return {k: _plain(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_plain(v) for v in value]
+    return value
 
 
 def daily(start: str) -> DailyPartitions:

@@ -5,11 +5,13 @@ from __future__ import annotations
 import io
 import json
 import unittest
+from datetime import timedelta
 
 from sewers import (
     cron_windows,
     daily,
     dag,
+    defaults,
     empty,
     hourly,
     k8s,
@@ -22,10 +24,10 @@ from sewers import (
 class DagTest(unittest.TestCase):
     def test_a_dag_is_its_tasks_and_options(self) -> None:
         etl = dag("etl", schedule="0 3 * * *", defaults={"retries": 2})
-        etl.task("extract", process(command=["python", "extract.py"]))
+        etl.task("extract", process(["python", "extract.py"]))
         etl.task(
             "load",
-            k8s(image="etl:1.4", namespace="data"),
+            k8s("etl:1.4", namespace="data"),
             depends_on=["extract"],
             outputs=["lake/orders"],
             retries=5,
@@ -115,6 +117,25 @@ class DagTest(unittest.TestCase):
             {"name": "d", "description": "for sewers", "tasks": [{"id": "t", "run": {"type": "empty"}}]},
         )
         self.assertTrue(out.getvalue().endswith("\n"))
+
+    def test_durations_can_be_timedeltas(self) -> None:
+        d = dag("d", defaults=defaults(retries=1, timeout=timedelta(minutes=5)))
+        d.task("t", empty(), retry_delay=timedelta(seconds=30), timeout="1h")
+        wire = d.to_dict()
+        self.assertEqual(wire.get("defaults"), {"retries": 1, "timeout": 300})
+        task = wire["tasks"][0]
+        self.assertEqual(task.get("retry_delay"), 30)
+        self.assertEqual(task.get("timeout"), "1h")
+        json.dumps(wire)  # all plain values
+
+    def test_a_timedelta_must_be_whole_seconds(self) -> None:
+        d = dag("d")
+        d.task("t", empty(), timeout=timedelta(milliseconds=1500))
+        with self.assertRaisesRegex(ValueError, "whole seconds"):
+            d.to_dict()
+
+    def test_the_loader_finds_builders(self) -> None:
+        self.assertTrue(getattr(type(dag("d")), "__sewers_dag__", False))
 
     def test_the_dict_is_a_copy(self) -> None:
         d = dag("d")

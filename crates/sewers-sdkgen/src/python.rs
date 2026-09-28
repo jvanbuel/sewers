@@ -12,7 +12,7 @@ use crate::model::{Decl, Field, Model, Ty, read};
 pub fn python(schema: &Value) -> String {
     let model = read(schema).unwrap_or_else(|e| panic!("unsupported schema: {e}"));
     let mut out = format!(
-        "# {}\n\"\"\"The types of a sewers DAG, and a function per runner that builds a\ntask's ``run`` block.\"\"\"\n\nfrom __future__ import annotations\n\nfrom typing import Any, Literal, NotRequired, TypeAlias, TypedDict, cast\n",
+        "# {}\n\"\"\"The types of a sewers DAG, and a function per runner that builds a\ntask's ``run`` block.\"\"\"\n\nfrom __future__ import annotations\n\nfrom datetime import timedelta\nfrom typing import Any, Literal, NotRequired, TypeAlias, TypedDict, cast\n",
         crate::HEADER
     );
     let mut names: Vec<String> = Vec::new();
@@ -116,6 +116,11 @@ fn decl_py(out: &mut String, decl: &Decl) {
             }
             docstring(out, "", Some(text.trim()));
         }
+        // Durations may be timedeltas, which the builder turns into seconds.
+        Decl::Alias { name, doc, .. } if name == "Duration" => {
+            writeln!(out, "{name}: TypeAlias = int | str | timedelta").unwrap();
+            docstring(out, "", doc.as_deref());
+        }
         Decl::Alias { name, doc, ty } => {
             writeln!(out, "{name}: TypeAlias = {}", ty_py(ty)).unwrap();
             docstring(out, "", doc.as_deref());
@@ -161,13 +166,17 @@ fn runners_py(out: &mut String, model: &Model) {
         if settings.is_empty() {
             writeln!(out, "def {name}() -> {}:", r.decl).unwrap();
         } else {
-            writeln!(out, "def {name}(\n    *,").unwrap();
-            for f in &settings {
-                if f.required {
-                    writeln!(out, "    {}: {},", ident(&f.name), ty_py(&f.ty)).unwrap();
-                } else {
-                    writeln!(out, "    {}: {} = None,", ident(&f.name), nullable(&f.ty)).unwrap();
-                }
+            // Required settings first, by position or name; the rest by name.
+            writeln!(out, "def {name}(").unwrap();
+            for f in settings.iter().filter(|f| f.required) {
+                writeln!(out, "    {}: {},", ident(&f.name), ty_py(&f.ty)).unwrap();
+            }
+            let optional: Vec<&&Field> = settings.iter().filter(|f| !f.required).collect();
+            if !optional.is_empty() {
+                out.push_str("    *,\n");
+            }
+            for f in optional {
+                writeln!(out, "    {}: {} = None,", ident(&f.name), nullable(&f.ty)).unwrap();
             }
             writeln!(out, ") -> {}:", r.decl).unwrap();
         }
@@ -320,6 +329,15 @@ mod tests {
             py.contains("Run: TypeAlias = DockerRun | EmptyRun | K8sRun | ProcessRun | WasmRun\n")
         );
         assert!(py.contains("TriggerRule: TypeAlias = Literal[\n    \"all_success\",\n"));
+        // Durations can be timedeltas.
+        assert!(
+            py.contains("Duration: TypeAlias = int | str | timedelta\n"),
+            "{py}"
+        );
+        assert!(
+            py.contains("    timeout: NotRequired[Duration | None]\n"),
+            "{py}"
+        );
         assert!(py.contains("    type: Literal[\"k8s\"]\n"));
     }
 
@@ -343,7 +361,15 @@ mod tests {
     #[test]
     fn each_runner_has_a_function_with_keyword_arguments() {
         let py = python(&standard_schema());
-        assert!(py.contains("def k8s(\n    *,\n    image: str,\n"), "{py}");
+        // Required settings come first, and may be given by position.
+        assert!(
+            py.contains("def k8s(\n    image: str,\n    *,\n    args:"),
+            "{py}"
+        );
+        assert!(
+            py.contains("def process(\n    command: list[str],\n    *,\n"),
+            "{py}"
+        );
         assert!(py.contains("    namespace: str | None = None,\n"));
         assert!(py.contains("    image_pull_policy: Literal[\"Always\", \"IfNotPresent\", \"Never\"] | None = None,\n"));
         assert!(py.contains("def empty() -> EmptyRun:\n"));
@@ -376,7 +402,11 @@ mod tests {
             py.contains("CopyRun = TypedDict(\n    \"CopyRun\",\n"),
             "{py}"
         );
-        assert!(py.contains("    from_: str,\n"));
+        assert!(
+            py.contains("    from_: str,\n    *,\n")
+                || py.contains("    from_: str,\n) -> CopyRun"),
+            "{py}"
+        );
         assert!(py.contains("        \"from\": from_,\n"), "{py}");
     }
 }

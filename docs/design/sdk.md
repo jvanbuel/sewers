@@ -36,7 +36,7 @@ Rust, and each SDK learns about it when someone notices.
   too, for keyword arguments, docs in the editor and a `type` that can't be
   misspelled.
 - **A thin hand-written builder** on top (`dag()`, `.task()`, `>>`/`after`,
-  partition helpers, `emit()`): the parts that are about writing code, not
+  partition helpers, durations as `timedelta`): the parts that are about writing code, not
   about the format. It is type-checked against the generated types in the
   tests, so a change to the spec that breaks it fails there.
 - **DAG programs, run when the file is loaded.** A DAG file may be a program
@@ -82,3 +82,22 @@ checks; the SDK examples type-check), `sdk/python/tests`,
 failures, timeouts), and `sewers/tests/cli.rs`
 (`dag_programs_are_the_dags_they_print`, `a_broken_dag_program_says_what_it_printed`,
 `schema_describes_dags_for_the_runners_at_hand`).
+
+## Idiomatic, not a mirror of the file format
+
+The first versions exposed the file format as it is, which read oddly in
+both languages. Since then:
+
+- **No `emit()`.** sewers runs a Python file (not as `__main__`) and takes
+  the DAG built at module level, and imports a TypeScript module and takes
+  the one it exports (`sewers_core::source`); builders carry a marker for
+  it (`__sewers_dag__`, `Symbol.for("sewers.dag")`). One DAG a file.
+- **camelCase in TypeScript.** The generated interfaces use `camelCase`,
+  and the generator emits a table of each type's fields (name in DAG
+  files, and type) that `toWire()` walks to write the file format back,
+  so keys of maps (`env`, `labels`) are never renamed, and unions (a
+  task's `run`) are told apart by their `type` tag or their keys.
+- **Durations.** DAG files take `timeout: 5m` (seconds still work), so the
+  SDKs take `timedelta` (Python) and duration strings (both).
+- **Required settings by position** in Python (`k8s("image:tag",
+  namespace=...)`); TypeScript keeps options objects.

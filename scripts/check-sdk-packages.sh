@@ -29,7 +29,7 @@ python3 -m venv "$work/use-env"
 dag=$(cd "$work" && "$work/use-env/bin/python" -c '
 from sewers import dag, process
 d = dag("from_wheel")
-d.task("t", process(command=["true"]))
+d.task("t", process(["true"]))
 d.emit()
 ')
 grep -q '"name": "from_wheel"' <<<"$dag" || fail "unexpected output: $dag"

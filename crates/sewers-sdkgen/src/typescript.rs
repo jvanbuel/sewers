@@ -31,6 +31,7 @@ pub fn typescript(schema: &Value) -> String {
         }
     }
     runners_ts(&mut out, &model);
+    wire_ts(&mut out, &model);
     out
 }
 
@@ -71,7 +72,166 @@ fn decl_ts(out: &mut String, decl: &Decl) {
 fn field_ts(out: &mut String, f: &Field) {
     comment(out, "  ", f.doc.as_deref());
     let optional = if f.required { "" } else { "?" };
-    writeln!(out, "  {}{optional}: {};", key(&f.name), ty_ts(&f.ty)).unwrap();
+    writeln!(
+        out,
+        "  {}{optional}: {};",
+        key(&camel_key(&f.name)),
+        ty_ts(&f.ty)
+    )
+    .unwrap();
+}
+
+/// A DAG file's `snake_case` name as a TypeScript property: `camelCase`.
+fn camel_key(name: &str) -> String {
+    let mut out = String::new();
+    let mut upper = false;
+    for c in name.chars() {
+        if c == '_' && !out.is_empty() {
+            upper = true;
+        } else if upper {
+            out.push(c.to_ascii_uppercase());
+            upper = false;
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// How to write a value of type `ty` back as DAG files spell it: `null`
+/// (as it is), a type's name, or a list, map or union of those.
+fn shape(model: &Model, ty: &Ty) -> Option<String> {
+    match ty {
+        Ty::Str | Ty::Int | Ty::Float | Ty::Bool | Ty::Null | Ty::Any | Ty::Lit(_) => None,
+        Ty::List(t) => shape(model, t).map(|s| format!("{{ list: {s} }}")),
+        Ty::Map(t) => shape(model, t).map(|s| format!("{{ map: {s} }}")),
+        Ty::Ref(name) => match model.decl(name) {
+            Some(Decl::Record { .. }) => Some(string(name)),
+            Some(Decl::Alias { ty, .. }) => shape(model, ty).map(|_| string(name)),
+            _ => None,
+        },
+        Ty::Union(ts) => {
+            let shapes: Vec<Option<String>> = ts.iter().map(|t| shape(model, t)).collect();
+            if shapes.iter().all(Option::is_none) {
+                return None;
+            }
+            let all: Vec<String> = shapes
+                .into_iter()
+                .map(|s| s.unwrap_or_else(|| "null".into()))
+                .collect();
+            Some(format!("{{ union: [{}] }}", all.join(", ")))
+        }
+    }
+}
+
+/// `toWire`: the DAG as DAG files spell it (`camelCase` properties back to
+/// `snake_case`), driven by the types, so keys of maps (`env`, `labels`)
+/// are left as they are.
+fn wire_ts(out: &mut String, model: &Model) {
+    out.push_str("\n// How DAG files spell each type's fields, and what types they hold.\n");
+    out.push_str(
+        "type Shape = string | null | { list: Shape } | { map: Shape } | { union: Shape[] };\n",
+    );
+    out.push_str("interface RecordShape {\n  fields: Record<string, [string, Shape]>;\n  tag?: [string, string];\n}\n");
+    let mut names = Vec::new();
+    out.push_str("const RECORDS: Record<string, RecordShape> = {\n");
+    for decl in &model.decls {
+        let Decl::Record { name, fields, .. } = decl else {
+            continue;
+        };
+        names.push(name.clone());
+        let entries: Vec<String> = fields
+            .iter()
+            .map(|f| {
+                format!(
+                    "{}: [{}, {}]",
+                    key(&camel_key(&f.name)),
+                    string(&f.name),
+                    shape(model, &f.ty).unwrap_or_else(|| "null".into())
+                )
+            })
+            .collect();
+        let tag = fields.iter().find_map(|f| match &f.ty {
+            Ty::Lit(v) => Some(format!(
+                ", tag: [{}, {}]",
+                string(&camel_key(&f.name)),
+                string(v)
+            )),
+            _ => None,
+        });
+        writeln!(
+            out,
+            "  {name}: {{ fields: {{ {} }}{} }},",
+            entries.join(", "),
+            tag.unwrap_or_default()
+        )
+        .unwrap();
+    }
+    out.push_str("};\nconst ALIASES: Record<string, Shape> = {\n");
+    for decl in &model.decls {
+        if let Decl::Alias { name, ty, .. } = decl
+            && let Some(s) = shape(model, ty)
+        {
+            names.push(name.clone());
+            writeln!(out, "  {name}: {s},").unwrap();
+        }
+    }
+    out.push_str("};\n");
+    let quoted: Vec<String> = names.iter().map(|n| string(n)).collect();
+    writeln!(
+        out,
+        "\n/** The types `toWire` knows. */\nexport type TypeName = {};",
+        quoted.join(" | ")
+    )
+    .unwrap();
+    out.push_str(r#"
+const isObject = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+
+/** The record type of `union` that `value` is: by its tag, else by its keys. */
+function variant(value: Record<string, unknown>, union: Shape[]): RecordShape | undefined {
+  const records = union
+    .filter((s): s is string => typeof s === "string" && s in RECORDS)
+    .map((s) => RECORDS[s]);
+  return (
+    records.find((r) => r.tag !== undefined && value[r.tag[0]] === r.tag[1]) ??
+    records.find((r) => r.tag === undefined && Object.keys(value).every((k) => k in r.fields))
+  );
+}
+
+function convert(value: unknown, shape: Shape): unknown {
+  if (shape === null || value === null || value === undefined) return value;
+  if (typeof shape === "string") {
+    const record = RECORDS[shape];
+    if (record === undefined) return convert(value, ALIASES[shape] ?? null);
+    if (!isObject(value)) return value;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (v === undefined) continue;
+      const field = record.fields[k];
+      if (field === undefined) out[k] = v;
+      else out[field[0]] = convert(v, field[1]);
+    }
+    return out;
+  }
+  if ("list" in shape) return Array.isArray(value) ? value.map((v) => convert(v, shape.list)) : value;
+  if ("map" in shape) {
+    return isObject(value)
+      ? Object.fromEntries(Object.entries(value).map(([k, v]) => [k, convert(v, shape.map)]))
+      : value;
+  }
+  if (!isObject(value)) return value;
+  const record = variant(value, shape.union);
+  if (record === undefined) return value;
+  const name = Object.keys(RECORDS).find((n) => RECORDS[n] === record)!;
+  return convert(value, name);
+}
+
+/** `value`, a `type`, as DAG files spell it (`camelCase` back to `snake_case`). */
+export function toWire(value: unknown, type: TypeName): unknown {
+  return convert(value, type);
+}
+"#);
 }
 
 fn runners_ts(out: &mut String, model: &Model) {
@@ -222,6 +382,23 @@ const RESERVED: &[&str] = &[
 mod tests {
     use super::*;
     use crate::standard_schema;
+
+    #[test]
+    fn fields_are_camel_case_and_written_back_as_dag_files_spell_them() {
+        let ts = typescript(&standard_schema());
+        assert!(ts.contains("  dependsOn?: string[];\n"), "{ts}");
+        assert!(ts.contains("  maxActiveTasks?: number;\n"));
+        assert!(
+            ts.contains("  imagePullPolicy?: \"Always\" | \"IfNotPresent\" | \"Never\" | null;\n")
+        );
+        assert!(ts.contains("  timeout?: Duration | null;\n"));
+        assert!(ts.contains("export type Duration = number | string;"));
+        assert!(ts.contains("export function toWire(value: unknown, type: TypeName): unknown"));
+        assert!(ts.contains("dependsOn: [\"depends_on\", null]"), "{ts}");
+        assert!(ts.contains("run: [\"run\", \"Run\"]"), "{ts}");
+        assert_eq!(camel_key("max_active_tasks"), "maxActiveTasks");
+        assert_eq!(camel_key("type"), "type");
+    }
 
     #[test]
     fn records_are_interfaces_with_optional_fields() {

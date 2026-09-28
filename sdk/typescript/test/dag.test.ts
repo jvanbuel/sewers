@@ -17,10 +17,11 @@ import {
 test("a DAG is its tasks and options", () => {
   const etl = dag("etl", { schedule: "0 3 * * *", defaults: { retries: 2 } });
   etl.task("extract", process({ command: ["python", "extract.py"] }));
-  etl.task("load", k8s({ image: "etl:1.4", namespace: "data" }), {
-    depends_on: ["extract"],
+  etl.task("load", k8s({ image: "etl:1.4", namespace: "data", imagePullPolicy: "Never" }), {
+    dependsOn: ["extract"],
     outputs: ["lake/orders"],
     retries: 5,
+    timeout: "30m",
   });
   assert.deepEqual(etl.toJSON(), {
     name: "etl",
@@ -30,10 +31,11 @@ test("a DAG is its tasks and options", () => {
       { id: "extract", run: { type: "process", command: ["python", "extract.py"] } },
       {
         id: "load",
-        run: { type: "k8s", image: "etl:1.4", namespace: "data" },
+        run: { type: "k8s", image: "etl:1.4", namespace: "data", image_pull_policy: "Never" },
         depends_on: ["extract"],
         outputs: ["lake/orders"],
         retries: 5,
+        timeout: "30m",
       },
     ],
   });
@@ -44,7 +46,7 @@ test("dependencies with after", () => {
   const a = d.task("a", empty());
   const b = d.task("b", empty(), { after: [a] });
   const c = d.task("c", empty()).after(a, b);
-  d.task("e", empty(), { after: [c], depends_on: ["a"] });
+  d.task("e", empty(), { after: [c], dependsOn: ["a"] });
   b.after(a); // once is enough
   const deps = Object.fromEntries(d.toJSON().tasks.map((t) => [t.id, t.depends_on ?? []]));
   assert.deepEqual(deps, { a: [], b: ["a"], c: ["a", "b"], e: ["a", "c"] });
@@ -85,6 +87,19 @@ test("emit prints the DAG as JSON", () => {
   assert.ok(out.endsWith("\n"));
   // JSON.stringify uses toJSON too.
   assert.equal(JSON.stringify(d) + "\n", out);
+});
+
+test("the builder keeps camelCase; env keeps its keys", () => {
+  const d = dag("d", { maxActiveTasks: 2 });
+  d.task("t", process({ command: ["x"], env: { MY_VAR: "1", camelKey: "2" } }), { retryDelay: 30 });
+  assert.equal(d.definition().maxActiveTasks, 2);
+  const wire = d.toJSON();
+  assert.equal(wire.max_active_tasks, 2);
+  assert.deepEqual(wire.tasks[0], {
+    id: "t",
+    run: { type: "process", command: ["x"], env: { MY_VAR: "1", camelKey: "2" } },
+    retry_delay: 30,
+  });
 });
 
 test("the JSON is a copy", () => {

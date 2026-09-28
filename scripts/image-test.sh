@@ -51,17 +51,14 @@ cat >"$work/dags/from_python.py" <<'PY'
 from sewers import dag, process
 
 d = dag("from_python")
-d.task("t", process(command=["true"]))
-
-if __name__ == "__main__":
-    d.emit()
+d.task("t", process(["true"]))
 PY
 cat >"$work/dags/from_typescript.ts" <<'TS'
 import { dag, process } from "@sewers/sdk";
 
 const d = dag("from_typescript");
 d.task("t", process({ command: ["true"] }));
-d.emit();
+export default d;
 TS
 for dag in from_python.py from_typescript.ts; do
     out=$(docker run --rm -v "$work/dags:/dags:ro" "$full" validate "/dags/$dag")

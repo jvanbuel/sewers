@@ -6,15 +6,20 @@
  *
  * const etl = dag("etl", { schedule: "partitions", partitions: daily("2026-01-01") });
  * const extract = etl.task("extract", process({ command: ["python", "extract.py"] }));
- * etl.task("load", k8s({ image: "ghcr.io/acme/etl:1.4" }), { after: [extract], outputs: ["lake/orders"] });
+ * etl.task("load", k8s({ image: "ghcr.io/acme/etl:1.4" }), {
+ *   after: [extract],
+ *   outputs: ["lake/orders"],
+ *   timeout: "30m",
+ * });
  *
- * etl.emit();
+ * export default etl;
  * ```
  *
- * `sewers validate etl.ts` (and `run`, `serve`) runs the file and reads the
- * DAG it prints. The types, and a function per runner (`process`, `k8s`,
- * ...), are generated from the DAG schema (`./types.ts`); this module only
- * adds the builder.
+ * `sewers validate etl.ts` (and `push`, `serve`) imports the module and
+ * reads the DAG it exports. Properties are `camelCase`; `toJSON()` writes
+ * them as DAG files spell them. The types, and a function per runner
+ * (`process`, `k8s`, ...), are generated from the DAG schema
+ * (`./types.ts`); this module only adds the builder.
  */
 
 import type {
@@ -30,6 +35,7 @@ import type {
   Task,
   TaskOptions,
 } from "./types.ts";
+import { toWire } from "./types.ts";
 
 export * from "./types.ts";
 
@@ -43,6 +49,9 @@ export type TaskBuilderOptions = TaskOptions & {
   /** Tasks (or their ids) this task waits for, next to `depends_on`. */
   after?: Array<TaskRef | string>;
 };
+
+/** A DAG in the form DAG files have (what sewers reads). */
+export type WireDag = { name: string; tasks: Array<Record<string, unknown>> } & Record<string, unknown>;
 
 /** A DAG being written. */
 export class DagBuilder {
@@ -62,7 +71,7 @@ export class DagBuilder {
 
   /**
    * Adds a task that runs `run` (`process(...)`, `k8s(...)`, ...) after
-   * the tasks in `after` (and `depends_on`).
+   * the tasks in `after` (and `dependsOn`).
    */
   task(id: string, run: Run, options: TaskBuilderOptions = {}): TaskRef {
     if (this.#tasks.some((t) => t.id === id)) {
@@ -70,14 +79,19 @@ export class DagBuilder {
     }
     const { after = [], ...rest } = options;
     const task: Task = { id, run, ...rest };
-    if (task.depends_on) task.depends_on = [...task.depends_on];
+    if (task.dependsOn) task.dependsOn = [...task.dependsOn];
     this.#tasks.push(task);
     return new TaskRef(this, task).after(...after);
   }
 
-  /** The DAG, as sewers reads it (a copy). */
-  toJSON(): Dag {
+  /** The DAG as written here (a copy). */
+  definition(): Dag {
     return structuredClone({ name: this.name, ...this.#options, tasks: this.#tasks });
+  }
+
+  /** The DAG as sewers reads it: DAG files' `snake_case` names. */
+  toJSON(): WireDag {
+    return toWire(this.definition(), "Dag") as WireDag;
   }
 
   /** Prints the DAG as JSON (to stdout), for sewers to read. */
@@ -102,7 +116,7 @@ export class TaskRef {
 
   /** Makes this task wait for `upstream` (tasks or their ids). */
   after(...upstream: Array<TaskRef | string>): this {
-    const deps = this.#task.depends_on ?? [];
+    const deps = this.#task.dependsOn ?? [];
     for (const u of upstream) {
       if (u instanceof TaskRef && u.dag !== this.dag) {
         throw new Error(`\`${u.id}\` is a task of another DAG`);
@@ -110,7 +124,7 @@ export class TaskRef {
       const id = typeof u === "string" ? u : u.id;
       if (!deps.includes(id)) deps.push(id);
     }
-    if (deps.length > 0) this.#task.depends_on = deps;
+    if (deps.length > 0) this.#task.dependsOn = deps;
     return this;
   }
 }

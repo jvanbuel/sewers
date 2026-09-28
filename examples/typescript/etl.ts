@@ -1,11 +1,11 @@
-// examples/etl/etl.yaml, in TypeScript. `sewers validate etl.ts` runs it
+// examples/etl/etl.yaml, in TypeScript. `sewers validate etl.ts` imports it
 // with Node (22.18+). Outside this repository, import from "@sewers/sdk".
 import { dag, process, wasm } from "../../sdk/typescript/src/index.ts";
 
 const etl = dag("etl_ts", {
   description: "Extract two sources in parallel, transform in Wasm, then load.",
-  max_active_tasks: 4,
-  defaults: { retries: 1, retry_delay: 1, timeout: 60 },
+  maxActiveTasks: 4,
+  defaults: { retries: 1, retryDelay: "1s", timeout: "1m" },
 });
 
 const orders = etl.task(
@@ -19,12 +19,12 @@ const customers = etl.task(
 const transform = etl.task(
   "transform",
   // Paths are relative to this file, as in YAML.
-  wasm({ module: "../etl/greet.wat", fuel: 10_000_000, max_memory_mb: 64, env: { STAGE: "transform" } }),
+  wasm({ module: "../etl/greet.wat", fuel: 10_000_000, maxMemoryMb: 64, env: { STAGE: "transform" } }),
   { after: [orders, customers] },
 );
 etl.task("load", process({ command: ["sh", "-c", "echo loading; sleep 2; echo done"] }), {
   after: [transform],
-  timeout: 30,
+  timeout: "30s",
 });
 
-etl.emit();
+export default etl;

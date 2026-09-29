@@ -8,7 +8,7 @@
 	const labels = $derived(columnLabels(grid.runs.map((r) => r.run), prefs.tz));
 </script>
 
-<div class="scroll">
+<div class="scroll slab">
 	<table class="grid">
 		<thead>
 			<tr>
@@ -66,9 +66,6 @@
 	   they join different tasks, not one task's runs.) */
 	.scroll {
 		overflow-x: auto;
-		background: var(--surface);
-		border: 1px solid var(--border);
-		border-radius: 8px;
 		padding: 0.5rem 0.75rem 0.75rem;
 	}
 	.grid {

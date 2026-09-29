@@ -67,8 +67,8 @@
 {:else if dag}
 	<header class="page-head">
 		<Breadcrumb trail={[{ href: '/', label: 'DAGs' }]} />
-		<h1>
-			{dag.name}
+		<h1 class="title">
+			<span class="plaque">{dag.name}</span>
 			{#if dag.paused}<span class="tag">paused</span>{/if}
 			{#if dag.archived}<span class="tag">archived</span>{/if}
 		</h1>
@@ -126,14 +126,56 @@
 		margin: 1.5rem 0 0.75rem;
 		border-bottom: 2px solid var(--border);
 	}
+	/* The gallery's name on its plaque, full size. */
+	.title {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.5rem 0.25rem;
+		margin-bottom: 0.4rem;
+		text-shadow: none;
+		opacity: 1;
+	}
+	.title .plaque {
+		font-size: 2.4rem;
+		padding: 0.28em 0.7em 0.22em;
+		letter-spacing: 0.06em;
+		box-shadow:
+			inset 0 0 0 3px var(--enamel),
+			inset 0 0 0 5px var(--enamel-rim),
+			0 3px 8px rgb(0 0 0 / 0.5);
+	}
+	.title .tag {
+		font-size: 0.95rem;
+		color: var(--paint);
+		border-color: var(--paint);
+	}
+	@media (max-width: 640px) {
+		.title .plaque {
+			font-size: 1.8rem;
+		}
+	}
+	.tabs {
+		text-shadow: 0 1px 2px var(--vault);
+	}
 	.tabs button {
 		border: 0;
 		border-bottom: 3px solid transparent;
 		border-radius: 0;
 		background: none;
+		box-shadow: none;
 		color: var(--muted);
 		padding: 0.4rem 0.8rem;
 		margin-bottom: -2px;
+		font-family: var(--font-plaque);
+		font-size: 1.02rem;
+		font-weight: 700;
+		text-transform: uppercase;
+		letter-spacing: 0.06em;
+	}
+	.tabs button:active:not(:disabled) {
+		transform: none;
+		box-shadow: none;
 	}
 	.tabs button:hover:not(:disabled) {
 		color: var(--text);

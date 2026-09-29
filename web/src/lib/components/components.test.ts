@@ -34,6 +34,10 @@ import TaskActions from "./TaskActions.svelte";
 import TimeZoneToggle from "./TimeZoneToggle.svelte";
 import PoolTable from "./PoolTable.svelte";
 import StateBadge from "./StateBadge.svelte";
+import Channel from "./Channel.svelte";
+import Drips from "./Drips.svelte";
+import { tick } from "svelte";
+import type { ChangeEvent } from "../api";
 import { prefs } from "../prefs.svelte";
 
 const run = (id: string, state: Run["state"]): Run => ({
@@ -1140,5 +1144,77 @@ describe("DagVersions", () => {
     render(DagVersions, { dag: detail({ allowed: ["read"] }), api: api() });
     await screen.findByText("h1bbbbbbbbbb");
     expect(screen.queryByRole("button", { name: /make current/i })).toBeNull();
+  });
+});
+
+describe("GraphView pipes", () => {
+  it("carry water after a task succeeds, flow into a running one, and clog behind a failure", () => {
+    const { container } = render(GraphView, {
+      graph: {
+        nodes: ["a", "b", "c", "d"].map((id) => ({ id, runner: "process" })),
+        edges: [
+          { from: "a", to: "b" },
+          { from: "a", to: "c" },
+          { from: "c", to: "d" },
+        ],
+      },
+      states: { a: "success", b: "running", c: "failed", d: "upstream_failed" },
+    });
+    const flow = (pipe: string) =>
+      container.querySelector(`[data-pipe="${pipe}"]`)?.getAttribute("data-flow");
+    expect(flow("a>b")).toBe("flowing");
+    expect(flow("a>c")).toBe("wet");
+    expect(flow("c>d")).toBe("clogged");
+    // A failure stinks; nothing else does.
+    expect(container.querySelector('[data-task="c"] .stink')).not.toBeNull();
+    expect(container.querySelector('[data-task="a"] .stink')).toBeNull();
+  });
+
+  it("stay dry before anything ran", () => {
+    const { container } = render(GraphView, {
+      graph: {
+        nodes: [
+          { id: "a", runner: "process" },
+          { id: "b", runner: "process" },
+        ],
+        edges: [{ from: "a", to: "b" }],
+      },
+    });
+    expect(container.querySelector('[data-pipe="a>b"]')).toHaveAttribute("data-flow", "dry");
+  });
+});
+
+describe("Channel", () => {
+  it("runs faster the more tasks are running", async () => {
+    const { container, rerender } = render(Channel, { running: 0 });
+    const water = () => container.querySelector("[data-speed]")!;
+    expect(water()).toHaveAttribute("data-speed", "trickle");
+    await rerender({ running: 3 });
+    expect(water()).toHaveAttribute("data-speed", "flowing");
+    await rerender({ running: 40 });
+    expect(water()).toHaveAttribute("data-speed", "rushing");
+    // Scenery: not announced.
+    expect(container.firstElementChild).toHaveAttribute("aria-hidden", "true");
+  });
+});
+
+describe("Drips", () => {
+  it("lets a drop fall for each run that finishes, rust for failures", async () => {
+    let emit: (c: ChangeEvent) => void = () => {};
+    const subscribe = (fn: (c: ChangeEvent) => void) => {
+      emit = fn;
+      return () => {};
+    };
+    const { container } = render(Drips, { subscribe });
+    const ended = (state: "success" | "failed" | "running") =>
+      ({ type: "run_state", dag: "d", run_id: "r", state }) as ChangeEvent;
+    emit(ended("success"));
+    emit(ended("running"));
+    emit(ended("failed"));
+    await tick();
+    const drops = [...container.querySelectorAll(".drop")].map((d) =>
+      d.getAttribute("data-state"),
+    );
+    expect(drops).toEqual(["success", "failed"]);
   });
 });

@@ -1,179 +1,317 @@
-/* sewers — the look of a sewer network drawing: survey-paper ground,
-   cast-iron ink, and the green that marks sewers on the street (APWA). */
+/* sewers — down in the sewer. A brick barrel vault, wet and dark; the
+   blue enamel plaques that name the galleries (as under Paris); cast iron
+   overhead with daylight through the grate; a channel of water along the
+   floor. Colour is the sewer's own: slime, rust, sludge, and water. In
+   light mode it is the same gallery under the crew's floodlights. */
 
 :root {
-	--bg: #eef1ee;
-	--surface: #fafbf9;
-	--surface-2: #e4e9e5;
-	--text: #1c2426;
-	--muted: #5b6966;
-	--border: #d3dbd6;
-	--border-strong: #a7b4af;
-	--accent: #1b6e4a;
-	--accent-soft: #dcebe2;
-	--accent-ink: #ffffff;
-	--danger: #b3261e;
-	--pipe: #c3cdc8;
-	/* The header is cast iron in both themes. */
-	--iron: #1f2729;
-	--iron-2: #2d373a;
-	--iron-text: #e3eae6;
-	--iron-muted: #9aaba5;
-	--iron-accent: #6fd3a0;
-	--font-display: 'Big Shoulders Stencil Display', 'Arial Narrow', Impact, sans-serif;
+	--font-display: 'Big Shoulders Stencil Display', 'Arial Narrow', sans-serif;
+	--font-plaque: 'Big Shoulders Display', 'Arial Narrow', sans-serif;
 	--font-body: 'Public Sans Variable', 'Public Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
 	--font-mono: 'IBM Plex Mono', ui-monospace, 'SF Mono', Menlo, monospace;
-	--radius: 6px;
+	--radius: 4px;
+	--ceiling-h: 4.25rem;
+	--channel-h: 2.5rem;
+
+	/* Floodlit: limewashed brick, wet white slabs. */
+	--vault: #cfc7b8;
+	--brick: url('/textures/brick-light.svg');
+	--lamp: rgb(255 250 232 / 0.55);
+	--shade: rgb(60 52 40 / 0.35);
+	--slab: rgb(247 244 236 / 0.96);
+	--slab-edge: rgb(255 255 255 / 0.9);
+	--surface: var(--slab);
+	--surface-2: #e7e2d6;
+	--text: #1c211f;
+	--paint: #232826;
+	--muted: #5a625d;
+	--border: #d3ccbd;
+	--border-strong: #a59d8d;
+	--accent: #50690f;
+	--accent-ink: #ffffff;
+	--accent-soft: #e3ebc9;
+	--danger: #a8321c;
+	--rust: #a4481f;
+	--sludge: #7b5a26;
+	--stink: #6d7a12;
+	--water-deep: #3f5d53;
+	--water: #58796c;
+	--water-near: #6b8f80;
+	--water-glint: #dcefe4;
+	--channel-lip: #8f887a;
+	--pipe: #aaa393;
+	--pipe-bore: #efeae0;
+	--enamel: #1d4c8c;
+	--enamel-rim: #eef2f7;
+	--enamel-ink: #f6f8fb;
+	/* Overhead cast iron, dark in both lights. */
+	--iron: #161b1a;
+	--iron-2: #262d2b;
+	--iron-text: #e6e2d3;
+	--iron-muted: #a3a996;
+	--iron-accent: #b4c94a;
+	--daylight: rgb(255 248 220 / 0.16);
+	--haze: rgb(150 160 60 / 0.07);
+	--algae: rgb(96 118 44 / 0.28);
 	color-scheme: light;
 }
 @media (prefers-color-scheme: dark) {
 	:root {
-		--bg: #101617;
-		--surface: #172023;
-		--surface-2: #1f2a2d;
-		--text: #dde6e2;
-		--muted: #93a4a0;
-		--border: #2a3538;
-		--border-strong: #45534f;
-		--accent: #58c08c;
-		--accent-soft: #173528;
-		--accent-ink: #0c1a12;
-		--danger: #ff8a80;
-		--pipe: #33413e;
-		--iron: #0a0f10;
-		--iron-2: #192124;
+		/* Unlit: soot-black brick, water-black slabs, slime for action. */
+		--vault: #080a09;
+		--brick: url('/textures/brick-dark.svg');
+		--lamp: rgb(214 198 140 / 0.1);
+		--shade: rgb(0 0 0 / 0.72);
+		--slab: rgb(16 21 20 / 0.95);
+		--slab-edge: rgb(190 215 195 / 0.1);
+		--surface-2: #1c2422;
+		--text: #e6e1cf;
+		--paint: #ddd5b9;
+		--muted: #9ca290;
+		--border: #29322f;
+		--border-strong: #47524c;
+		--accent: #b4c94a;
+		--accent-ink: #141a04;
+		--accent-soft: #283011;
+		--danger: #f08466;
+		--rust: #c0592f;
+		--sludge: #7a5822;
+		--stink: #bcc74a;
+		--water-deep: #0c1714;
+		--water: #28463d;
+		--water-near: #32574b;
+		--water-glint: #9fcfb6;
+		--channel-lip: #303935;
+		--pipe: #353a36;
+		--pipe-bore: #0a0d0c;
+		--iron: #0f1312;
+		--iron-2: #1d2322;
+		--daylight: rgb(220 230 200 / 0.07);
+		--haze: rgb(160 180 50 / 0.06);
+		--algae: rgb(70 96 30 / 0.35);
 		color-scheme: dark;
 	}
 }
 
-/* One colour per task/run state (fill, text, outline), apart from the
-   accent: success is clear-water teal, not the marking green. */
-.state-success { --state-bg: #d3eee6; --state-fg: #0d5a45; --state-border: #4aa88b; }
-.state-failed { --state-bg: #f9dcd9; --state-fg: #8c1d18; --state-border: #d9665d; }
-.state-upstream_failed { --state-bg: #fbe5cf; --state-fg: #7a3d00; --state-border: #d9934b; }
-.state-running { --state-bg: #d8e4fb; --state-fg: #1d3f91; --state-border: #5f86dd; }
-.state-queued { --state-bg: #e6eae7; --state-fg: #4a5552; --state-border: #a7b4af; }
-.state-up_for_retry { --state-bg: #fbefc4; --state-fg: #6b5000; --state-border: #d4b03c; }
-.state-skipped { --state-bg: #eef1ee; --state-fg: #74807d; --state-border: #c9d2ce; }
+/* One colour per task/run state, from the sewer: clear water for a
+   success, rust for a failure, sludge for what it blocked, running water,
+   standing water for the queue, bile for a retry. */
+.state-success { --state-bg: #d5eee4; --state-fg: #0e5641; --state-border: #3f9f80; }
+.state-failed { --state-bg: #f8dbd2; --state-fg: #8a2413; --state-border: #c8573a; }
+.state-upstream_failed { --state-bg: #f3e3c8; --state-fg: #6a4410; --state-border: #b0843c; }
+.state-running { --state-bg: #d6e6f4; --state-fg: #174a78; --state-border: #4f86b8; }
+.state-queued { --state-bg: #e3e3dc; --state-fg: #4b534e; --state-border: #9da49c; }
+.state-up_for_retry { --state-bg: #eeecc2; --state-fg: #595300; --state-border: #aaa23a; }
+.state-skipped { --state-bg: #ebe8e0; --state-fg: #707770; --state-border: #c4c0b4; }
 .state-pending,
-.state-none { --state-bg: var(--surface); --state-fg: var(--muted); --state-border: var(--border-strong); }
+.state-none { --state-bg: var(--slab); --state-fg: var(--muted); --state-border: var(--border-strong); }
 @media (prefers-color-scheme: dark) {
-	.state-success { --state-bg: #123b32; --state-fg: #9fe3cc; --state-border: #2f8a6f; }
-	.state-failed { --state-bg: #4a1a17; --state-fg: #ffb4ab; --state-border: #a4433b; }
-	.state-upstream_failed { --state-bg: #45280b; --state-fg: #ffc98f; --state-border: #9a5b1c; }
-	.state-running { --state-bg: #16284f; --state-fg: #b3c8ff; --state-border: #4368c0; }
-	.state-queued { --state-bg: #243033; --state-fg: #c2cdc9; --state-border: #56655f; }
-	.state-up_for_retry { --state-bg: #3d330b; --state-fg: #f3d977; --state-border: #8d7520; }
-	.state-skipped { --state-bg: #1b2426; --state-fg: #86938f; --state-border: #3b4845; }
+	.state-success { --state-bg: #122e27; --state-fg: #92dcc0; --state-border: #3a9a7e; }
+	.state-failed { --state-bg: #3a1610; --state-fg: #ffa189; --state-border: #c24a2e; }
+	.state-upstream_failed { --state-bg: #2f230e; --state-fg: #e9bb6e; --state-border: #8f6729; }
+	.state-running { --state-bg: #0f2535; --state-fg: #a3cdf0; --state-border: #3d7cae; }
+	.state-queued { --state-bg: #1b2220; --state-fg: #b8c1bb; --state-border: #4a5651; }
+	.state-up_for_retry { --state-bg: #2c2c0c; --state-fg: #e0db70; --state-border: #8f8a2c; }
+	.state-skipped { --state-bg: #141918; --state-fg: #7e8883; --state-border: #323d39; }
 }
 
 * { box-sizing: border-box; }
-body {
-	margin: 0;
-	background: var(--bg);
-	color: var(--text);
-	font: 15px/1.55 var(--font-body);
-	-webkit-font-smoothing: antialiased;
-}
-a { color: var(--accent); text-decoration: none; }
-/* The parts the browser draws, in the drawing's colours. */
-::selection { background: color-mix(in srgb, var(--accent) 28%, transparent); color: inherit; }
 html {
 	accent-color: var(--accent);
 	caret-color: var(--accent);
 	scrollbar-color: var(--border-strong) transparent;
 }
-a:hover { text-decoration: underline; text-underline-offset: 2px; }
+body {
+	margin: 0;
+	min-height: 100vh;
+	color: var(--text);
+	font: 15px/1.55 var(--font-body);
+	-webkit-font-smoothing: antialiased;
+	/* The vault: a lamp hung from the crown, the walls falling into shadow,
+	   brick behind it all. */
+	background:
+		radial-gradient(ellipse 70% 55% at 50% 0%, var(--lamp), transparent 70%),
+		radial-gradient(ellipse 120% 90% at 50% 40%, transparent 45%, var(--shade)),
+		/* the tide line: slime where the water has been */
+		linear-gradient(0deg, var(--algae), transparent 22vh),
+		var(--brick) center top / 640px 384px,
+		var(--vault);
+	background-attachment: fixed;
+}
+/* The smell: a sickly haze that drifts up off the water. */
+body::before {
+	content: '';
+	position: fixed;
+	inset: -20% -20% 0;
+	z-index: 0;
+	pointer-events: none;
+	background:
+		radial-gradient(40% 30% at 20% 90%, var(--haze), transparent 70%),
+		radial-gradient(35% 28% at 75% 85%, var(--haze), transparent 70%),
+		radial-gradient(30% 24% at 50% 70%, var(--haze), transparent 70%);
+	animation: miasma 38s ease-in-out infinite alternate;
+}
+@keyframes miasma {
+	to {
+		transform: translate3d(4%, -6%, 0) scale(1.08);
+	}
+}
+
+::selection { background: color-mix(in srgb, var(--accent) 32%, transparent); color: inherit; }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; text-underline-offset: 3px; text-decoration-thickness: 1px; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 3px; }
 code, pre, .mono { font-family: var(--font-mono); font-size: 0.86em; }
 
+/* Page titles are stencilled onto the wall. */
 h1 {
 	font-family: var(--font-display);
 	font-weight: 800;
-	font-size: 2.3rem;
-	line-height: 1;
-	letter-spacing: 0.01em;
+	font-size: 3rem;
+	line-height: 0.95;
+	letter-spacing: 0.02em;
+	color: var(--paint);
 	margin: 0 0 1.25rem;
 	text-wrap: balance;
 	overflow-wrap: anywhere;
+	/* Sprayed paint: a soft overspray, and the bricks showing through. */
+	text-shadow: 0 0 1px var(--paint), 0 0 6px color-mix(in srgb, var(--paint) 18%, transparent);
+	opacity: 0.94;
 }
-/* Section headings are words, not labels: sentence case, in the text
-   colour, a step above the body. */
 h2 {
 	font-size: 1.05rem;
 	font-weight: 650;
 	line-height: 1.3;
-	color: var(--text);
+	color: var(--paint);
 	margin: 2.25rem 0 0.75rem;
 }
 .page-head {
 	display: grid;
 	gap: 0.5rem;
-	margin-bottom: 1.25rem;
+	margin-bottom: 1.5rem;
 }
 .page-head p { margin: 0; }
 .page-head h1 { margin: 0; }
+/* Text straight on the wall needs the wall calmed behind it. */
+.page-head > p,
+main > p,
+main > label,
+main > form {
+	text-shadow: 0 1px 2px var(--vault);
+}
 
-table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
-th, td { text-align: left; padding: 0.55rem 0.7rem; border-bottom: 1px solid var(--border); vertical-align: top; }
-thead th {
+/* A gallery's name: white on blue enamel, with its white rim line, as
+   on the plaques at every junction under Paris. */
+.plaque {
+	display: inline-block;
+	font-family: var(--font-plaque);
 	font-weight: 700;
-	color: var(--muted);
-	font-size: 0.7rem;
 	text-transform: uppercase;
-	letter-spacing: 0.1em;
-	border-bottom: 2px solid var(--border-strong);
+	letter-spacing: 0.05em;
+	line-height: 1.1;
+	color: var(--enamel-ink);
+	background: linear-gradient(180deg, color-mix(in srgb, var(--enamel) 88%, white), var(--enamel) 55%);
+	border-radius: 5px;
+	padding: 0.2em 0.6em 0.16em;
+	box-shadow:
+		inset 0 0 0 2px var(--enamel),
+		inset 0 0 0 3.5px var(--enamel-rim),
+		0 2px 4px rgb(0 0 0 / 0.45);
+	text-decoration: none;
 	white-space: nowrap;
 }
-tbody tr:hover { background: color-mix(in srgb, var(--surface-2) 55%, transparent); }
+a.plaque:hover { text-decoration: none; filter: brightness(1.15); }
+/* Slabs: what data sits on, wet stone with light on its edge. */
+.slab,
+table:not(.grid),
+fieldset {
+	background: var(--slab);
+	border: 1px solid var(--border);
+	border-radius: 6px;
+	box-shadow: inset 0 1px 0 var(--slab-edge), 0 6px 18px -8px rgb(0 0 0 / 0.55);
+}
+table { border-collapse: separate; border-spacing: 0; width: 100%; font-variant-numeric: tabular-nums; }
+table:not(.grid) { overflow: hidden; }
+th, td { text-align: left; padding: 0.6rem 0.8rem; border-bottom: 1px solid var(--border); vertical-align: top; }
+tbody tr:last-child > * { border-bottom: 0; }
+thead th {
+	font-family: var(--font-plaque);
+	font-weight: 700;
+	color: var(--muted);
+	font-size: 0.82rem;
+	text-transform: uppercase;
+	letter-spacing: 0.08em;
+	border-bottom: 1px solid var(--border-strong);
+	white-space: nowrap;
+}
+tbody tr:hover { background: color-mix(in srgb, var(--accent) 6%, transparent); }
 
+/* Controls: cast into the wall. Inputs are recessed, buttons stand out. */
 input, select {
 	font: inherit;
-	padding: 0.42rem 0.6rem;
+	padding: 0.45rem 0.65rem;
 	border: 1px solid var(--border-strong);
 	border-radius: var(--radius);
-	background: var(--surface);
+	background: color-mix(in srgb, var(--vault) 55%, var(--slab));
 	color: var(--text);
+	box-shadow: inset 0 2px 4px rgb(0 0 0 / 0.35);
 }
+input::placeholder { color: color-mix(in srgb, var(--muted) 80%, transparent); }
 input:focus-visible, select:focus-visible { outline-offset: 0; }
 button,
 a.button {
 	font: inherit;
-	font-weight: 600;
+	font-weight: 650;
 	font-size: 0.9rem;
-	padding: 0.42rem 0.9rem;
+	padding: 0.45rem 0.95rem;
 	border-radius: var(--radius);
 	border: 1px solid var(--border-strong);
-	background: var(--surface);
+	background: linear-gradient(180deg, color-mix(in srgb, var(--surface-2) 70%, var(--slab)), var(--surface-2));
 	color: var(--text);
 	cursor: pointer;
-	transition: background 0.12s, border-color 0.12s;
+	box-shadow: inset 0 1px 0 var(--slab-edge), 0 2px 4px rgb(0 0 0 / 0.35);
+	transition: background 0.15s, border-color 0.15s, transform 0.1s;
 }
 button:hover:not(:disabled),
-a.button:hover { border-color: var(--text); }
-button:disabled { opacity: 0.5; cursor: default; }
+a.button:hover { border-color: var(--text); text-decoration: none; }
+button:active:not(:disabled) { transform: translateY(1px); box-shadow: inset 0 1px 3px rgb(0 0 0 / 0.4); }
+button:disabled { opacity: 0.45; cursor: default; }
+/* The one thing to do: slime green, the colour of the place. */
 button.primary,
-a.button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+a.button.primary {
+	background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 88%, white), var(--accent));
+	border-color: color-mix(in srgb, var(--accent) 70%, black);
+	color: var(--accent-ink);
+}
 button.primary:hover:not(:disabled),
-a.button.primary:hover { background: color-mix(in srgb, var(--accent) 85%, var(--text)); }
-button.link { border: 0; padding: 0; background: none; color: var(--accent); font-weight: inherit; font-size: inherit; }
+a.button.primary:hover { border-color: var(--accent-ink); filter: brightness(1.06); }
+button.danger { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 60%, transparent); }
+button.link {
+	border: 0; padding: 0; background: none; box-shadow: none;
+	color: var(--accent); font-weight: inherit; font-size: inherit;
+}
+button.link:active:not(:disabled) { transform: none; box-shadow: none; }
 label { font-size: 0.88rem; color: var(--muted); display: inline-flex; gap: 0.4rem; align-items: center; }
-fieldset { border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
-legend { font-size: 0.7rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.1em; color: var(--muted); padding: 0 0.3rem; }
+fieldset { padding: 0.75rem 1rem 1rem; }
+legend {
+	font-family: var(--font-plaque);
+	font-size: 0.85rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em;
+	color: var(--muted); padding: 0 0.35rem;
+}
 
-.card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 1.5rem; }
+.card { background: var(--slab); border: 1px solid var(--border); border-radius: 8px; padding: 1.5rem; }
 .muted { color: var(--muted); }
 .small { font-size: 0.85rem; }
 .error { color: var(--danger); }
 .tag {
-	font-family: var(--font-body);
-	font-size: 0.68rem;
+	font-family: var(--font-plaque);
+	font-size: 0.8rem;
 	font-weight: 700;
 	text-transform: uppercase;
 	letter-spacing: 0.08em;
 	border: 1px solid var(--border-strong);
 	border-radius: 3px;
-	padding: 0.05rem 0.35rem;
+	padding: 0.05rem 0.4rem;
 	margin-left: 0.5rem;
 	color: var(--muted);
 	vertical-align: middle;
@@ -181,7 +319,7 @@ legend { font-size: 0.7rem; font-weight: 700; text-transform: uppercase; letter-
 /* Wide tables scroll inside themselves instead of widening the page. */
 .scroll { overflow-x: auto; }
 @media (max-width: 640px) {
-	h1 { font-size: 1.9rem; }
+	h1 { font-size: 2.3rem; }
 	main table:not(.grid, .stack) { display: block; overflow-x: auto; }
 	/* Lists of runs and tasks become stacked rows on phones: what it is
 	   and its state on top, the details below, labelled. */
@@ -191,7 +329,7 @@ legend { font-size: 0.7rem; font-weight: 700; text-transform: uppercase; letter-
 		flex-wrap: wrap;
 		align-items: center;
 		gap: 0.2rem 0.75rem;
-		padding: 0.65rem 0.25rem;
+		padding: 0.65rem 0.75rem;
 		border-bottom: 1px solid var(--border);
 	}
 	table.stack td { display: block; padding: 0; border: 0; font-size: 0.85rem; color: var(--muted); }

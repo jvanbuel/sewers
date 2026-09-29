@@ -39,9 +39,9 @@ Rules that keep it passing:
   partition strip.
 - Links inside sentences are underlined.
 - Targets are at least 24px (the partition strip's cells).
-- The graph's names are HTML text over the drawing, on their own
-  background, so they zoom and select like the rest of the page; each
-  task is a focusable button.
+- The graph is Svelte Flow (`@xyflow/svelte`) laid out by dagre
+  (`src/lib/flow.ts` only maps tasks and states to nodes and edges);
+  each task is a tile like the grid's, and a focusable button.
 - Reduced motion stills everything.
 
 ## Durations in the grid

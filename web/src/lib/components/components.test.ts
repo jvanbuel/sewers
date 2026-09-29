@@ -19,7 +19,7 @@ import {
 } from "../api";
 import BackfillList from "./BackfillList.svelte";
 import DagList from "./DagList.svelte";
-import GraphView from "./GraphView.svelte";
+import TaskTile from "./TaskTile.svelte";
 import GridView from "./GridView.svelte";
 import LogView from "./LogView.svelte";
 import Login from "./Login.svelte";
@@ -292,42 +292,29 @@ describe("StateBadge", () => {
   });
 });
 
-describe("GraphView", () => {
-  it("draws a node per task, coloured by its state", () => {
-    const { container } = render(GraphView, {
-      graph: {
-        nodes: [
-          { id: "a", runner: "process" },
-          { id: "b", runner: "wasm" },
-        ],
-        edges: [{ from: "a", to: "b" }],
-      },
-      states: { a: "success", b: "running" },
+describe("TaskTile", () => {
+  it("shows a task's name, runner and state, and selects it", async () => {
+    const onSelect = vi.fn();
+    const { container } = render(TaskTile, {
+      name: "load",
+      runner: "wasm",
+      state: "running",
+      onSelect,
     });
-    const nodes = container.querySelectorAll("[data-task]");
-    expect(nodes).toHaveLength(2);
-    expect(container.querySelector('[data-task="a"]')).toHaveAttribute(
-      "data-state",
-      "success",
-    );
-    expect(container.querySelector('[data-task="b"]')).toHaveAttribute(
-      "data-state",
-      "running",
-    );
-    expect(container.querySelectorAll("path[data-edge]")).toHaveLength(1);
-    // Each task is a manhole cover with its name.
-    const a = container.querySelector('[data-task="a"]')!;
-    expect(a.querySelector("circle.cover")).not.toBeNull();
-    expect(a).toHaveAccessibleName("a: success");
-    // Its name and runner are set as text over the drawing, where they
-    // can be measured and zoomed.
-    expect(container.querySelector('[data-label="a"]')).toHaveTextContent("a");
-    expect(container.querySelector('[data-label="b"]')).toHaveTextContent("wasm");
-    // Its state is drawn on the cover too, not only coloured.
-    expect(a.querySelector('[data-mark="success"]')).not.toBeNull();
-    expect(
-      container.querySelector('[data-task="b"] [data-mark="running"]'),
-    ).not.toBeNull();
+    const tile = container.querySelector('[data-task="load"]')!;
+    expect(tile).toHaveAttribute("data-state", "running");
+    expect(tile).toHaveTextContent("load");
+    expect(tile).toHaveTextContent("wasm");
+    // Its state is drawn, not only coloured.
+    expect(tile.querySelector('[data-mark="running"]')).not.toBeNull();
+    const button = screen.getByRole("button", { name: "load: running" });
+    await fireEvent.click(button);
+    expect(onSelect).toHaveBeenCalledWith("load");
+  });
+
+  it("says when a task has not run", () => {
+    render(TaskTile, { name: "a", runner: "process" });
+    expect(screen.getByRole("button", { name: "a: not run" })).toBeInTheDocument();
   });
 });
 
@@ -1187,42 +1174,6 @@ describe("DagVersions", () => {
     render(DagVersions, { dag: detail({ allowed: ["read"] }), api: api() });
     await screen.findByText("h1bbbbbbbbbb");
     expect(screen.queryByRole("button", { name: /make current/i })).toBeNull();
-  });
-});
-
-describe("GraphView pipes", () => {
-  it("carry water after a task succeeds, flow into a running one, and clog behind a failure", () => {
-    const { container } = render(GraphView, {
-      graph: {
-        nodes: ["a", "b", "c", "d"].map((id) => ({ id, runner: "process" })),
-        edges: [
-          { from: "a", to: "b" },
-          { from: "a", to: "c" },
-          { from: "c", to: "d" },
-        ],
-      },
-      states: { a: "success", b: "running", c: "failed", d: "upstream_failed" },
-    });
-    const flow = (pipe: string) =>
-      container.querySelector(`[data-pipe="${pipe}"]`)?.getAttribute("data-flow");
-    expect(flow("a>b")).toBe("flowing");
-    expect(flow("a>c")).toBe("wet");
-    expect(flow("c>d")).toBe("clogged");
-    // Nothing in the graph moves on its own but a running task's mark.
-    expect(container.querySelector(".current")).toBeNull();
-  });
-
-  it("stay dry before anything ran", () => {
-    const { container } = render(GraphView, {
-      graph: {
-        nodes: [
-          { id: "a", runner: "process" },
-          { id: "b", runner: "process" },
-        ],
-        edges: [{ from: "a", to: "b" }],
-      },
-    });
-    expect(container.querySelector('[data-pipe="a>b"]')).toHaveAttribute("data-flow", "dry");
   });
 });
 

@@ -1,0 +1,55 @@
+// The DAG as Svelte Flow nodes and edges, laid out by dagre: the only graph
+// code here is the mapping; layout and drawing are the libraries'.
+import dagre from '@dagrejs/dagre';
+import type { Edge, Node } from '@xyflow/svelte';
+import type { Graph, TaskState } from './api';
+
+/** A task's box, in px (the node component draws to this size). */
+export const NODE_W = 168;
+export const NODE_H = 56;
+
+export type TaskData = { name: string; runner: string; state?: TaskState };
+export type TaskNode = Node<TaskData, 'task'>;
+
+/**
+ * What a pipe carries: sludge behind a failure, water once its source has
+ * run, flowing while the task it feeds is running; dry before.
+ */
+function carries(from?: TaskState, to?: TaskState): string {
+	if (from === 'failed' || from === 'upstream_failed') return 'clogged';
+	if (from === 'success' && to === 'running') return 'flowing';
+	if (from === 'success' || from === 'skipped') return 'wet';
+	return 'dry';
+}
+
+export function toFlow(
+	graph: Graph,
+	states: Partial<Record<string, TaskState>>
+): { nodes: TaskNode[]; edges: Edge[] } {
+	const g = new dagre.graphlib.Graph();
+	g.setGraph({ rankdir: 'LR', nodesep: 24, ranksep: 64, marginx: 8, marginy: 8 });
+	g.setDefaultEdgeLabel(() => ({}));
+	for (const n of graph.nodes) g.setNode(n.id, { width: NODE_W, height: NODE_H });
+	for (const e of graph.edges) g.setEdge(e.from, e.to);
+	dagre.layout(g);
+	const nodes: TaskNode[] = graph.nodes.map((n) => {
+		const { x, y } = g.node(n.id);
+		return {
+			id: n.id,
+			type: 'task',
+			// dagre gives centres; Svelte Flow wants top-left corners.
+			position: { x: x - NODE_W / 2, y: y - NODE_H / 2 },
+			width: NODE_W,
+			height: NODE_H,
+			data: { name: n.id, runner: n.runner, state: states[n.id] }
+		};
+	});
+	const edges: Edge[] = graph.edges.map((e) => ({
+		id: `${e.from}>${e.to}`,
+		source: e.from,
+		target: e.to,
+		type: 'smoothstep',
+		class: `pipe ${carries(states[e.from], states[e.to])}`
+	}));
+	return { nodes, edges };
+}

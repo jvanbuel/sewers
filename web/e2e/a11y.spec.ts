@@ -20,12 +20,13 @@ async function audit(page: Page, where: string) {
 	const describe = (items: typeof result.violations) =>
 		items.map((v) => `${v.id}: ${v.nodes.map((n) => n.target.join(' ')).slice(0, 5).join(' | ')}`);
 	expect(describe(result.violations), where).toEqual([]);
-	// The graph's task labels sit over its drawing, which axe will not see
-	// through; they carry their own opaque background (--slab) with --text
-	// and --muted, the same pairing measured in the task table.
+	// The graph's task tiles sit in Svelte Flow's transformed viewport,
+	// which axe will not see through; each tile has its own opaque
+	// background (--slab) with --text and --muted, the same pairing
+	// measured in the task table.
 	const unverified = result.incomplete
 		.filter((i) => i.id === 'color-contrast')
-		.map((i) => ({ ...i, nodes: i.nodes.filter((n) => !n.target.join(' ').includes('data-label')) }))
+		.map((i) => ({ ...i, nodes: i.nodes.filter((n) => !n.target.join(' ').includes('data-task')) }))
 		.filter((i) => i.nodes.length > 0);
 	expect(describe(unverified), `${where}: contrast axe could not verify`).toEqual([]);
 }

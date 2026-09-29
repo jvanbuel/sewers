@@ -1,8 +1,9 @@
 //! A fake OpenID Connect provider: discovery, JWKS, an authorization
 //! endpoint that signs the configured person in at once, a token endpoint
 //! that checks the client secret and PKCE, userinfo, an end-session
-//! endpoint, and (under `/graph`) Microsoft Graph's `getMemberObjects`, for
-//! Entra's group overage. ID tokens are RS256, signed with
+//! endpoint, (under `/graph`) Microsoft Graph's `getMemberObjects`, for
+//! Entra's group overage, and (under `/cloudidentity`) Google's Cloud
+//! Identity `searchDirectGroups`. ID tokens are RS256, signed with
 //! `fixtures/idp-key.pem`.
 
 use std::collections::HashMap;
@@ -35,6 +36,9 @@ pub struct Quirks {
     pub overage: bool,
     /// Graph refuses the access token (e.g. no consent to `User.Read`).
     pub graph_refuses: bool,
+    /// Like Google: no groups in the ID token or userinfo; Cloud Identity
+    /// has them.
+    pub google: bool,
 }
 
 #[derive(Default)]
@@ -48,6 +52,7 @@ struct Inner {
     tokens: HashMap<String, Value>,
     counter: u64,
     graph_calls: u64,
+    cloud_identity_calls: u64,
     /// The `sub` of each ID token hint that signed out.
     signed_out: Vec<String>,
 }
@@ -74,6 +79,10 @@ impl FakeIdp {
             .route("/userinfo", get(userinfo))
             .route("/logout", get(logout))
             .route("/graph/v1.0/me/getMemberObjects", post(member_objects))
+            .route(
+                "/cloudidentity/v1/groups/-/memberships:searchDirectGroups",
+                get(direct_groups),
+            )
             .with_state(idp.clone());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         idp
@@ -93,6 +102,11 @@ impl FakeIdp {
     /// How often Graph was asked for someone's groups.
     pub fn graph_calls(&self) -> u64 {
         self.inner.lock().unwrap().graph_calls
+    }
+
+    /// How many pages of groups Cloud Identity was asked for.
+    pub fn cloud_identity_calls(&self) -> u64 {
+        self.inner.lock().unwrap().cloud_identity_calls
     }
 
     /// Who signed out here (their `sub`), in order.
@@ -216,6 +230,9 @@ async fn token(
     if inner.quirks.groups_in_userinfo_only {
         id.remove("groups");
     }
+    if inner.quirks.google {
+        id.remove("groups");
+    }
     if inner.quirks.overage {
         id.remove("groups");
         id.insert("_claim_names".into(), json!({ "groups": "src1" }));
@@ -264,7 +281,7 @@ async fn userinfo(State(idp): State<FakeIdp>, headers: HeaderMap) -> Response {
         Some(claims) => {
             let mut claims = claims.clone();
             claims["sub"] = claims.get("sub").cloned().unwrap_or(json!("subject-1"));
-            if inner.quirks.overage
+            if (inner.quirks.overage || inner.quirks.google)
                 && let Some(c) = claims.as_object_mut()
             {
                 c.remove("groups");
@@ -300,6 +317,52 @@ async fn member_objects(
         "value": groups,
     }))
     .into_response()
+}
+
+/// Cloud Identity's `searchDirectGroups` for the caller's email, one group
+/// per page.
+async fn direct_groups(
+    State(idp): State<FakeIdp>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let mut inner = idp.inner.lock().unwrap();
+    inner.cloud_identity_calls += 1;
+    let Some(claims) = inner.tokens.get(&bearer(&headers)).cloned() else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let email = claims["email"].as_str().unwrap_or_default();
+    // Only one's own groups, and the query must name a label.
+    let want = format!(
+        "member_key_id == '{email}' && 'cloudidentity.googleapis.com/groups.discussion_forum' in labels"
+    );
+    if q.get("query") != Some(&want) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": { "message": format!("query {:?}", q.get("query")) } })),
+        )
+            .into_response();
+    }
+    let groups: Vec<String> = claims["groups"]
+        .as_array()
+        .map(|g| {
+            g.iter()
+                .filter_map(|g| g.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let page: usize = q.get("pageToken").and_then(|t| t.parse().ok()).unwrap_or(0);
+    let mut body = json!({
+        "memberships": groups.get(page).map(|g| json!([{
+            "group": format!("groups/{page}"),
+            "groupKey": { "id": g },
+            "labels": { "cloudidentity.googleapis.com/groups.discussion_forum": "" },
+        }])).unwrap_or(json!([])),
+    });
+    if page + 1 < groups.len() {
+        body["nextPageToken"] = json!((page + 1).to_string());
+    }
+    Json(body).into_response()
 }
 
 /// RP-initiated logout: checks the hint is one of our ID tokens for this

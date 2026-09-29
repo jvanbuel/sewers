@@ -188,6 +188,32 @@ impl Oidc {
             }
         }
 
+        // Google Workspace groups: Cloud Identity has them.
+        if !claims.contains_key(groups)
+            && let Some(url) = self.config.cloud_identity()
+            && let Some(access) = &tokens.access_token
+        {
+            let email = claims
+                .get("email")
+                .and_then(Value::as_str)
+                .filter(|_| claims.get("email_verified") != Some(&Value::Bool(false)));
+            match email {
+                Some(email) => match self.direct_groups(&url, access, email).await {
+                    Ok(ids) => {
+                        claims.insert(groups.clone(), ids);
+                    }
+                    Err(e) => tracing::warn!(
+                        provider = %self.config.id,
+                        "signed in without groups: {e}"
+                    ),
+                },
+                None => tracing::warn!(
+                    provider = %self.config.id,
+                    "signed in without groups: no verified email to look them up by"
+                ),
+            }
+        }
+
         // What the ID token lacks, userinfo may have (e.g. groups).
         let wanted = [&self.config.username_claim, &self.config.groups_claim];
         if wanted.iter().any(|c| !claims.contains_key(c.as_str()))
@@ -247,6 +273,71 @@ impl Oidc {
             .await
             .map_err(|e| format!("Graph's answer: {e}"))?;
         Ok(ids.value.into())
+    }
+
+    /// The Google groups `email` is a direct member of (their emails), from
+    /// Cloud Identity, read with their own access token. Nested groups
+    /// need Google's premium editions, so aren't asked for.
+    async fn direct_groups(&self, base: &str, access: &str, email: &str) -> Result<Value, String> {
+        #[derive(Deserialize)]
+        struct Key {
+            id: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Membership {
+            group_key: Key,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Page {
+            #[serde(default)]
+            memberships: Vec<Membership>,
+            #[serde(default)]
+            next_page_token: Option<String>,
+        }
+        let url = format!("{base}/v1/groups/-/memberships:searchDirectGroups");
+        let query = format!(
+            "member_key_id == '{}' && 'cloudidentity.googleapis.com/groups.discussion_forum' in labels",
+            email.replace(['\\', '\''], "")
+        );
+        let mut ids = Vec::new();
+        let mut token: Option<String> = None;
+        // Enough for 10,000 groups.
+        for _ in 0..50 {
+            let mut page_url =
+                url::Url::parse(&url).map_err(|e| format!("`cloud_identity_url`: {e}"))?;
+            page_url
+                .query_pairs_mut()
+                .append_pair("query", &query)
+                .append_pair("pageSize", "200");
+            if let Some(t) = &token {
+                page_url.query_pairs_mut().append_pair("pageToken", t);
+            }
+            let req = self.http.get(page_url).bearer_auth(access);
+            let res = req
+                .send()
+                .await
+                .map_err(|e| format!("Cloud Identity can't be reached: {e}"))?;
+            if !res.status().is_success() {
+                let status = res.status();
+                let body = res.text().await.unwrap_or_default();
+                return Err(format!(
+                    "Cloud Identity refused ({status}; is its API enabled in the OAuth client's project?): {}",
+                    body.chars().take(200).collect::<String>()
+                ));
+            }
+            let page: Page = res
+                .json()
+                .await
+                .map_err(|e| format!("Cloud Identity's answer: {e}"))?;
+            ids.extend(page.memberships.into_iter().map(|m| m.group_key.id));
+            token = page.next_page_token.filter(|t| !t.is_empty());
+            if token.is_none() {
+                return Ok(ids.into());
+            }
+        }
+        Ok(ids.into())
     }
 
     /// Where to send someone to sign out here too: the provider's end

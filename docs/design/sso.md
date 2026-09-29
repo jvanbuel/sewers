@@ -58,8 +58,14 @@ signs in through a real Keycloak):
   Microsoft. If Graph refuses, the person signs in without groups, and
   sewers logs why. Use `username_claim: preferred_username` (email isn't
   a verified claim there).
-- **Google**: its ID tokens carry no groups; grant access per person
-  (`google:alice@acme.com`) and restrict with `allowed_domains`.
+- **Google**: its ID tokens carry no groups. With the scope
+  `cloud-identity.groups.readonly`, sewers asks the Cloud Identity API
+  (`groups/-/memberships:searchDirectGroups`, paged) with the person's
+  own access token for the groups they are a direct member of, named by
+  their email; the transitive search needs Google's premium editions.
+  Only asked for the issuer `https://accounts.google.com` or where
+  `cloud_identity_url` says. Without the scope, grant access per person
+  (`google:alice@acme.com`); restrict with `allowed_domains`.
 
 ## The flow
 
@@ -99,9 +105,10 @@ sewers only.
 
 ## Not done
 
-- Google Workspace groups (Cloud Identity API).
 - The provider signing people out of sewers (back-channel or
   front-channel logout): sessions are stateless, so there is nothing to
   end; they last `session_hours`.
+- Nested Google groups (Cloud Identity's transitive search needs Google's
+  premium editions).
 - Tokens for people (personal access tokens): people use service accounts
   for scripts.

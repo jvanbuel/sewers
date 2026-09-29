@@ -152,8 +152,20 @@ with the realm in `crates/sewers-api/tests/fixtures/keycloak-realm.json`.
 2. `issuer: https://accounts.google.com`, and
    `allowed_domains: [example.com]` so only your Workspace accounts sign in
    (the default username is the verified email).
-3. Google's ID tokens carry no groups: grant access per person
-   (`google:alice@example.com`).
+3. Groups: Google's ID tokens carry none, so sewers reads a person's
+   Google Workspace groups from the Cloud Identity API, with their own
+   access token. Enable the *Cloud Identity API* in the OAuth client's
+   project, and add its scope:
+
+   ```yaml
+       scopes: [openid, email, profile, https://www.googleapis.com/auth/cloud-identity.groups.readonly]
+   ```
+
+   (on the consent screen, add the same scope). Groups are named by
+   their email: grant `group:google/data-eng@example.com`. Only direct
+   memberships count (nested groups need Google's premium editions), and
+   only groups the person may see the members of. Without the scope,
+   grant access per person (`google:alice@example.com`).
 
 ### GitHub
 

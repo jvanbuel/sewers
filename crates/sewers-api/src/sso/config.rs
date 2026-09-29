@@ -14,6 +14,8 @@
 //!     groups_claim: groups                 # default groups
 //!     allowed_domains: [example.com]       # optional
 //!     sign_out_at_provider: true           # optional, default false
+//!     # graph_url / cloud_identity_url: where Entra's and Google's groups
+//!     # are read (defaults for their issuers)
 //!   - id: github
 //!     type: github
 //!     client_id: Iv1.abc
@@ -74,6 +76,13 @@ pub struct OidcConfig {
     /// for issuers at `login.microsoftonline.com`; others have none.
     #[serde(default)]
     pub graph_url: Option<String>,
+    /// Google's Cloud Identity API, asked for a person's Google Workspace
+    /// groups when the scopes include
+    /// `https://www.googleapis.com/auth/cloud-identity.groups.readonly`.
+    /// Default `https://cloudidentity.googleapis.com` for the issuer
+    /// `https://accounts.google.com`; others have none.
+    #[serde(default)]
+    pub cloud_identity_url: Option<String>,
     /// Signing out of sewers also signs out at the provider (its
     /// `end_session_endpoint`, with `<public_url>/` to come back to).
     #[serde(default)]
@@ -81,6 +90,23 @@ pub struct OidcConfig {
 }
 
 impl OidcConfig {
+    /// Where to ask for someone's Google Workspace groups, if anywhere:
+    /// only with the scope that lets their access token read them.
+    pub(crate) fn cloud_identity(&self) -> Option<String> {
+        let scoped = self
+            .scopes
+            .as_ref()
+            .is_some_and(|s| s.iter().any(|s| s == CLOUD_IDENTITY_SCOPE));
+        if !scoped {
+            return None;
+        }
+        if let Some(url) = &self.cloud_identity_url {
+            return Some(url.trim_end_matches('/').to_owned());
+        }
+        (self.issuer.trim_end_matches('/') == "https://accounts.google.com")
+            .then(|| "https://cloudidentity.googleapis.com".to_owned())
+    }
+
     /// Where to ask for the groups an overage leaves out, if anywhere.
     pub(crate) fn graph(&self) -> Option<String> {
         if let Some(url) = &self.graph_url {
@@ -113,6 +139,10 @@ pub struct GithubConfig {
     #[serde(default = "default_github_web")]
     pub web_url: String,
 }
+
+/// The scope letting an access token read its person's Google groups.
+pub(crate) const CLOUD_IDENTITY_SCOPE: &str =
+    "https://www.googleapis.com/auth/cloud-identity.groups.readonly";
 
 fn default_username_claim() -> String {
     "email".into()
@@ -203,9 +233,14 @@ impl SsoConfig {
             if let ProviderConfig::Oidc(c) = p {
                 url::Url::parse(&c.issuer)
                     .map_err(|e| format!("provider `{id}`: `issuer` {:?}: {e}", c.issuer))?;
-                if let Some(g) = &c.graph_url {
-                    url::Url::parse(g)
-                        .map_err(|e| format!("provider `{id}`: `graph_url` {g:?}: {e}"))?;
+                for (key, value) in [
+                    ("graph_url", &c.graph_url),
+                    ("cloud_identity_url", &c.cloud_identity_url),
+                ] {
+                    if let Some(v) = value {
+                        url::Url::parse(v)
+                            .map_err(|e| format!("provider `{id}`: `{key}` {v:?}: {e}"))?;
+                    }
                 }
             }
         }
@@ -265,6 +300,25 @@ mod tests {
         assert_eq!(gov.graph().as_deref(), Some("https://graph.microsoft.us"));
         let other = oidc("issuer: 'https://login.microsoftonline.com.evil.test/t1/v2.0'");
         assert_eq!(other.graph(), None);
+    }
+
+    #[test]
+    fn google_has_cloud_identity_with_its_scope() {
+        let oidc = |extra: &str| -> OidcConfig {
+            serde_yaml_ng::from_str(&format!(
+                "{{ id: g, issuer: 'https://accounts.google.com', client_id: c, client_secret: s{extra} }}"
+            ))
+            .unwrap()
+        };
+        assert_eq!(oidc("").cloud_identity(), None);
+        assert_eq!(
+            oidc(&format!(
+                ", scopes: [openid, email, '{CLOUD_IDENTITY_SCOPE}']"
+            ))
+            .cloud_identity()
+            .as_deref(),
+            Some("https://cloudidentity.googleapis.com")
+        );
     }
 
     #[test]

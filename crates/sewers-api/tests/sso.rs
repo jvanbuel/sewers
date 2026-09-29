@@ -31,7 +31,8 @@ fn rule(ptype: &str, values: &[&str]) -> PolicyRule {
 }
 
 /// The API with one provider, `kc`, configured with `extra` YAML (in
-/// which `GRAPH` is the fake Microsoft Graph's URL).
+/// which `GRAPH` is the fake Microsoft Graph's URL, and `CLOUD_IDENTITY`
+/// the fake Cloud Identity's).
 async fn api(extra: &str) -> Api {
     let idp = FakeIdp::start().await;
     let store = MemoryStore::new();
@@ -55,7 +56,9 @@ async fn api(extra: &str) -> Api {
     let yaml = format!(
         "public_url: {PUBLIC}\nproviders:\n  - id: kc\n    name: Keycloak\n    type: oidc\n    issuer: {}\n    client_id: {CLIENT_ID}\n    client_secret: {CLIENT_SECRET}\n{}",
         idp.issuer,
-        extra.replace("GRAPH", &format!("{}/graph", idp.issuer)),
+        extra
+            .replace("GRAPH", &format!("{}/graph", idp.issuer))
+            .replace("CLOUD_IDENTITY", &format!("{}/cloudidentity", idp.issuer)),
     );
     let sso: SsoConfig = SsoConfig::from_yaml(&yaml).unwrap();
     let config = ApiConfig::new(Auth::Token("root".into()))
@@ -477,4 +480,64 @@ async fn by_default_signing_out_ends_only_the_sewers_session() {
         .await;
     assert_eq!(out.status, StatusCode::OK);
     assert_eq!(out.body, json!({ "redirect": null }));
+}
+
+const GROUPS_SCOPE: &str = "https://www.googleapis.com/auth/cloud-identity.groups.readonly";
+
+fn bob_at_google() -> Value {
+    json!({
+        "sub": "g-bob", "email": "bob@acme.com", "email_verified": true,
+        // At Google, only Cloud Identity has these.
+        "groups": ["lunch-club", "data-eng"],
+    })
+}
+
+#[tokio::test]
+async fn google_workspace_groups_come_from_cloud_identity() {
+    let api = api(&format!(
+        "    scopes: [openid, email, '{GROUPS_SCOPE}']\n    cloud_identity_url: CLOUD_IDENTITY\n"
+    ))
+    .await;
+    api.idp.sign_in_as(bob_at_google());
+    api.idp.quirks(Quirks {
+        google: true,
+        ..Quirks::default()
+    });
+    let done = api.sign_in("/").await;
+    let session = cookie_pair(&done.cookies, "sewers_session").expect("signed in");
+    let me = api.call(Method::GET, "/api/v1/me", Some(&session)).await;
+    assert_eq!(me.body["user"], "kc:bob@acme.com");
+    // Both pages read; the group a rule names kept.
+    assert_eq!(me.body["groups"], json!(["group:kc/data-eng"]));
+    assert_eq!(api.idp.cloud_identity_calls(), 2);
+}
+
+#[tokio::test]
+async fn cloud_identity_is_only_asked_with_its_scope_and_for_google() {
+    // Without the scope, the access token can't read groups: not asked.
+    let no_scope = api("    cloud_identity_url: CLOUD_IDENTITY\n").await;
+    no_scope.idp.sign_in_as(bob_at_google());
+    no_scope.idp.quirks(Quirks {
+        google: true,
+        ..Quirks::default()
+    });
+    let done = no_scope.sign_in("/").await;
+    let session = cookie_pair(&done.cookies, "sewers_session").expect("signed in");
+    let me = no_scope
+        .call(Method::GET, "/api/v1/me", Some(&session))
+        .await;
+    assert_eq!(me.body["groups"], json!([]));
+    assert_eq!(no_scope.idp.cloud_identity_calls(), 0);
+
+    // Nor for an issuer other than Google's, unless `cloud_identity_url`
+    // says: the access token stays here.
+    let api = api(&format!("    scopes: [openid, email, '{GROUPS_SCOPE}']\n")).await;
+    api.idp.sign_in_as(bob_at_google());
+    api.idp.quirks(Quirks {
+        google: true,
+        ..Quirks::default()
+    });
+    let done = api.sign_in("/").await;
+    assert!(cookie_pair(&done.cookies, "sewers_session").is_some());
+    assert_eq!(api.idp.cloud_identity_calls(), 0);
 }

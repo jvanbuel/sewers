@@ -35,9 +35,6 @@ import TimeZoneToggle from "./TimeZoneToggle.svelte";
 import PoolTable from "./PoolTable.svelte";
 import StateBadge from "./StateBadge.svelte";
 import Channel from "./Channel.svelte";
-import Drips from "./Drips.svelte";
-import { tick } from "svelte";
-import type { ChangeEvent } from "../api";
 import { prefs } from "../prefs.svelte";
 
 const run = (id: string, state: Run["state"]): Run => ({
@@ -279,7 +276,11 @@ describe("GraphView", () => {
     // Each task is a manhole cover with its name.
     const a = container.querySelector('[data-task="a"]')!;
     expect(a.querySelector("circle.cover")).not.toBeNull();
-    expect(a).toHaveTextContent("a");
+    expect(a).toHaveAccessibleName("a: success");
+    // Its name and runner are set as text over the drawing, where they
+    // can be measured and zoomed.
+    expect(container.querySelector('[data-label="a"]')).toHaveTextContent("a");
+    expect(container.querySelector('[data-label="b"]')).toHaveTextContent("wasm");
     // Its state is drawn on the cover too, not only coloured.
     expect(a.querySelector('[data-mark="success"]')).not.toBeNull();
     expect(
@@ -1165,9 +1166,8 @@ describe("GraphView pipes", () => {
     expect(flow("a>b")).toBe("flowing");
     expect(flow("a>c")).toBe("wet");
     expect(flow("c>d")).toBe("clogged");
-    // A failure stinks; nothing else does.
-    expect(container.querySelector('[data-task="c"] .stink')).not.toBeNull();
-    expect(container.querySelector('[data-task="a"] .stink')).toBeNull();
+    // Nothing in the graph moves on its own but a running task's mark.
+    expect(container.querySelector(".current")).toBeNull();
   });
 
   it("stay dry before anything ran", () => {
@@ -1185,36 +1185,15 @@ describe("GraphView pipes", () => {
 });
 
 describe("Channel", () => {
-  it("runs faster the more tasks are running", async () => {
+  it("rises with the number of runs running, without moving", async () => {
     const { container, rerender } = render(Channel, { running: 0 });
-    const water = () => container.querySelector("[data-speed]")!;
-    expect(water()).toHaveAttribute("data-speed", "trickle");
+    const water = () => container.querySelector("[data-level]")!;
+    expect(water()).toHaveAttribute("data-level", "low");
     await rerender({ running: 3 });
-    expect(water()).toHaveAttribute("data-speed", "flowing");
+    expect(water()).toHaveAttribute("data-level", "mid");
     await rerender({ running: 40 });
-    expect(water()).toHaveAttribute("data-speed", "rushing");
+    expect(water()).toHaveAttribute("data-level", "high");
     // Scenery: not announced.
     expect(container.firstElementChild).toHaveAttribute("aria-hidden", "true");
-  });
-});
-
-describe("Drips", () => {
-  it("lets a drop fall for each run that finishes, rust for failures", async () => {
-    let emit: (c: ChangeEvent) => void = () => {};
-    const subscribe = (fn: (c: ChangeEvent) => void) => {
-      emit = fn;
-      return () => {};
-    };
-    const { container } = render(Drips, { subscribe });
-    const ended = (state: "success" | "failed" | "running") =>
-      ({ type: "run_state", dag: "d", run_id: "r", state }) as ChangeEvent;
-    emit(ended("success"));
-    emit(ended("running"));
-    emit(ended("failed"));
-    await tick();
-    const drops = [...container.querySelectorAll(".drop")].map((d) =>
-      d.getAttribute("data-state"),
-    );
-    expect(drops).toEqual(["success", "failed"]);
   });
 });

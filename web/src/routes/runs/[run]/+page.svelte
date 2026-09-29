@@ -121,7 +121,6 @@
 		font-weight: 500;
 		font-size: 1.35rem;
 		letter-spacing: 0;
-		text-shadow: none;
 		display: flex;
 		flex-wrap: wrap;
 		align-items: center;

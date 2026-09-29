@@ -43,12 +43,12 @@
 <!-- A plan drawing of the pipeline: every task a manhole cover, painted by
      state, and every dependency a pipe between two covers. -->
 <div class="scroll slab">
-	<svg width={placed.width} height={placed.height} role="img" aria-label="Task graph">
+<div class="drawing" style="width: {placed.width}px; height: {placed.height}px">
+	<svg width={placed.width} height={placed.height} role="group" aria-label="Task graph">
 		{#each placed.edges as e (e.from + '>' + e.to)}
 			{@const carries = flow(e.from, e.to)}
 			<path data-edge class="wall" d={pipe(e)} />
 			<path class="bore {carries}" data-pipe="{e.from}>{e.to}" data-flow={carries} d={pipe(e)} />
-			{#if carries === 'flowing'}<path class="current" d={pipe(e)} />{/if}
 		{/each}
 		{#each placed.nodes as n (n.id)}
 			{@const state = states[n.id] ?? 'none'}
@@ -64,24 +64,27 @@
 				onkeydown={(e) => e.key === 'Enter' && onSelect?.(n.id)}
 			>
 				<title>{n.id} ({n.runner})</title>
-				<rect class="hit" width={n.width} height={n.height} />
-				{#if state === 'failed'}
-					<!-- A failure stinks: fumes rising off its cover. -->
-					<g class="stink" transform="translate({n.width / 2} {COVER_Y - 17})">
-						<path d="M -7 0 c -3 -4 3 -6 0 -10 s 3 -6 0 -10" />
-						<path d="M 0 -2 c -3 -4 3 -6 0 -10 s 3 -6 0 -10" />
-						<path d="M 7 0 c -3 -4 3 -6 0 -10 s 3 -6 0 -10" />
-					</g>
-				{/if}
 				<circle class="cover" cx={n.width / 2} cy={COVER_Y} r="13" />
 				<g transform="translate({n.width / 2 - 9} {COVER_Y - 9}) scale(0.75)">
 					<StateGlyph {state} />
 				</g>
-				<text class="name" x={n.width / 2} y={COVER_Y + 30} text-anchor="middle">{short(n.id)}</text>
-				<text class="runner" x={n.width / 2} y={COVER_Y + 42} text-anchor="middle">{n.runner}</text>
 			</g>
 		{/each}
 	</svg>
+	<!-- Names are set as text over the drawing, so they can be measured,
+	     selected and zoomed like the rest of the page. -->
+	{#each placed.nodes as n (n.id)}
+		<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions (the task's cover is the keyboard's way in) -->
+		<span
+			class="label"
+			data-label={n.id}
+			aria-hidden="true"
+			style="left: {n.x}px; top: {n.y + COVER_Y + 17}px; width: {n.width}px"
+			onclick={() => onSelect?.(n.id)}
+		><span class="name">{short(n.id)}</span><span class="runner">{n.runner}</span></span
+		>
+	{/each}
+</div>
 </div>
 
 <style>
@@ -102,66 +105,23 @@
 		stroke-width: 5;
 		stroke-linecap: round;
 	}
-	.bore.wet,
-	.bore.flowing {
+	.bore.wet {
 		stroke: var(--water);
+	}
+	/* Flowing into a running task: fuller, lighter water. */
+	.bore.flowing {
+		stroke: var(--water-glint);
+		stroke-width: 6;
 	}
 	.bore.clogged {
 		stroke: var(--sludge);
 		stroke-dasharray: 7 3 2 4;
 	}
-	/* Glints riding the current. */
-	.current {
-		fill: none;
-		stroke: var(--water-glint);
-		stroke-width: 1.6;
-		stroke-linecap: round;
-		stroke-dasharray: 3 14;
-		animation: current 0.9s linear infinite;
-	}
-	@keyframes current {
-		to {
-			stroke-dashoffset: -17;
-		}
-	}
-	.stink path {
-		fill: none;
-		stroke: var(--stink);
-		stroke-width: 1.6;
-		stroke-linecap: round;
-		opacity: 0;
-		animation: stink 2.8s ease-out infinite;
-	}
-	.stink path:nth-child(2) {
-		animation-delay: 0.9s;
-	}
-	.stink path:nth-child(3) {
-		animation-delay: 1.8s;
-	}
-	@keyframes stink {
-		0% {
-			opacity: 0;
-			transform: translateY(4px);
-		}
-		30% {
-			opacity: 0.9;
-		}
-		100% {
-			opacity: 0;
-			transform: translateY(-9px);
-		}
-	}
-	@media (prefers-reduced-motion: reduce) {
-		.stink path {
-			opacity: 0.8;
-		}
-	}
+	/* The whole box is the target, without a shape drawn under the text. */
 	.node {
 		cursor: pointer;
 		outline: none;
-	}
-	.hit {
-		fill: transparent;
+		pointer-events: bounding-box;
 	}
 	.cover {
 		fill: var(--state-bg);
@@ -174,17 +134,42 @@
 		stroke: var(--text);
 		stroke-width: 3;
 	}
+	/* Keyboard focus shows as a ring round the cover. */
+	.node:focus-visible .cover {
+		stroke: var(--accent);
+		stroke-width: 4;
+	}
+	.drawing {
+		position: relative;
+	}
+	svg {
+		display: block;
+	}
+	.label {
+		position: absolute;
+		display: grid;
+		justify-items: center;
+		line-height: 1.25;
+		cursor: pointer;
+	}
+	/* On the slab's own colour, so a pipe passing behind never muddies
+	   the name. */
+	.label > span {
+		display: block;
+		line-height: 1.3;
+		background: var(--slab);
+		padding: 0 0.3rem;
+		border-radius: 3px;
+	}
 	.name {
-		fill: var(--text);
+		color: var(--text);
 		font-family: var(--font-mono);
-		font-size: 12px;
+		font-size: 0.8rem;
 		font-weight: 500;
+		white-space: nowrap;
 	}
 	.runner {
-		fill: var(--muted);
-		font-family: var(--font-body);
-		font-size: 9.5px;
-		text-transform: uppercase;
-		letter-spacing: 0.08em;
+		color: var(--muted);
+		font-size: 0.72rem;
 	}
 </style>

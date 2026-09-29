@@ -114,7 +114,10 @@
 	}
 	h1 {
 		margin: 0;
+		font-family: var(--font-brand);
 		font-size: 2.8rem;
+		text-transform: uppercase;
+		letter-spacing: 0.04em;
 	}
 	p {
 		margin: 0 0 0.5rem;

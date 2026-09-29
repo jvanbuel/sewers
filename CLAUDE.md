@@ -197,5 +197,8 @@ Tests:
   the API's `runs_are_triggered_with_params`, the CLI's
   `runs_are_given_params`, and the UI's trigger form (unit and e2e).
   Time zones of cron schedules: `crates/sewers-core/src/dag.rs` tests.
+- The UI's accessibility: `web/e2e/a11y.spec.ts` (axe, WCAG 2.2 AA, both
+  themes; unverifiable contrast and endless motion fail too). Its look
+  and rules: `web/DESIGN.md`.
 - Real processes, Wasm and redb together: `crates/sewers/tests/end_to_end.rs`;
   the CLI binary: `crates/sewers/tests/cli.rs`.

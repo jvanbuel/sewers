@@ -92,6 +92,7 @@
 		</p>
 	</header>
 	<DagActions {dag} actions={api} onChange={() => load(name)} onPurged={() => goto('/')} />
+	<div class="tabbar">
 	<div class="tabs" role="tablist">
 		<button role="tab" aria-selected={tab === 'grid'} onclick={() => (tab = 'grid')}>Grid</button>
 		<button role="tab" aria-selected={tab === 'graph'} onclick={() => (tab = 'graph')}>Graph</button>
@@ -103,7 +104,8 @@
 				>Backfills</button
 			>
 		{/if}
-		<a href="/runs?dag={encodeURIComponent(dag.name)}">All runs</a>
+	</div>
+	<a class="all-runs" href="/runs?dag={encodeURIComponent(dag.name)}">All runs</a>
 	</div>
 	{#if tab === 'grid' && grid}
 		{#if grid.runs.length}<GridView {grid} />{:else}<p class="muted">No runs yet.</p>{/if}
@@ -123,8 +125,6 @@
 		display: flex;
 		gap: 0.25rem;
 		align-items: flex-end;
-		margin: 1.5rem 0 0.75rem;
-		border-bottom: 2px solid var(--border);
 	}
 	/* The gallery's name on its plaque, full size. */
 	.title {
@@ -133,8 +133,6 @@
 		align-items: center;
 		gap: 0.5rem 0.25rem;
 		margin-bottom: 0.4rem;
-		text-shadow: none;
-		opacity: 1;
 	}
 	.title .plaque {
 		font-size: 2.4rem;
@@ -142,21 +140,16 @@
 		letter-spacing: 0.06em;
 		box-shadow:
 			inset 0 0 0 3px var(--enamel),
-			inset 0 0 0 5px var(--enamel-rim),
-			0 3px 8px rgb(0 0 0 / 0.5);
+			inset 0 0 0 5px var(--enamel-rim);
 	}
 	.title .tag {
-		font-size: 0.95rem;
-		color: var(--paint);
-		border-color: var(--paint);
+		font-family: var(--font-body);
+		font-size: 0.85rem;
 	}
 	@media (max-width: 640px) {
 		.title .plaque {
 			font-size: 1.8rem;
 		}
-	}
-	.tabs {
-		text-shadow: 0 1px 2px var(--vault);
 	}
 	.tabs button {
 		border: 0;
@@ -167,11 +160,8 @@
 		color: var(--muted);
 		padding: 0.4rem 0.8rem;
 		margin-bottom: -2px;
-		font-family: var(--font-plaque);
-		font-size: 1.02rem;
-		font-weight: 700;
-		text-transform: uppercase;
-		letter-spacing: 0.06em;
+		font-size: 0.95rem;
+		font-weight: 600;
 	}
 	.tabs button:active:not(:disabled) {
 		transform: none;
@@ -184,9 +174,17 @@
 		border-bottom-color: var(--accent);
 		color: var(--text);
 	}
-	.tabs a {
+	/* The tabs, and beside them (not one of them) the way to every run. */
+	.tabbar {
+		display: flex;
+		align-items: flex-end;
+		gap: 1rem;
+		margin: 1.5rem 0 0.75rem;
+		border-bottom: 2px solid var(--border);
+	}
+	.all-runs {
 		margin-left: auto;
 		padding: 0.4rem 0;
-		font-size: 0.88rem;
+		font-size: 0.9rem;
 	}
 </style>

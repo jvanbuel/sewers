@@ -20,7 +20,7 @@
 			{#each dags as dag (dag.name)}
 				<tr>
 					<td>
-						<a class="plaque" href="/dags/{encodeURIComponent(dag.name)}">{dag.name}</a>
+						<a class="name" href="/dags/{encodeURIComponent(dag.name)}">{dag.name}</a>
 						{#if dag.paused}<span class="tag">paused</span>{/if}
 						{#if dag.archived}<span class="tag">archived</span>{/if}
 						{#if dag.description}<div class="muted small desc">{dag.description}</div>{/if}
@@ -52,7 +52,10 @@
 		vertical-align: middle;
 		padding-block: 0.85rem;
 	}
+	.name {
+		font-weight: 650;
+	}
 	.desc {
-		margin-top: 0.35rem;
+		margin-top: 0.2rem;
 	}
 </style>

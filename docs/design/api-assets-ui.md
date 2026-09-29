@@ -583,9 +583,13 @@ Commits `565d35b` (LogStore, backends), `90a7c46` (shipping) and the API
 and CLI commit after them. Differences from the proposal:
 
 - The trait is `LogStore { write(attempt, offset, bytes), read(attempt,
-  offset, max) }`, object-safe, in core; chunks are named by their
-  starting byte offset (not a sequence number), which makes a repeated
-  write after a crash overwrite the same object with the same bytes.
+  offset, max) }`, object-safe, in core; chunks are named by the byte
+  offset they end at (`e<end>`; not a sequence number), which makes a
+  repeated write after a crash overwrite the same object with the same
+  bytes, and lets a read from an offset list only the chunks after it:
+  the first one listed holds the offset, and a follower at the end lists
+  nothing. (Logs written before were named by their start, and are
+  listed whole.)
 - **No `complete` marker.** The scheduler ships an attempt's log in full
   before committing its outcome, so "the task instance says the attempt
   ended" implies "its log is complete". The API reads the task state

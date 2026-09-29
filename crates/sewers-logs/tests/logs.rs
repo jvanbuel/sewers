@@ -56,3 +56,69 @@ fn urls_pick_the_backend() {
     assert!(err.to_string().contains("nope://x"), "{err}");
     assert!(from_url("not a url").is_err());
 }
+
+#[tokio::test]
+async fn following_a_long_log_lists_only_its_last_chunks() {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use object_store::memory::InMemory;
+    use object_store::path::Path as ObjectPath;
+    use object_store::throttle::{ThrottleConfig, ThrottledStore};
+
+    // Listing costs 2ms an object: listing all 300 chunks, 600ms.
+    let store = ThrottledStore::new(
+        InMemory::new(),
+        ThrottleConfig {
+            wait_list_per_entry: Duration::from_millis(2),
+            ..Default::default()
+        },
+    );
+    let logs = ObjectStoreLogs::new(Arc::new(store), ObjectPath::from("logs"));
+    let a = AttemptRef::new("r1", "t", 1);
+    let mut at = 0u64;
+    for i in 0..300 {
+        let line = format!("line {i:03}\n");
+        logs.write(&a, at, line.as_bytes()).await.unwrap();
+        at += line.len() as u64;
+    }
+    let started = Instant::now();
+    assert_eq!(logs.read(&a, at, 1000).await.unwrap(), b"");
+    assert_eq!(logs.read(&a, at - 9, 1000).await.unwrap(), b"line 299\n");
+    assert_eq!(logs.read(&a, at - 4, 1000).await.unwrap(), b"299\n");
+    assert!(
+        started.elapsed() < Duration::from_millis(300),
+        "{:?}",
+        started.elapsed()
+    );
+    let all = logs.read(&a, 0, 1 << 20).await.unwrap();
+    assert_eq!(String::from_utf8(all).unwrap().lines().count(), 300);
+}
+
+#[tokio::test]
+async fn logs_written_before_chunks_were_named_by_their_end_still_read() {
+    use std::sync::Arc;
+
+    use object_store::memory::InMemory;
+    use object_store::path::Path as ObjectPath;
+    use object_store::{ObjectStoreExt, PutPayload};
+
+    let store = Arc::new(InMemory::new());
+    // Chunks named by where they start, as older versions wrote them.
+    for (start, text) in [(0u64, "hello "), (6, "from "), (11, "before\n")] {
+        let path = ObjectPath::from(format!("logs/r1/t/1/{start:020}"));
+        store.put(&path, PutPayload::from(text)).await.unwrap();
+    }
+    let logs = ObjectStoreLogs::new(store, ObjectPath::from("logs"));
+    let a = AttemptRef::new("r1", "t", 1);
+    assert_eq!(logs.read(&a, 0, 100).await.unwrap(), b"hello from before\n");
+    assert_eq!(logs.read(&a, 8, 100).await.unwrap(), b"om before\n");
+    assert_eq!(logs.read(&a, 18, 100).await.unwrap(), b"");
+    // A scheduler of this version carries on where the log ends.
+    logs.write(&a, 18, b"and after\n").await.unwrap();
+    assert_eq!(
+        logs.read(&a, 11, 100).await.unwrap(),
+        b"before\nand after\n"
+    );
+    assert_eq!(logs.read(&a, 18, 100).await.unwrap(), b"and after\n");
+}

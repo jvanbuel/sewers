@@ -96,10 +96,13 @@ impl LogStore for LocalLogs {
     }
 }
 
-/// Logs in an object store, as chunks named by their starting byte offset:
-/// `<prefix>/<run>/<task>/<try>/<offset, 20 digits>`. Object stores can't
-/// append, and naming chunks by offset makes a repeated write (after a
-/// crash) overwrite the same object with the same bytes.
+/// Logs in an object store, as chunks named by the byte offset they end
+/// at: `<prefix>/<run>/<task>/<try>/e<end, 20 digits>`. Object stores
+/// can't append, and naming chunks by offset makes a repeated write (after
+/// a crash) overwrite the same object with the same bytes; naming them by
+/// their end lets a read from `offset` list only the chunks after it (the
+/// first holds `offset`). Logs written before were named by their start
+/// (`<start, 20 digits>`); those are listed whole.
 pub struct ObjectStoreLogs {
     store: Arc<dyn ObjectStore>,
     prefix: ObjectPath,
@@ -136,25 +139,49 @@ impl ObjectStoreLogs {
             .join(a.try_number.to_string().as_str())
     }
 
-    /// The attempt's chunks in order.
-    async fn chunks(&self, a: &AttemptRef) -> Result<Vec<Chunk>, LogError> {
+    /// The attempt's chunks that may hold bytes from `from` on, in order.
+    async fn chunks(&self, a: &AttemptRef, from: u64) -> Result<Vec<Chunk>, LogError> {
         let dir = self.dir(a);
-        let metas: Vec<_> = self
-            .store
-            .list(Some(&dir))
-            .try_collect()
-            .await
-            .map_err(LogError::backend)?;
+        let after = dir.clone().join(format!("e{from:020}").as_str());
+        let listed = self.list(&dir, Some(&after)).await?;
+        if listed.first().is_some_and(|c| c.start <= from) {
+            return Ok(listed);
+        }
+        // Nothing holds `from` (the end so far, or a gap): unless the log
+        // is an older one, whose first chunk is named `0…0`.
+        let first = dir.clone().join(format!("{:020}", 0).as_str());
+        match self.store.head(&first).await {
+            Ok(_) => self.list(&dir, None).await,
+            Err(object_store::Error::NotFound { .. }) => Ok(listed),
+            Err(e) => Err(LogError::backend(e)),
+        }
+    }
+
+    /// The chunks in `dir` (named after `after`, if given), in order.
+    async fn list(
+        &self,
+        dir: &ObjectPath,
+        after: Option<&ObjectPath>,
+    ) -> Result<Vec<Chunk>, LogError> {
+        let listing = match after {
+            Some(after) => self.store.list_with_offset(Some(dir), after),
+            None => self.store.list(Some(dir)),
+        };
+        let metas: Vec<_> = listing.try_collect().await.map_err(LogError::backend)?;
         let mut chunks: Vec<Chunk> = metas
             .into_iter()
             // Only direct children: `r1/t/1` must not see `r1/t/10/…`.
             .filter(|m| {
                 m.location
-                    .prefix_match(&dir)
+                    .prefix_match(dir)
                     .is_some_and(|mut rest| rest.next().is_some() && rest.next().is_none())
             })
             .filter_map(|m| {
-                let start = m.location.filename()?.parse().ok()?;
+                let name = m.location.filename()?;
+                let start = match name.strip_prefix('e') {
+                    Some(end) => end.parse::<u64>().ok()?.checked_sub(m.size)?,
+                    None => name.parse().ok()?,
+                };
                 Some(Chunk {
                     start,
                     len: m.size,
@@ -175,7 +202,8 @@ impl LogStore for ObjectStoreLogs {
         bytes: &'a [u8],
     ) -> LogFuture<'a, ()> {
         Box::pin(async move {
-            let path = self.dir(attempt).join(format!("{offset:020}").as_str());
+            let end = offset.saturating_add(bytes.len() as u64);
+            let path = self.dir(attempt).join(format!("e{end:020}").as_str());
             self.store
                 .put(&path, PutPayload::from(bytes.to_vec()))
                 .await
@@ -194,7 +222,7 @@ impl LogStore for ObjectStoreLogs {
             let mut out = Vec::new();
             let mut at = offset;
             let mut left = max as u64;
-            for chunk in self.chunks(attempt).await? {
+            for chunk in self.chunks(attempt, offset).await? {
                 let end = chunk.start + chunk.len;
                 if left == 0 {
                     break;

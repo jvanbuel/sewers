@@ -74,11 +74,18 @@ Done afterwards:
   one ordered pass; breaker times come from the database's clock
   (`racing_pushes_and_purges_of_a_dag_dont_deadlock`, which deadlocked
   before).
+- **Performance**: Postgres builds its filtered queries with only the
+  predicates they need, so cached (generic) plans use the indexes, and a
+  backfill's runs have an index
+  (`filtered_queries_use_their_indexes_under_a_generic_plan`); redb
+  indexes pools' slots and waiting lines by pool, so a claim reads only
+  its pool's (`claims_dont_read_other_pools_slots_and_lines`, 50 times
+  slower before next to another pool's 40 000 rows); object-store log
+  chunks are named by where they end, so a read lists only the chunks
+  after its offset (`following_a_long_log_lists_only_its_last_chunks`).
+  redb's commands table is still scanned: it holds only commands not yet
+  acknowledged, a handful at a time.
 
-## Open (proposed, not done)
+## Open
 
-Design choices or larger changes, left for a decision:
-
-- **Performance** (fine at today's sizes): catch-all SQL predicates under
-  generic plans, no index for a backfill's runs, redb full-table scans for
-  commands and pool waiters, object-store log reads listing every chunk.
+Nothing left from this review.

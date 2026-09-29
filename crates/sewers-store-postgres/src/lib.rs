@@ -24,7 +24,7 @@ use sewers_core::{
 };
 use sqlx::postgres::{PgPoolOptions, PgRow};
 use sqlx::types::Json;
-use sqlx::{PgPool, Row};
+use sqlx::{PgPool, Postgres, QueryBuilder, Row};
 use tokio::sync::watch;
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
@@ -527,6 +527,96 @@ fn after_seq(after: Option<&ChangeCursor>) -> Result<i64, StoreError> {
 pub struct PgStore {
     pool: PgPool,
     listener: Arc<OnceLock<watch::Receiver<u64>>>,
+}
+
+/// The SQL of the filtered queries, for tests of their plans.
+#[doc(hidden)]
+pub mod sql {
+    use sewers_core::{MaterializationQuery, RunQuery};
+
+    pub fn runs(query: &RunQuery) -> String {
+        super::runs_query(query).into_string()
+    }
+
+    pub fn materializations(query: &MaterializationQuery) -> String {
+        super::materializations_query(query).into_string()
+    }
+
+    pub fn backfills(dag: Option<&str>) -> String {
+        super::backfills_query(dag, 50).into_string()
+    }
+}
+
+// The filtered queries hold only the predicates they need: a catch-all
+// (`$1 IS NULL OR dag_name = $1`) gets one generic plan for every shape
+// of filter once Postgres caches it, and that plan can't use the indexes.
+
+/// `query_runs`. `COLLATE "C"` orders run ids bytewise, like the other
+/// stores.
+fn runs_query(query: &RunQuery) -> QueryBuilder<Postgres> {
+    let mut q = QueryBuilder::new(format!("SELECT {RUN_COLUMNS} FROM runs WHERE TRUE"));
+    if let Some(dag) = &query.dag {
+        q.push(" AND dag_name = ").push_bind(dag.clone());
+    }
+    if !query.states.is_empty() {
+        let states: Vec<String> = query.states.iter().map(|s| enum_name(*s)).collect();
+        q.push(" AND state = ANY(").push_bind(states).push(")");
+    }
+    if let Some(partition) = &query.partition {
+        q.push(" AND partition_key = ").push_bind(partition.clone());
+    }
+    if let Some(c) = &query.after {
+        q.push(" AND (created_at, run_id COLLATE \"C\") < (")
+            .push_bind(c.created_at)
+            .push(", ")
+            .push_bind(c.run_id.clone())
+            .push("::text COLLATE \"C\")");
+    }
+    if let Some(failure) = query.failure {
+        q.push(
+            " AND EXISTS (SELECT 1 FROM task_instances t
+               WHERE t.run_id = runs.run_id AND t.failure = ",
+        )
+        .push_bind(enum_name(failure))
+        .push(")");
+    }
+    if let Some(backfill) = &query.backfill {
+        // As the index `runs_by_backfill` has it.
+        q.push(" AND trigger->>'kind' = 'backfill' AND trigger->>'id' = ")
+            .push_bind(backfill.clone());
+    }
+    q.push(" ORDER BY created_at DESC, run_id COLLATE \"C\" DESC LIMIT ")
+        .push_bind(i64::try_from(query.limit.saturating_add(1)).unwrap_or(i64::MAX));
+    q
+}
+
+fn materializations_query(query: &MaterializationQuery) -> QueryBuilder<Postgres> {
+    let mut q = QueryBuilder::new(format!(
+        "SELECT {MATERIALIZATION_COLUMNS} FROM materializations WHERE TRUE"
+    ));
+    if let Some(asset) = &query.asset {
+        q.push(" AND asset = ").push_bind(asset.clone());
+    }
+    if let Some(partition) = &query.partition {
+        q.push(" AND partition_key = ").push_bind(partition.clone());
+    }
+    if let Some(before) = query.before {
+        q.push(" AND id < ")
+            .push_bind(i64::try_from(before).unwrap_or(i64::MAX));
+    }
+    q.push(" ORDER BY id DESC LIMIT ")
+        .push_bind(i64::try_from(query.limit).unwrap_or(i64::MAX));
+    q
+}
+
+fn backfills_query(dag: Option<&str>, limit: usize) -> QueryBuilder<Postgres> {
+    let mut q = QueryBuilder::new("SELECT record FROM backfills WHERE TRUE");
+    if let Some(dag) = dag {
+        q.push(" AND dag_name = ").push_bind(dag.to_owned());
+    }
+    q.push(" ORDER BY created_at DESC, id COLLATE \"C\" DESC LIMIT ")
+        .push_bind(i64::try_from(limit).unwrap_or(i64::MAX));
+    q
 }
 
 impl PgStore {
@@ -1136,56 +1226,25 @@ impl MetadataStore for PgStore {
         dag: Option<&str>,
         limit: usize,
     ) -> Result<Vec<BackfillRecord>, StoreError> {
-        let records: Vec<Json<BackfillRecord>> = sqlx::query_scalar(
-            "SELECT record FROM backfills WHERE ($1::text IS NULL OR dag_name = $1)
-             ORDER BY created_at DESC, id COLLATE \"C\" DESC LIMIT $2",
-        )
-        .bind(dag)
-        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
-        .fetch_all(&self.pool)
-        .await
-        .map_err(backend)?;
+        let records: Vec<Json<BackfillRecord>> = backfills_query(dag, limit)
+            .build_query_scalar()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(backend)?;
         Ok(records.into_iter().map(|r| r.0).collect())
     }
     async fn query_runs(&self, query: RunQuery) -> Result<RunPage, StoreError> {
         if query.limit == 0 {
             return Ok(query.page(Vec::new()));
         }
-        let states: Vec<String> = query.states.iter().map(|s| enum_name(*s)).collect();
-        let (after_at, after_id) = match &query.after {
-            Some(c) => (Some(c.created_at), Some(c.run_id.as_str())),
-            None => (None, None),
-        };
-        // `COLLATE "C"` orders run ids bytewise, like the other stores.
-        let runs = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT {RUN_COLUMNS} FROM runs
-             WHERE ($1::text IS NULL OR dag_name = $1)
-               AND (cardinality($2::text[]) = 0 OR state = ANY($2))
-               AND ($3::text IS NULL OR partition_key = $3)
-               AND ($4::timestamptz IS NULL
-                    OR (created_at, run_id COLLATE \"C\") < ($4, $5::text COLLATE \"C\"))
-               AND ($7::text IS NULL OR EXISTS (
-                    SELECT 1 FROM task_instances t
-                    WHERE t.run_id = runs.run_id AND t.failure = $7))
-               AND ($8::text IS NULL
-                    OR (trigger->>'kind' = 'backfill' AND trigger->>'id' = $8))
-             ORDER BY created_at DESC, run_id COLLATE \"C\" DESC
-             LIMIT $6"
-        )))
-        .bind(&query.dag)
-        .bind(&states)
-        .bind(&query.partition)
-        .bind(after_at)
-        .bind(after_id)
-        .bind(i64::try_from(query.limit.saturating_add(1)).unwrap_or(i64::MAX))
-        .bind(query.failure.map(enum_name))
-        .bind(&query.backfill)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(backend)?
-        .into_iter()
-        .map(run_from_row)
-        .collect::<Result<Vec<_>, _>>()?;
+        let runs = runs_query(&query)
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(backend)?
+            .into_iter()
+            .map(run_from_row)
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(query.page(runs))
     }
 
@@ -1582,25 +1641,14 @@ impl MetadataStore for PgStore {
         if query.limit == 0 {
             return Ok(Vec::new());
         }
-        let limit = i64::try_from(query.limit).unwrap_or(i64::MAX);
-        let before = query.before.map(|b| i64::try_from(b).unwrap_or(i64::MAX));
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT {MATERIALIZATION_COLUMNS} FROM materializations
-             WHERE ($1::text IS NULL OR asset = $1)
-               AND ($2::text IS NULL OR partition_key = $2)
-               AND ($3::int8 IS NULL OR id < $3)
-             ORDER BY id DESC LIMIT $4"
-        )))
-        .bind(&query.asset)
-        .bind(&query.partition)
-        .bind(before)
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(backend)?
-        .into_iter()
-        .map(materialization_from_row)
-        .collect()
+        materializations_query(&query)
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(backend)?
+            .into_iter()
+            .map(materialization_from_row)
+            .collect()
     }
 
     async fn latest_materializations(

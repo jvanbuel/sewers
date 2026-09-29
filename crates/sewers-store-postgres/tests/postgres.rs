@@ -542,3 +542,72 @@ async fn racing_pushes_and_purges_of_a_dag_dont_deadlock() {
     }
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn filtered_queries_use_their_indexes_under_a_generic_plan() {
+    use sewers_core::{MaterializationQuery, RunQuery};
+    use sewers_store_postgres::sql;
+    use sqlx::Row;
+
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let store = db.store().await;
+    let mut conn = store.pool().acquire().await.unwrap();
+    // An empty table is scanned whatever the indexes; this shows which
+    // ones the plan can use.
+    sqlx::query("SET enable_seqscan = off")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    let runs = |f: fn(&mut RunQuery)| {
+        let mut q = RunQuery {
+            limit: 50,
+            ..Default::default()
+        };
+        f(&mut q);
+        sql::runs(&q)
+    };
+    let cases = [
+        (
+            "runs of a DAG",
+            runs(|q| q.dag = Some("etl".into())),
+            "dag_name",
+        ),
+        (
+            "runs of a backfill",
+            runs(|q| q.backfill = Some("b1".into())),
+            "trigger",
+        ),
+        (
+            "materializations of an asset",
+            sql::materializations(&MaterializationQuery::asset("orders")),
+            "asset",
+        ),
+        (
+            "backfills of a DAG",
+            sql::backfills(Some("etl")),
+            "dag_name",
+        ),
+    ];
+    for (what, query, column) in cases {
+        // How Postgres plans a statement it has cached: for any values.
+        // (The simple protocol: nothing to bind.)
+        let plan: Vec<String> =
+            sqlx::raw_sql(AssertSqlSafe(format!("EXPLAIN (GENERIC_PLAN) {query}")))
+                .fetch_all(&mut *conn)
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| row.get(0))
+                .collect();
+        assert!(
+            plan.iter()
+                .any(|l| l.contains("Index Cond") && l.contains(column)),
+            "{what}:\n{}",
+            plan.join("\n")
+        );
+    }
+    drop(conn);
+    db.cleanup().await;
+}

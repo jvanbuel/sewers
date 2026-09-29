@@ -24,3 +24,5 @@ azure = ["object_store/azure"]
 sewers-core = { path = "../sewers-core", features = ["testing"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt", "macros"] }
+# ThrottledStore, to count what reads list.
+object_store = { workspace = true, features = ["tokio"] }

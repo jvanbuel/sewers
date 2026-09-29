@@ -90,6 +90,13 @@ const POOL_SLOTS: TableDefinition<(&str, &str), &str> = TableDefinition::new("po
 /// (run_id, task_id) -> JSON [`WaiterRow`]: pools' waiting lines. Small, so
 /// reads scan it.
 const POOL_WAITERS: TableDefinition<(&str, &str), &str> = TableDefinition::new("pool_waiters");
+/// (pool, run_id, task_id): `POOL_SLOTS` by pool, so a claim reads only
+/// its pool's.
+const SLOTS_BY_POOL: TableDefinition<(&str, &str, &str), ()> =
+    TableDefinition::new("pool_slots_by_pool");
+/// (pool, run_id, task_id): `POOL_WAITERS` by pool.
+const WAITERS_BY_POOL: TableDefinition<(&str, &str, &str), ()> =
+    TableDefinition::new("pool_waiters_by_pool");
 const LAST_WAITER_SEQ: &str = "last_waiter_seq";
 /// pool name -> JSON [`Breaker`], for pools with a breaker that has been
 /// used.
@@ -167,6 +174,102 @@ fn lease_live(
     })
 }
 
+/// Adds or removes a slot of `pool` in `SLOTS_BY_POOL` (`POOL_SLOTS` is
+/// the caller's).
+fn index_slot(
+    txn: &redb::WriteTransaction,
+    pool: &str,
+    run_id: &str,
+    task_id: &str,
+    held: bool,
+) -> Result<(), StoreError> {
+    let mut index = db!(txn.open_table(SLOTS_BY_POOL))?;
+    if held {
+        db!(index.insert((pool, run_id, task_id), ()))?;
+    } else {
+        db!(index.remove((pool, run_id, task_id)))?;
+    }
+    Ok(())
+}
+
+/// Adds or removes a place in `pool`'s line in `WAITERS_BY_POOL`.
+fn index_waiter(
+    txn: &redb::WriteTransaction,
+    pool: &str,
+    run_id: &str,
+    task_id: &str,
+    waiting: bool,
+) -> Result<(), StoreError> {
+    let mut index = db!(txn.open_table(WAITERS_BY_POOL))?;
+    if waiting {
+        db!(index.insert((pool, run_id, task_id), ()))?;
+    } else {
+        db!(index.remove((pool, run_id, task_id)))?;
+    }
+    Ok(())
+}
+
+/// The (run, task) keys of `pool` in a by-pool index.
+fn in_pool(
+    txn: &redb::WriteTransaction,
+    index: TableDefinition<(&str, &str, &str), ()>,
+    pool: &str,
+) -> Result<Vec<(String, String)>, StoreError> {
+    let table = db!(txn.open_table(index))?;
+    let mut out = Vec::new();
+    for entry in db!(table.range((pool, "", "")..))? {
+        let (k, _) = db!(entry)?;
+        let (p, run, task) = k.value();
+        if p != pool {
+            break;
+        }
+        out.push((run.to_owned(), task.to_owned()));
+    }
+    Ok(out)
+}
+
+/// Builds the by-pool indexes of files written before them.
+fn index_pools(txn: &redb::WriteTransaction) -> Result<(), StoreError> {
+    let slots: Vec<(String, String, String)> = {
+        let table = db!(txn.open_table(POOL_SLOTS))?;
+        let indexed = db!(db!(txn.open_table(SLOTS_BY_POOL))?.len())?;
+        if db!(table.len())? == indexed {
+            Vec::new()
+        } else {
+            let mut rows = Vec::new();
+            for entry in db!(table.iter())? {
+                let (k, v) = db!(entry)?;
+                let (run, task) = k.value();
+                rows.push((v.value().to_owned(), run.to_owned(), task.to_owned()));
+            }
+            rows
+        }
+    };
+    for (pool, run, task) in slots {
+        index_slot(txn, &pool, &run, &task, true)?;
+    }
+    let waiters: Vec<(String, String, String)> = {
+        let table = db!(txn.open_table(POOL_WAITERS))?;
+        let indexed = db!(db!(txn.open_table(WAITERS_BY_POOL))?.len())?;
+        if db!(table.len())? == indexed {
+            Vec::new()
+        } else {
+            let mut rows = Vec::new();
+            for entry in db!(table.iter())? {
+                let (k, v) = db!(entry)?;
+                let (run, task) = k.value();
+                let w: WaiterRow = de(v.value())?;
+                rows.push((w.pool, run.to_owned(), task.to_owned()));
+            }
+            rows
+        }
+    };
+    for (pool, run, task) in waiters {
+        index_waiter(txn, &pool, &run, &task, true)?;
+    }
+    Ok(())
+}
+
 /// Releases what a task gives up by moving to `state` (see
 /// [`MetadataStore::claim_pool_slots`]); returns the pools affected.
 fn release_task(
@@ -179,12 +282,16 @@ fn release_task(
     if !matches!(state, TaskState::Queued | TaskState::Running)
         && let Some(pool) = db!(db!(txn.open_table(POOL_SLOTS))?.remove((run_id, task_id)))?
     {
-        pools.push(pool.value().to_owned());
+        let pool = pool.value().to_owned();
+        index_slot(txn, &pool, run_id, task_id, false)?;
+        pools.push(pool);
     }
     if state != TaskState::Queued
         && let Some(raw) = db!(db!(txn.open_table(POOL_WAITERS))?.remove((run_id, task_id)))?
     {
-        pools.push(de::<WaiterRow>(raw.value())?.pool);
+        let pool = de::<WaiterRow>(raw.value())?.pool;
+        index_waiter(txn, &pool, run_id, task_id, false)?;
+        pools.push(pool);
     }
     let now = Utc::now();
     for pool in &pools {
@@ -278,6 +385,7 @@ fn release_run(txn: &redb::WriteTransaction, run_id: &str) -> Result<Vec<String>
         .collect::<Result<_, _>>()?;
     for (task, pool) in held {
         db!(slots.remove((run_id, task.as_str())))?;
+        index_slot(txn, &pool, run_id, &task, false)?;
         pools.push(pool);
     }
     let mut waiters = db!(txn.open_table(POOL_WAITERS))?;
@@ -295,6 +403,7 @@ fn release_run(txn: &redb::WriteTransaction, run_id: &str) -> Result<Vec<String>
         .collect::<Result<_, _>>()?;
     for (task, pool) in waiting {
         db!(waiters.remove((run_id, task.as_str())))?;
+        index_waiter(txn, &pool, run_id, &task, false)?;
         pools.push(pool);
     }
     drop((slots, waiters));
@@ -469,12 +578,15 @@ impl RedbStore {
         db!(txn.open_table(BACKFILLS))?;
         db!(txn.open_table(POOL_SLOTS))?;
         db!(txn.open_table(POOL_WAITERS))?;
+        db!(txn.open_table(SLOTS_BY_POOL))?;
+        db!(txn.open_table(WAITERS_BY_POOL))?;
         db!(txn.open_table(BREAKERS))?;
         db!(txn.open_table(NOTIFICATION_CLAIMS))?;
         db!(txn.open_table(SESSION_REVOCATIONS))?;
         db!(txn.open_table(SECRETS))?;
         migrate_producers(&txn)?;
         migrate_versions(&txn)?;
+        index_pools(&txn)?;
         // Files written before the indexes existed: build them once.
         let (runs, indexed) = (
             db!(db!(txn.open_table(RUNS))?.len())?,
@@ -1378,18 +1490,9 @@ impl Inner {
             return Ok(false);
         }
         db!(db!(txn.open_table(BREAKERS))?.remove(name))?;
-        {
-            let mut waiters = db!(txn.open_table(POOL_WAITERS))?;
-            let mut gone = Vec::new();
-            for entry in db!(waiters.iter())? {
-                let (k, v) = db!(entry)?;
-                if de::<WaiterRow>(v.value())?.pool == name {
-                    gone.push((k.value().0.to_owned(), k.value().1.to_owned()));
-                }
-            }
-            for (run, task) in gone {
-                db!(waiters.remove((run.as_str(), task.as_str())))?;
-            }
+        for (run, task) in in_pool(&txn, WAITERS_BY_POOL, name)? {
+            db!(db!(txn.open_table(POOL_WAITERS))?.remove((run.as_str(), task.as_str())))?;
+            index_waiter(&txn, name, &run, &task, false)?;
         }
         let change = ChangeKind::PoolChanged {
             pool: name.to_owned(),
@@ -1496,15 +1599,23 @@ impl Inner {
                     grants.insert(r.task_id, SlotGrant::Granted);
                     continue;
                 }
+                let before = match db!(waiters.get(key))? {
+                    Some(raw) => Some(de::<WaiterRow>(raw.value())?),
+                    None => None,
+                };
                 if db!(pools.get(r.pool.as_str()))?.is_none() {
-                    db!(waiters.remove(key))?;
+                    if let Some(w) = before {
+                        db!(waiters.remove(key))?;
+                        index_waiter(&txn, &w.pool, run_id, &r.task_id, false)?;
+                    }
                     grants.insert(r.task_id, SlotGrant::NoSuchPool);
                     continue;
                 }
-                let kept = match db!(waiters.get(key))? {
-                    Some(raw) => {
-                        let w: WaiterRow = de(raw.value())?;
-                        (w.pool == r.pool).then_some(w.seq)
+                let kept = match before {
+                    Some(w) if w.pool == r.pool => Some(w.seq),
+                    Some(w) => {
+                        index_waiter(&txn, &w.pool, run_id, &r.task_id, false)?;
+                        None
                     }
                     None => None,
                 };
@@ -1518,6 +1629,7 @@ impl Inner {
                     }),
                 };
                 db!(waiters.insert(key, ser(&row)?.as_str()))?;
+                index_waiter(&txn, &r.pool, run_id, &r.task_id, true)?;
                 grants.insert(r.task_id, SlotGrant::Waiting);
                 asked.insert(r.pool);
             }
@@ -1530,20 +1642,16 @@ impl Inner {
                 Some(raw) => de::<Pool>(raw.value())?.slots,
                 None => 0,
             };
-            let mut held = 0u32;
-            for entry in db!(db!(txn.open_table(POOL_SLOTS))?.iter())? {
-                if db!(entry)?.1.value() == pool {
-                    held += 1;
-                }
-            }
+            let held =
+                u32::try_from(in_pool(&txn, SLOTS_BY_POOL, &pool)?.len()).unwrap_or(u32::MAX);
             let rows: Vec<(String, String, WaiterRow)> = {
+                let line = in_pool(&txn, WAITERS_BY_POOL, &pool)?;
                 let waiters = db!(txn.open_table(POOL_WAITERS))?;
                 let mut rows = Vec::new();
-                for entry in db!(waiters.iter())? {
-                    let (k, v) = db!(entry)?;
-                    let w: WaiterRow = de(v.value())?;
-                    if w.pool == pool {
-                        rows.push((k.value().0.to_owned(), k.value().1.to_owned(), w));
+                for (run, task) in line {
+                    if let Some(raw) = db!(waiters.get((run.as_str(), task.as_str())))? {
+                        let w: WaiterRow = de(raw.value())?;
+                        rows.push((run, task, w));
                     }
                 }
                 rows
@@ -1588,6 +1696,8 @@ impl Inner {
                 if run == run_id && grants.get(&task) == Some(&SlotGrant::Waiting) {
                     db!(waiters.remove((run_id, task.as_str())))?;
                     db!(slots.insert((run_id, task.as_str()), pool.as_str()))?;
+                    index_waiter(&txn, &pool, run_id, &task, false)?;
+                    index_slot(&txn, &pool, run_id, &task, true)?;
                     grants.insert(task, SlotGrant::Granted);
                 }
             }
@@ -2553,6 +2663,104 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(page.runs.len(), 1);
+    }
+
+    /// A run `r` of `n` queued tasks `t0`, `t1`, …, and a pool `q` with
+    /// room for all of them.
+    async fn queued_run_in_q(store: &RedbStore, n: usize) {
+        let mut yaml = "name: wide\ntasks:\n".to_owned();
+        for i in 0..n {
+            yaml += &format!("  - {{ id: t{i}, run: {{ type: empty }} }}\n");
+        }
+        let dag = Dag::from_yaml_str(&yaml, Path::new("/"), &RunnerRegistry::new()).unwrap();
+        store.create_run("r", dag.spec()).await.unwrap();
+        store
+            .acquire_lease("r", "me", std::time::Duration::from_secs(600))
+            .await
+            .unwrap();
+        let writes = (0..n)
+            .map(|i| {
+                let mut ti = TaskInstance::new(format!("t{i}"));
+                ti.state = TaskState::Queued;
+                (TaskState::Pending, ti)
+            })
+            .collect();
+        store.commit_batch("r", writes).await.unwrap();
+        store
+            .set_pool(&Pool {
+                name: "q".into(),
+                slots: 1000,
+                description: None,
+                breaker: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    /// How long `r`'s tasks take to claim a slot of `q`, one at a time.
+    async fn claim_each(store: &RedbStore, n: usize) -> std::time::Duration {
+        let started = std::time::Instant::now();
+        for i in 0..n {
+            let request = SlotRequest {
+                task_id: format!("t{i}"),
+                pool: "q".into(),
+                priority: 0,
+                expected_secs: None,
+            };
+            let grants = store
+                .claim_pool_slots("r", None, vec![request])
+                .await
+                .unwrap();
+            assert_eq!(grants[&format!("t{i}")], SlotGrant::Granted);
+        }
+        started.elapsed()
+    }
+
+    #[tokio::test]
+    async fn claims_dont_read_other_pools_slots_and_lines() {
+        const N: usize = 50;
+        let dir = tempfile::tempdir().unwrap();
+        let quiet = RedbStore::open(dir.path().join("quiet.redb")).unwrap();
+        queued_run_in_q(&quiet, N).await;
+        let alone = claim_each(&quiet, N).await;
+
+        // A busy file, as an older version left it: another pool's many
+        // slots and waiters, and no indexes.
+        let path = dir.path().join("busy.redb");
+        {
+            let store = RedbStore::open(&path).unwrap();
+            queued_run_in_q(&store, N).await;
+            let txn = store.inner.db.begin_write().unwrap();
+            {
+                let mut slots = txn.open_table(POOL_SLOTS).unwrap();
+                let mut waiters = txn.open_table(POOL_WAITERS).unwrap();
+                let row = ser(&WaiterRow {
+                    pool: "other".into(),
+                    priority: 0,
+                    expected_secs: None,
+                    seq: 1,
+                })
+                .unwrap();
+                for i in 0..20_000 {
+                    let run = format!("x{i:05}");
+                    slots.insert((run.as_str(), "a"), "other").unwrap();
+                    waiters.insert((run.as_str(), "b"), row.as_str()).unwrap();
+                }
+            }
+            txn.commit().unwrap();
+        }
+        let busy = RedbStore::open(&path).unwrap();
+        let crowded = claim_each(&busy, N).await;
+        assert!(
+            crowded < alone * 3 + std::time::Duration::from_millis(300),
+            "alone {alone:?}, next to another pool's 40000 rows {crowded:?}"
+        );
+        // The other pool's rows still count.
+        let pools = busy.pools().await.unwrap();
+        let other = pools.iter().find(|p| p.pool.name == "other");
+        assert!(other.is_none(), "{pools:?}");
+        let q = pools.iter().find(|p| p.pool.name == "q").unwrap();
+        assert_eq!(q.running, N as u32);
     }
 
     #[tokio::test]

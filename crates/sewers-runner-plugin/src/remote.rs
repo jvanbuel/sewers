@@ -166,6 +166,12 @@ impl<B: Backend> RemoteRunner<B> {
                 }
                 Event::Status(status) => match status {
                     AttemptStatus::Pending | AttemptStatus::Running => {}
+                    AttemptStatus::Unknown { reason } => {
+                        if last_trouble.as_ref() != Some(&reason) {
+                            note(log, format!("cannot check on {id}, will retry: {reason}"));
+                            last_trouble = Some(reason);
+                        }
+                    }
                     AttemptStatus::Succeeded => return TaskOutcome::Success,
                     AttemptStatus::Failed { kind, reason } => {
                         return TaskOutcome::failed_as(kind, reason);
@@ -310,9 +316,11 @@ async fn poll<B: Backend>(
             if asked.get(id) != Some(&entry.generation) {
                 continue;
             }
+            let mut more = false;
             match &logs {
                 Ok(logs) => {
                     if let Some(chunk) = logs.get(id) {
+                        more = chunk.more;
                         if !chunk.text.is_empty() {
                             let _ = entry.events.send(Event::Log(chunk.text.clone()));
                         }
@@ -328,6 +336,11 @@ async fn poll<B: Backend>(
                 }
             }
             let status = statuses.get(id).cloned().unwrap_or(AttemptStatus::Missing);
+            // A finished attempt's log is read to its end before its end
+            // is told.
+            if more && status.is_finished() {
+                continue;
+            }
             let _ = entry.events.send(Event::Status(status));
         }
     }
@@ -393,6 +406,7 @@ mod tests {
                         let chunk = LogChunk {
                             text: format!("line {}\n", seen + 1),
                             cursor: Some((seen + 1).to_string()),
+                            more: false,
                         };
                         (r.attempt.context.attempt_id.clone(), chunk)
                     })

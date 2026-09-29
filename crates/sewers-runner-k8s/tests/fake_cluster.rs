@@ -23,7 +23,7 @@ impl Cluster {
         std::fs::write(
             &wrapper,
             format!(
-                "#!/bin/sh\nexport SEWERS_KUBECTL='{}' FAKE_KUBE_DIR='{}' SEWERS_K8S_POLL_MS=50\nexec '{}' \"$@\"\n",
+                "#!/bin/sh\nexport SEWERS_KUBECTL='{}' FAKE_KUBE_DIR='{}' SEWERS_K8S_POLL_MS=50 SEWERS_K8S_LOG_LIMIT_BYTES=4096\nexec '{}' \"$@\"\n",
                 fake.display(),
                 dir.path().join("kube").display(),
                 env!("CARGO_BIN_EXE_sewers-runner-k8s"),
@@ -390,4 +390,52 @@ async fn the_environment_says_where_jobs_go_and_the_task_wins() {
     // Variables merged, the task's winning.
     assert!(env.contains(r#"{"name":"REGION","value":"eu"}"#), "{env}");
     assert!(env.contains(r#"{"name":"TIER","value":"batch"}"#), "{env}");
+}
+
+#[tokio::test]
+async fn a_long_log_is_read_a_piece_at_a_time_each_line_once() {
+    let c = Cluster::new();
+    let ctx = c.ctx(None);
+    let config = c.config(r#"{"image":"fake/chatty"}"#);
+    assert_eq!(c.plugin.run(&config, &ctx).await, TaskOutcome::Success);
+    let log = c.log(&ctx);
+    let expected: String = (0..300)
+        .map(|i| format!("line {i:04} {}\n", "x".repeat(40)))
+        .collect();
+    assert_eq!(log, expected);
+    // In pieces: every read is bounded, and the first reads take the
+    // configured amount.
+    let calls = std::fs::read_to_string(c.kube("calls.log")).unwrap();
+    let reads: Vec<&str> = calls.lines().filter(|l| l.starts_with("logs")).collect();
+    assert!(
+        reads.iter().all(|l| l.contains("--limit-bytes=")),
+        "{reads:?}"
+    );
+    assert!(reads[0].contains("--limit-bytes=4096"), "{reads:?}");
+    assert!(reads.len() > 3, "{reads:?}");
+}
+
+#[tokio::test]
+async fn a_cluster_that_doesnt_answer_holds_up_only_its_own_attempts() {
+    let c = Cluster::new();
+    let up = c.ctx(None);
+    let mut down = c.ctx(None);
+    down.task_id = "elsewhere".into();
+    let fine = c.config(r#"{"image":"fake/ok","context":"prod"}"#);
+    let stuck = c.config(r#"{"image":"fake/ok","context":"down"}"#);
+    let waiting = c.plugin.run(&stuck, &down);
+    tokio::pin!(waiting);
+    // The healthy cluster's attempt finishes while the other one's can't
+    // be looked at...
+    let outcome = tokio::select! {
+        o = c.plugin.run(&fine, &up) => o,
+        o = &mut waiting => panic!("the unreachable one ended: {o:?}"),
+    };
+    assert_eq!(outcome, TaskOutcome::Success);
+    // ...which isn't taken for gone: it is still waited for.
+    tokio::select! {
+        o = &mut waiting => panic!("the unreachable one ended: {o:?}"),
+        () = tokio::time::sleep(Duration::from_millis(500)) => {}
+    }
+    assert!(c.log(&down).contains("i/o timeout"), "{}", c.log(&down));
 }

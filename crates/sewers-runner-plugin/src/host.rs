@@ -1,9 +1,9 @@
 //! The scheduler's side of the protocol.
 
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Output, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,8 +13,8 @@ use sewers_core::{
     CancelFuture, ConfigError, FailureKind, RunConfig, RunFuture, TaskContext, TaskOutcome,
     TaskRunner,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::Command;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, Command};
 
 use crate::protocol::{
     Attempt, AttemptStatus, Describe, LogChunk, LogRequest, LogsRequest, LogsResponse,
@@ -31,6 +31,18 @@ const PREFIX: &str = "sewers-runner-";
 
 /// How long `cancel` may take before the scheduler gives up on it.
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The most a plugin may print as its answer: a plugin printing without
+/// end is stopped rather than read into memory.
+const ANSWER_LIMIT: u64 = 64 << 20;
+
+/// How much of a plugin's stderr is kept for error messages; the rest is
+/// read and dropped.
+const STDERR_LIMIT: u64 = 64 << 10;
+
+fn too_long() -> std::io::Error {
+    std::io::Error::other(format!("printed more than {} MiB", ANSWER_LIMIT >> 20))
+}
 
 /// Why a plugin couldn't be loaded.
 #[derive(Debug, thiserror::Error)]
@@ -136,10 +148,8 @@ impl PluginRunner {
             // business.
             let _ = stdin.write_all(&request).await;
             drop(stdin);
-            let mut out = Vec::new();
-            let read = stdout.read_to_end(&mut out).await;
-            let status = child.wait().await;
-            (read.map(|_| out), status)
+            let out = read_answer(&mut stdout).await?;
+            Ok::<_, std::io::Error>((out, child.wait().await))
         };
         // Counted from the attempt's start, which a reattached attempt keeps.
         let left = ctx.timeout.map(|limit| {
@@ -148,7 +158,7 @@ impl PluginRunner {
                 .unwrap_or(Duration::ZERO);
             limit.saturating_sub(spent)
         });
-        let (out, status) = match left {
+        let done = match left {
             Some(left) => match tokio::time::timeout(left, finished).await {
                 Ok(done) => done,
                 Err(_) => {
@@ -163,12 +173,20 @@ impl PluginRunner {
             },
             None => finished.await,
         };
+        let (out, status) = match done {
+            Ok(done) => done,
+            Err(e) => {
+                // It can't be heard any more: stop it and what it started.
+                group.kill();
+                self.cancel_attempt(config, ctx).await;
+                return TaskOutcome::failed(format!("plugin {}: {e}", self.path.display()));
+            }
+        };
         group.disarm();
         let status = match status {
             Ok(s) => s,
             Err(e) => return TaskOutcome::failed(format!("failed to wait for plugin: {e}")),
         };
-        let out = out.unwrap_or_default();
         match last_line::<RunResult>(&out) {
             Ok(result) => result.into(),
             Err(_) => TaskOutcome::failed(format!(
@@ -191,7 +209,7 @@ impl PluginRunner {
             if let Some(mut stdin) = child.stdin.take() {
                 let _ = stdin.write_all(&request).await;
             }
-            child.wait_with_output().await
+            finish(child).await
         };
         match tokio::time::timeout(CANCEL_TIMEOUT, result).await {
             Ok(Ok(out)) if out.status.success() => {}
@@ -274,22 +292,35 @@ fn call_sync<T: DeserializeOwned>(
     call: &str,
     request: Option<&impl Serialize>,
 ) -> Result<T, String> {
-    let mut child = std::process::Command::new(path)
-        .arg(call)
+    let mut cmd = std::process::Command::new(path);
+    cmd.arg(call)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("cannot start it: {e}"))?;
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let mut child = cmd.spawn().map_err(|e| format!("cannot start it: {e}"))?;
+    let mut group = GroupKillGuard(Some(child.id()));
     if let Some(mut stdin) = child.stdin.take()
         && let Some(request) = request
     {
         let body = serde_json::to_vec(request).expect("serialisable");
         let _ = stdin.write_all(&body);
     }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("`{call}` failed: {e}"))?;
+    // Stderr on its own thread, so neither pipe fills while the other is
+    // read.
+    let stderr = child.stderr.take().expect("piped");
+    let stderr = std::thread::spawn(move || read_head_sync(stderr));
+    let stdout = child.stdout.take().expect("piped");
+    // Printing too much: dropping the guard stops it, which ends stderr.
+    let stdout = read_answer_sync(stdout).map_err(|e| format!("`{call}` {e}"))?;
+    let status = child.wait().map_err(|e| format!("`{call}` failed: {e}"))?;
+    group.disarm();
+    let out = Output {
+        status,
+        stdout,
+        stderr: stderr.join().unwrap_or_default(),
+    };
     if !out.status.success() {
         return Err(format!(
             "`{call}` exited with {}: {}",
@@ -399,10 +430,8 @@ impl ProcessBackend {
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(&body).await;
         }
-        let out = child
-            .wait_with_output()
-            .await
-            .map_err(|e| format!("`{call}` failed: {e}"))?;
+        // Printing too much: dropping the guard stops it.
+        let out = finish(child).await.map_err(|e| format!("`{call}` {e}"))?;
         group.disarm();
         if !out.status.success() {
             return Err(format!(
@@ -460,7 +489,7 @@ impl Backend for ProcessBackend {
             if let Some(mut stdin) = child.stdin.take() {
                 let _ = stdin.write_all(&body).await;
             }
-            let out = child.wait_with_output().await.map_err(|e| e.to_string())?;
+            let out = finish(child).await.map_err(|e| e.to_string())?;
             if out.status.success() {
                 Ok(())
             } else {
@@ -472,4 +501,66 @@ impl Backend for ProcessBackend {
             }
         })
     }
+}
+
+/// Waits for a plugin call: its answer, up to `ANSWER_LIMIT` (more is an
+/// error, and `child` is killed as it is dropped), and the start of its
+/// stderr. Pipes not taken are read as empty.
+async fn finish(mut child: Child) -> std::io::Result<Output> {
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let (stdout, stderr) = tokio::try_join!(
+        async {
+            match stdout {
+                Some(mut s) => read_answer(&mut s).await,
+                None => Ok(Vec::new()),
+            }
+        },
+        async {
+            match stderr {
+                Some(mut s) => read_head(&mut s).await,
+                None => Ok(Vec::new()),
+            }
+        },
+    )?;
+    let status = child.wait().await?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+/// All of `r`, if it's no more than `ANSWER_LIMIT`.
+async fn read_answer(r: &mut (impl AsyncRead + Unpin)) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    r.take(ANSWER_LIMIT + 1).read_to_end(&mut out).await?;
+    if out.len() as u64 > ANSWER_LIMIT {
+        return Err(too_long());
+    }
+    Ok(out)
+}
+
+/// The first `STDERR_LIMIT` bytes of `r`, reading it to the end.
+async fn read_head(r: &mut (impl AsyncRead + Unpin)) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    (&mut *r).take(STDERR_LIMIT).read_to_end(&mut out).await?;
+    tokio::io::copy(r, &mut tokio::io::sink()).await?;
+    Ok(out)
+}
+
+fn read_answer_sync(r: impl Read) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    r.take(ANSWER_LIMIT + 1).read_to_end(&mut out)?;
+    if out.len() as u64 > ANSWER_LIMIT {
+        return Err(too_long());
+    }
+    Ok(out)
+}
+
+fn read_head_sync(mut r: impl Read) -> Vec<u8> {
+    let mut out = Vec::new();
+    let _ = (&mut r).take(STDERR_LIMIT).read_to_end(&mut out);
+    let _ = std::io::copy(&mut r, &mut std::io::sink());
+    out
 }

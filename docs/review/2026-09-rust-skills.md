@@ -59,6 +59,16 @@ Done afterwards:
   processes are signalled through pidfds, and the `/proc` sweep runs on
   the blocking pool (`a_timed_out_task_may_clean_up_before_it_is_killed`
   and neighbours).
+- **Plugins**: the host reads at most 64 MiB of a plugin's answer (and
+  64 KiB of its stderr), stopping a plugin that prints more
+  (`a_plugin_that_prints_without_end_is_stopped`); the Kubernetes and
+  Docker plugins read logs in bounded pieces, with `"more": true`
+  holding back an attempt's end until its log is in
+  (`a_long_log_is_read_a_piece_at_a_time_each_line_once`); a cluster
+  that doesn't answer makes only its attempts `unknown`
+  (`a_cluster_that_doesnt_answer_holds_up_only_its_own_attempts`); the
+  API checks pushed DAGs on the blocking pool
+  (`a_slow_check_doesnt_hold_up_other_requests`).
 - **Postgres lock order**: DAG registrations and purges are serialised
   per DAG (an advisory lock); a commit locks every pool it may change in
   one ordered pass; breaker times come from the database's clock
@@ -69,9 +79,6 @@ Done afterwards:
 
 Design choices or larger changes, left for a decision:
 
-- **Plugins**: logs are read without a size limit; one failing cluster in
-  a `status` call fails the whole call for every cluster; `prepare` runs
-  plugins synchronously on async threads.
 - **Performance** (fine at today's sizes): catch-all SQL predicates under
   generic plans, no index for a backfill's runs, redb full-table scans for
   commands and pool waiters, object-store log reads listing every chunk.

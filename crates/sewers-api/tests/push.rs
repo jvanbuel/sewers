@@ -618,3 +618,57 @@ async fn pushing_a_dag_that_writes_an_asset_needs_rights_on_the_asset() {
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
+
+/// `type: slow`: a runner whose `prepare` takes its time (a plugin that
+/// shells out, say), saying when it has started.
+struct Slow(Arc<std::sync::atomic::AtomicBool>);
+
+impl TaskRunner for Slow {
+    fn kind(&self) -> &str {
+        "slow"
+    }
+
+    fn prepare(&self, _: &mut RunConfig, _: &Path) -> Result<(), ConfigError> {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        Ok(())
+    }
+
+    fn run<'a>(&'a self, _: &'a RunConfig, _: &'a TaskContext) -> RunFuture<'a> {
+        Box::pin(std::future::ready(TaskOutcome::Success))
+    }
+}
+
+#[tokio::test]
+async fn a_slow_check_doesnt_hold_up_other_requests() {
+    let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut r = RunnerRegistry::new();
+    r.register(Slow(started.clone()));
+    let api = Arc::new(
+        Api::with(ApiConfig::new(Auth::Token(ROOT.into())).with_dags(Arc::new(r), DAG_ROOT)).await,
+    );
+    let begun = std::time::Instant::now();
+    let push = tokio::spawn({
+        let api = api.clone();
+        async move {
+            api.push(
+                ROOT,
+                "etl",
+                etl(json!([{ "id": "a", "run": { "type": "slow" } }])),
+            )
+            .await
+        }
+    });
+    while !started.load(std::sync::atomic::Ordering::SeqCst) {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let (status, _) = api.call(ROOT, Method::GET, "/api/v1/dags", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        begun.elapsed() < std::time::Duration::from_millis(1000),
+        "{:?}",
+        begun.elapsed()
+    );
+    let (status, body) = push.await.unwrap();
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}

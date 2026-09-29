@@ -12,6 +12,10 @@ is decided by its image, `fake/<behaviour>`:
   invalid   waits with InvalidImageName
   pull      waits with ImagePullBackOff forever
   hang      runs until deleted
+  chatty    writes 300 lines at once, exits 0 at 0.3 s
+
+`get` calls fail in the context `down` (its API server doesn't answer);
+`logs` honours `--limit-bytes`.
 """
 import datetime, json, os, sys, time
 
@@ -64,7 +68,7 @@ def pod_state(job):
         return {"waiting": {"reason": "ImagePullBackOff", "message": "back-off"}}, None
     if age < 0.1:
         return {"waiting": {"reason": "ContainerCreating"}}, None
-    done = {"ok": 0.3, "slow-ok": 1.5, "oom": 0.3}.get(b, 0.3 if b.startswith("exit-") else None)
+    done = {"ok": 0.3, "slow-ok": 1.5, "oom": 0.3, "chatty": 0.3}.get(b, 0.3 if b.startswith("exit-") else None)
     if done is None or age < done:
         return {"running": {"startedAt": "2026-09-26T12:00:00Z"}}, None
     if b == "oom":
@@ -87,6 +91,8 @@ def log_lines(job):
     created, now = job["created"], time.time()
     if b == "slow-ok":
         lines = [(created + 0.1 * i, "tick %d" % i) for i in range(1, 15)]
+    elif b == "chatty":
+        lines = [(created + 0.1 + 0.0001 * i, "line %04d %s" % (i, "x" * 40)) for i in range(300)]
     elif b in ("invalid", "pull"):
         lines = []
     else:
@@ -110,6 +116,9 @@ def not_found(name):
 
 
 cmd = args[0]
+if cmd == "get" and ctx == "down":
+    sys.stderr.write("Unable to connect to the server: dial tcp: i/o timeout\n")
+    sys.exit(1)
 if cmd == "create":
     manifest = json.load(sys.stdin)
     name = manifest["metadata"]["name"]
@@ -154,11 +163,15 @@ elif cmd == "logs":
         sys.stderr.write('Error from server (NotFound): pods "%s" not found\n' % pod)
         sys.exit(1)
     since = [a.split("=", 1)[1] for a in args if a.startswith("--since-time=")]
+    limit = [int(a.split("=", 1)[1]) for a in args if a.startswith("--limit-bytes=")]
+    out = ""
     for t, text in log_lines(job):
         # Like the API: whole seconds, so a line from that second comes again.
         if since and stamp(int(t)) < since[0]:
             continue
-        print(stamp(t) + " " + text if "--timestamps" in args else text)
+        out += (stamp(t) + " " + text if "--timestamps" in args else text) + "\n"
+    # Like the API: cut at the limit, mid-line if need be.
+    sys.stdout.write(out[: limit[0]] if limit else out)
 elif cmd == "delete":
     name = args[2]
     path = os.path.join(jobs, name + ".json")

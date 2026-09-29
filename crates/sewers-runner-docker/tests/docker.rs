@@ -64,7 +64,7 @@ impl Docker {
         std::fs::write(
             &wrapper,
             format!(
-                "#!/bin/sh\nexport SEWERS_DOCKER='{}' SEWERS_DOCKER_POLL_MS=200 {}\nexec '{}' \"$@\"\n",
+                "#!/bin/sh\nexport SEWERS_DOCKER='{}' SEWERS_DOCKER_POLL_MS=200 SEWERS_DOCKER_LOG_LIMIT_BYTES=4096 {}\nexec '{}' \"$@\"\n",
                 docker.display(),
                 keep_secs.map_or(String::new(), |k| format!("SEWERS_DOCKER_KEEP_SECS={k}")),
                 env!("CARGO_BIN_EXE_sewers-runner-docker"),
@@ -219,6 +219,31 @@ async fn a_task_runs_in_a_container_named_after_its_attempt() {
     assert_eq!(d.plugin.run(&config, &ctx).await, TaskOutcome::Success);
     assert_eq!(d.log(&ctx), "out\nerr\ntask=t\n", "both streams, in order");
     assert_eq!(containers(&ctx.attempt_id()), 1, "kept for a while");
+}
+
+#[tokio::test]
+async fn a_long_log_is_read_a_piece_at_a_time_each_line_once() {
+    let Some(d) = Docker::new("long", None) else {
+        return;
+    };
+    let ctx = d.ctx("t", Some(Duration::from_secs(120)));
+    // 300 lines of 50 bytes, every tenth on stderr: several reads' worth.
+    let config = d.config(
+        "i=0; while [ $i -lt 300 ]; do \
+           if [ $((i % 10)) -eq 0 ]; then printf 'line %04d %s\\n' $i xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx >&2; \
+           else printf 'line %04d %s\\n' $i xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; fi; \
+           i=$((i + 1)); done",
+    );
+    assert_eq!(d.plugin.run(&config, &ctx).await, TaskOutcome::Success);
+    let log = d.log(&ctx);
+    let mut lines: Vec<&str> = log.lines().collect();
+    lines.sort();
+    let expected: Vec<String> = (0..300)
+        .map(|i| format!("line {i:04} {}", "x".repeat(40)))
+        .collect();
+    assert_eq!(lines, expected);
+    let reads = d.calls().lines().filter(|l| l.starts_with("logs")).count();
+    assert!(reads > 3, "{}", d.calls());
 }
 
 #[tokio::test]

@@ -714,10 +714,20 @@ pub(crate) async fn push_dag(
             spec.name
         )));
     }
-    checks
-        .runners
-        .prepare(&mut spec, &checks.base_dir)
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    // Runners may call out (plugins run processes): off the async threads.
+    let checks = checks.clone();
+    let spec = tokio::task::spawn_blocking(move || {
+        checks.runners.prepare(&mut spec, &checks.base_dir)?;
+        Ok::<_, sewers_core::DagError>(spec)
+    })
+    .await
+    .map_err(|e| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("checking the DAG failed: {e}"),
+        )
+    })?
+    .map_err(|e| ApiError::bad_request(e.to_string()))?;
     Dag::from_spec(spec.clone()).map_err(|e| ApiError::bad_request(e.to_string()))?;
     let (status, changed) = state.register(&principal, &spec).await?;
     let (record, dag) = state.dag(&name).await?;

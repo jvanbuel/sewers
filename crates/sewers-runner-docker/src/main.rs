@@ -27,7 +27,9 @@
 //!
 //! Environment: `SEWERS_DOCKER` (the docker to run, default `docker`),
 //! `SEWERS_DOCKER_POLL_MS` (how often the scheduler polls, default 2000),
-//! `SEWERS_DOCKER_KEEP_SECS`.
+//! `SEWERS_DOCKER_KEEP_SECS`, `SEWERS_DOCKER_LOG_LIMIT_BYTES` (how much of
+//! a container's log one poll reads, default 4 MiB; the rest comes with
+//! the next polls).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -320,6 +322,10 @@ fn exited(state: &Value) -> AttemptStatus {
 }
 
 fn logs(req: LogsRequest) -> LogsResponse {
+    // The whole answer stays bounded: the attempts share the budget.
+    let limit = (LOGS_BUDGET / req.attempts.len().max(1))
+        .max(MIN_LOG_LIMIT)
+        .min(log_limit());
     let mut logs = BTreeMap::new();
     for r in req.attempts {
         let id = &r.attempt.context.attempt_id;
@@ -332,25 +338,114 @@ fn logs(req: LogsRequest) -> LogsResponse {
             args.extend(["--since", c]);
         }
         args.push(id);
-        // Gone, or not started: nothing new.
-        let Ok(out) = docker(&args) else { continue };
-        if !out.status.success() {
-            continue;
-        }
-        let (text, last) = merged(
-            &String::from_utf8_lossy(&out.stdout),
-            &String::from_utf8_lossy(&out.stderr),
-            after,
-        );
-        logs.insert(
-            id.clone(),
-            LogChunk {
+        // A piece at a time; a piece that brings nothing new (more than
+        // the limit's worth at one time) is read again with a larger limit.
+        let mut limit = limit;
+        let chunk = loop {
+            // Gone, or not started: nothing new.
+            let Ok(Some(out)) = capped_docker(&args, limit) else {
+                break None;
+            };
+            let more = out.cut.contains(&true);
+            let (text, last) = merged(
+                &String::from_utf8_lossy(&out.streams[0]),
+                &String::from_utf8_lossy(&out.streams[1]),
+                after,
+                out.cut,
+            );
+            if more && last.is_none() && limit < MAX_LOG_LIMIT {
+                limit = (limit * 2).min(MAX_LOG_LIMIT);
+                continue;
+            }
+            break Some(LogChunk {
                 text,
-                cursor: last.or(r.cursor),
-            },
-        );
+                cursor: last.or(r.cursor.clone()),
+                more,
+            });
+        };
+        if let Some(chunk) = chunk {
+            logs.insert(id.clone(), chunk);
+        }
     }
     LogsResponse { logs }
+}
+
+/// How much log one read may bring: `SEWERS_DOCKER_LOG_LIMIT_BYTES`, or
+/// 4 MiB.
+fn log_limit() -> usize {
+    std::env::var("SEWERS_DOCKER_LOG_LIMIT_BYTES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(4 << 20)
+}
+
+/// How much log one `logs` answer may bring, across its attempts.
+const LOGS_BUDGET: usize = 16 << 20;
+
+/// The least one attempt's read may bring, however many attempts share.
+const MIN_LOG_LIMIT: usize = 16 << 10;
+
+/// The most log one read brings when smaller reads bring nothing new.
+const MAX_LOG_LIMIT: usize = 8 << 20;
+
+/// What `docker` printed on stdout and stderr, each up to its last whole
+/// line, and whether each was cut short.
+struct Capped {
+    streams: [Vec<u8>; 2],
+    cut: [bool; 2],
+}
+
+/// Runs `docker` reading at most about `limit` bytes of each stream: once
+/// one has more, docker is stopped, and whatever the other had not
+/// finished is cut short too. `None` if docker failed.
+fn capped_docker(args: &[&str], limit: usize) -> Result<Option<Capped>, String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let bin = std::env::var("SEWERS_DOCKER").unwrap_or_else(|_| "docker".into());
+    let mut child = Command::new(&bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot run {bin}: {e}"))?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let readers: [Box<dyn Read + Send>; 2] = [
+        Box::new(child.stdout.take().expect("piped")),
+        Box::new(child.stderr.take().expect("piped")),
+    ];
+    for (i, r) in readers.into_iter().enumerate() {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let read = r.take(limit as u64 + 1).read_to_end(&mut buf);
+            let _ = tx.send((i, read.map(|_| buf)));
+        });
+    }
+    drop(tx);
+    let mut out = Capped {
+        streams: [Vec::new(), Vec::new()],
+        cut: [false; 2],
+    };
+    let mut stopped = false;
+    for (i, read) in rx {
+        let mut buf = read.map_err(|e| format!("cannot read docker's output: {e}"))?;
+        // Ended by the stop, or more than the limit: cut short.
+        if stopped || buf.len() > limit {
+            out.cut[i] = true;
+            buf.truncate(limit);
+            let whole = buf.iter().rposition(|b| *b == b'\n').map_or(0, |n| n + 1);
+            buf.truncate(whole);
+            if !stopped {
+                let _ = child.kill();
+                stopped = true;
+            }
+        }
+        out.streams[i] = buf;
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    Ok((stopped || status.success()).then_some(out))
 }
 
 /// The container's stdout and stderr lines after `after`, in time order,
@@ -359,7 +454,25 @@ fn merged(
     stdout: &str,
     stderr: &str,
     after: Option<DateTime<FixedOffset>>,
+    cut: [bool; 2],
 ) -> (String, Option<String>) {
+    // A stream cut short may go on at the time of its last line read, or
+    // later: only what's before the earliest such time is certain.
+    let mut horizon: Option<DateTime<FixedOffset>> = None;
+    for (text, cut) in [(stdout, cut[0]), (stderr, cut[1])] {
+        if !cut {
+            continue;
+        }
+        let end = text
+            .lines()
+            .filter_map(|l| DateTime::parse_from_rfc3339(l.split_once(' ')?.0).ok())
+            .next_back();
+        let Some(end) = end else {
+            // Nothing whole read from it: nothing is certain.
+            return (String::new(), None);
+        };
+        horizon = Some(horizon.map_or(end, |h| h.min(end)));
+    }
     let mut lines: Vec<(DateTime<FixedOffset>, &str, &str)> = Vec::new();
     for line in stdout.lines().chain(stderr.lines()) {
         let Some((stamp, rest)) = line.split_once(' ') else {
@@ -368,7 +481,7 @@ fn merged(
         let Ok(t) = DateTime::parse_from_rfc3339(stamp) else {
             continue;
         };
-        if after.is_some_and(|a| t <= a) {
+        if after.is_some_and(|a| t <= a) || horizon.is_some_and(|h| t >= h) {
             continue;
         }
         lines.push((t, stamp, rest));
@@ -402,11 +515,27 @@ mod tests {
     fn streams_are_merged_by_time() {
         let out = "2026-09-26T12:00:00.1Z a\n2026-09-26T12:00:00.3Z c\n";
         let err = "2026-09-26T12:00:00.2Z b\n";
-        let (text, last) = merged(out, err, None);
+        let (text, last) = merged(out, err, None, [false; 2]);
         assert_eq!(text, "a\nb\nc\n");
         assert_eq!(last.as_deref(), Some("2026-09-26T12:00:00.3Z"));
         let after = DateTime::parse_from_rfc3339("2026-09-26T12:00:00.1Z").ok();
-        assert_eq!(merged(out, err, after).0, "b\nc\n");
+        assert_eq!(merged(out, err, after, [false; 2]).0, "b\nc\n");
+    }
+
+    #[test]
+    fn a_stream_cut_short_holds_back_what_may_come_between() {
+        // stdout was cut after d: more of it may follow at d's time or
+        // later, so e (and d) wait for the next read.
+        let out = "2026-09-26T12:00:00.1Z a\n2026-09-26T12:00:00.4Z d\n";
+        let err = "2026-09-26T12:00:00.2Z b\n2026-09-26T12:00:00.5Z e\n";
+        let (text, last) = merged(out, err, None, [true, false]);
+        assert_eq!(text, "a\nb\n");
+        assert_eq!(last.as_deref(), Some("2026-09-26T12:00:00.2Z"));
+        // A cut stream with nothing whole in it: nothing is certain.
+        assert_eq!(merged("", err, None, [true, false]), (String::new(), None));
+        // Both cut: the earlier end holds.
+        let (text, _) = merged(out, err, None, [true, true]);
+        assert_eq!(text, "a\nb\n");
     }
 
     #[test]

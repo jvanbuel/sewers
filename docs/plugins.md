@@ -161,8 +161,12 @@ Where some attempts are, by attempt id:
 States: `pending` (submitted, not started), `running`, `succeeded`,
 `failed` (with `kind` and `reason`, as for `run`), and `missing`, which is
 also what an attempt left out of the answer is: nothing by that name, so
-it was deleted outside sewers. A failing call (non-zero exit) is retried
-at the next poll, and noted in the attempts' logs.
+it was deleted outside sewers. `unknown` (with a `reason`) says the plugin
+couldn't find out, e.g. one of several clusters didn't answer: the attempt
+is asked about again at the next poll, and the reason is noted in its log
+once. A failing call (non-zero exit) is retried at the next poll too, and
+noted in the attempts' logs; answering `unknown` for the attempts it
+couldn't check lets the others' answers through.
 
 ### `logs`
 
@@ -180,6 +184,11 @@ between polls and hands it back, and asks without one the first time
 (after a takeover too, so the log is read again from the start). sewers
 asks for logs *after* `status`, in the same poll, so an attempt's whole log
 is in before it is reported finished.
+
+Keep each answer bounded: sewers reads at most 64 MiB of any answer (and
+64 KiB of stderr), and stops a plugin that prints more. A long log can
+come a piece at a time: answer `"more": true` with a piece, and sewers
+asks again from its cursor before it reports the attempt finished.
 
 ### `cancel`
 

@@ -33,7 +33,9 @@
 //! task's own fault, images that keep failing to pull are external.
 //!
 //! Environment: `SEWERS_KUBECTL` (the kubectl to run, default `kubectl`),
-//! `SEWERS_K8S_POLL_MS` (how often the scheduler polls, default 2000).
+//! `SEWERS_K8S_POLL_MS` (how often the scheduler polls, default 2000),
+//! `SEWERS_K8S_LOG_LIMIT_BYTES` (how much of a pod's log one poll reads,
+//! default 4 MiB; the rest comes with the next polls).
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -380,8 +382,24 @@ fn status(req: StatusRequest) -> Result<StatusResponse, String> {
     for (_, attempts) in by_place(req.attempts) {
         let k = Kubectl::new(&attempts[0].1);
         let sel = selector(&attempts);
-        let jobs = by_attempt(k.get(&["get", "jobs", "-l", &sel])?);
-        let pods = by_attempt(k.get(&["get", "pods", "-l", &sel])?);
+        let listed = k
+            .get(&["get", "jobs", "-l", &sel])
+            .and_then(|jobs| Ok((jobs, k.get(&["get", "pods", "-l", &sel])?)));
+        // A cluster (or namespace) that doesn't answer holds up only its
+        // own attempts: they are unknown, not missing.
+        let (jobs, pods) = match listed {
+            Ok((jobs, pods)) => (by_attempt(jobs), by_attempt(pods)),
+            Err(reason) => {
+                for (a, _) in &attempts {
+                    let reason = reason.clone();
+                    statuses.insert(
+                        a.context.attempt_id.clone(),
+                        AttemptStatus::Unknown { reason },
+                    );
+                }
+                continue;
+            }
+        };
         for (a, c) in &attempts {
             let id = &a.context.attempt_id;
             // No Job: it is missing, which is said by leaving it out.
@@ -456,17 +474,25 @@ fn logs(req: LogsRequest) -> Result<LogsResponse, String> {
             r.attempt
         })
         .collect();
+    // The whole answer stays bounded: the attempts share the budget.
+    let limit = (LOGS_BUDGET / attempts.len().max(1))
+        .max(MIN_LOG_LIMIT)
+        .min(log_limit());
     let mut out = BTreeMap::new();
     for (_, group) in by_place(attempts) {
         let k = Kubectl::new(&group[0].1);
-        let pods = by_attempt(k.get(&["get", "pods", "-l", &selector(&group)])?);
+        // Nothing new from a cluster that doesn't answer; the others still.
+        let Ok(pods) = k.get(&["get", "pods", "-l", &selector(&group)]) else {
+            continue;
+        };
+        let pods = by_attempt(pods);
         for (a, _) in &group {
             let id = &a.context.attempt_id;
             let Some(pod) = pods.get(id).and_then(|p| p["metadata"]["name"].as_str()) else {
                 continue;
             };
             let cursor = cursors.get(id).cloned().flatten();
-            if let Some(chunk) = pod_log(&k, pod, cursor) {
+            if let Some(chunk) = pod_log(&k, pod, cursor, limit) {
                 out.insert(id.clone(), chunk);
             }
         }
@@ -474,27 +500,70 @@ fn logs(req: LogsRequest) -> Result<LogsResponse, String> {
     Ok(LogsResponse { logs: out })
 }
 
-/// The pod's log after `cursor` (the timestamp of the last line read).
-fn pod_log(k: &Kubectl, pod: &str, cursor: Option<String>) -> Option<LogChunk> {
+/// How much log one read may bring: `SEWERS_K8S_LOG_LIMIT_BYTES`, or
+/// 4 MiB.
+fn log_limit() -> usize {
+    std::env::var("SEWERS_K8S_LOG_LIMIT_BYTES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(4 << 20)
+}
+
+/// How much log one `logs` answer may bring, across its attempts.
+const LOGS_BUDGET: usize = 16 << 20;
+
+/// The least one attempt's read may bring, however many attempts share.
+const MIN_LOG_LIMIT: usize = 16 << 10;
+
+/// The pod's log after `cursor` (the timestamp of the last line read),
+/// about `limit` bytes of it.
+fn pod_log(k: &Kubectl, pod: &str, cursor: Option<String>, limit: usize) -> Option<LogChunk> {
     let after = cursor
         .as_deref()
         .and_then(|c| DateTime::parse_from_rfc3339(c).ok());
     let target = format!("pod/{pod}");
-    let mut args = vec!["logs", &target, "-c", CONTAINER, "--timestamps"];
     // The API takes whole seconds: lines from that second come again, and
     // are skipped by their full timestamps below.
     let since = after.map(|t| format!("--since-time={}", t.format("%Y-%m-%dT%H:%M:%SZ")));
-    if let Some(s) = &since {
-        args.push(s);
+    // A piece at a time: the rest comes with the next poll, after the
+    // last whole line read. A piece that brings nothing new (more than
+    // the limit's worth of lines in the cursor's second) is read again
+    // with a larger limit, up to `MAX_LOG_LIMIT`.
+    let mut limit = limit;
+    loop {
+        let limit_arg = format!("--limit-bytes={limit}");
+        let mut args = vec!["logs", &target, "-c", CONTAINER, "--timestamps", &limit_arg];
+        if let Some(s) = &since {
+            args.push(s);
+        }
+        // Not started yet, or gone: nothing new.
+        let out = k.call(&args, None).ok().filter(|o| o.status.success())?;
+        let mut stdout = out.stdout;
+        let more = stdout.len() >= limit;
+        if more {
+            // Cut at the limit: the last line may be partial; it comes again.
+            let whole = stdout
+                .iter()
+                .rposition(|b| *b == b'\n')
+                .map_or(0, |i| i + 1);
+            stdout.truncate(whole);
+        }
+        let (text, last) = new_lines(&String::from_utf8_lossy(&stdout), after);
+        if more && last.is_none() && limit < MAX_LOG_LIMIT {
+            limit = (limit * 2).min(MAX_LOG_LIMIT);
+            continue;
+        }
+        return Some(LogChunk {
+            text,
+            cursor: last.or(cursor),
+            more,
+        });
     }
-    // Not started yet, or gone: nothing new.
-    let out = k.call(&args, None).ok().filter(|o| o.status.success())?;
-    let (text, last) = new_lines(&String::from_utf8_lossy(&out.stdout), after);
-    Some(LogChunk {
-        text,
-        cursor: last.or(cursor),
-    })
 }
+
+/// The most log one read brings when smaller reads bring nothing new.
+const MAX_LOG_LIMIT: usize = 8 << 20;
 
 /// The lines of timestamped `output` after `after`, without their
 /// timestamps, and the last timestamp.

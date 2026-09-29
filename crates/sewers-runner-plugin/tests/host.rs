@@ -17,6 +17,7 @@ case "$1" in
     req=$(cat)
     case "$req" in
       *'"bad"'*) echo '{"error":"bad setting"}' ;;
+      *'"flood"'*) yes ;;
       *) echo '{"config":{"mode":"ok","normalised":true}}' ;;
     esac ;;
   run)
@@ -28,6 +29,7 @@ case "$1" in
       fail) echo '{"outcome":"failed","kind":"external","reason":"warehouse said 503"}' ;;
       silent) exit 3 ;;
       hang) sleep 30 & echo $! > "$here/child.pid"; wait ;;
+      flood) yes ;;
     esac ;;
   cancel) cat > "$here/cancel.json" ;;
 esac
@@ -162,6 +164,34 @@ fn prepare_normalises_or_refuses_configs() {
         .prepare(&mut config(r#"{"bad":1}"#), dir.path())
         .unwrap_err();
     assert!(err.0.contains("bad setting"), "{err}");
+}
+
+#[test]
+fn a_plugin_that_prints_without_end_is_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = echo(dir.path());
+    let started = std::time::Instant::now();
+    let err = plugin
+        .prepare(&mut config(r#"{"flood":1}"#), dir.path())
+        .unwrap_err();
+    assert!(err.0.contains("printed more than"), "{err}");
+    assert!(started.elapsed() < Duration::from_secs(20));
+}
+
+#[tokio::test]
+async fn a_run_that_prints_without_end_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = echo(dir.path());
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(20),
+        plugin.run(&config(r#"{"mode":"flood"}"#), &ctx(dir.path(), None)),
+    )
+    .await
+    .expect("the run stops");
+    let TaskOutcome::Failed(f) = outcome else {
+        panic!("{outcome:?}")
+    };
+    assert!(f.reason.contains("printed more than"), "{f:?}");
 }
 
 #[tokio::test]

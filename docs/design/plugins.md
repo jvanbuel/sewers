@@ -149,6 +149,11 @@ first: a portable `type: container` in the DAG, bound to a backend
 - **Finished Jobs are kept** for `ttl_secs` (1 h), for `kubectl logs` and
   debugging. A scheduler that comes back later than that to a finished
   attempt starts it again (at least once, as always).
+- **Logs come in bounded pieces.** One `logs` answer brings at most
+  16 MiB across its attempts (4 MiB each by default), read with
+  `--limit-bytes`; the rest comes with the next polls (`"more": true`
+  holds back the attempt's end until it has). A cluster that doesn't
+  answer makes its attempts `unknown` for that poll; the others go on.
 
 ## Costs, and what could be done instead
 

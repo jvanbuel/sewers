@@ -190,6 +190,11 @@ pub enum AttemptStatus {
     },
     /// Nothing by that name: it was deleted outside sewers, or never made.
     Missing,
+    /// Where it is couldn't be found out (its cluster didn't answer): ask
+    /// again later. Not an ending.
+    Unknown {
+        reason: String,
+    },
 }
 
 impl AttemptStatus {
@@ -219,6 +224,10 @@ pub struct LogChunk {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
+    /// There is more after this piece (the plugin reads a bounded amount
+    /// at a time): the attempt isn't reported finished until it's read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub more: bool,
 }
 
 /// New log text by attempt id; an attempt left out has none yet.

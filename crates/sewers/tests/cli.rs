@@ -614,6 +614,23 @@ fn backfills_queue_runs_for_serve_to_start() {
         assert!(dir.path().join(format!("out.2026-09-{day}")).exists());
     }
 
+    // `backfills` lists it, with how far it got.
+    let id = text
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .trim_end_matches(':')
+        .to_owned();
+    let listed = ok(dir.path(), &["backfills"]);
+    let line = listed
+        .lines()
+        .find(|l| l.contains(&id))
+        .unwrap_or_else(|| panic!("{id} not in:\n{listed}"));
+    assert!(line.contains("orders"), "{line}");
+    assert!(line.contains("2026-09-01..2026-09-03"), "{line}");
+    assert!(line.contains("3/3 succeeded"), "{line}");
+    assert!(line.contains("by cli"), "{line}");
+
     // Only the day that wasn't materialised is missing.
     let out = sewers(dir.path())
         .args([

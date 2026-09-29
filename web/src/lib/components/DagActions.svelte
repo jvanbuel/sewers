@@ -28,6 +28,8 @@
 	let to = $state('');
 	let missingOnly = $state(false);
 	let message = $state<string | null>(null);
+	// The backfill just queued, to follow on its page.
+	let backfillId = $state<string | null>(null);
 	// Param values by name: a choice starts at its default; a text field
 	// empty means the default. A new definition keeps what was entered.
 	let values = $state<Record<string, string>>(untrack(() => initialValues(dag)));
@@ -110,6 +112,7 @@
 					actions.trigger(dag.name, partitioned ? partition.trim() : undefined, given)}
 				onDone={(r) => {
 					message = `Queued run ${(r as Run).run_id}.`;
+					backfillId = null;
 					onChange?.();
 				}}
 			/>
@@ -159,12 +162,18 @@
 					})}
 				onDone={(b) => {
 					message = describe(b as Backfill);
+					backfillId = (b as Backfill).id;
 					onChange?.();
 				}}
 			/>
 		</fieldset>
 	{/if}
-	{#if message}<p class="small" role="status">{message}</p>{/if}
+	{#if message}
+		<p class="small" role="status">
+			{message}
+			{#if backfillId}<a href="/backfills/{encodeURIComponent(backfillId)}">Follow it</a>.{/if}
+		</p>
+	{/if}
 </section>
 {/if}
 

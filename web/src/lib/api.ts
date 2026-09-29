@@ -19,6 +19,7 @@ export type ChangeEvent = S["ChangeEvent"];
 export type Asset = S["Asset"];
 export type AssetDetail = S["AssetDetail"];
 export type Backfill = S["Backfill"];
+export type BackfillDetail = S["BackfillDetail"];
 export type Materialization = S["Materialization"];
 export type PartitionStatus = S["PartitionStatus"];
 export type Me = S["Me"];
@@ -178,6 +179,26 @@ export function createApi(opts: ApiOptions = {}) {
         }),
       ),
     /** A DAG's definitions, newest (the current one) first. */
+    /** A DAG's backfills, newest first. */
+    backfills: async (dag: string, limit = 20) =>
+      (
+        await ok(
+          client.GET("/api/v1/dags/{dag}/backfills", {
+            params: { path: { dag }, query: { limit } },
+          }),
+        )
+      ).backfills,
+    getBackfill: (id: string) =>
+      ok(client.GET("/api/v1/backfills/{id}", { params: { path: { id } } })),
+    /** Cancels the backfill's unfinished runs; returns their ids. */
+    cancelBackfill: async (id: string) =>
+      (
+        await ok(
+          client.POST("/api/v1/backfills/{id}/cancel", {
+            params: { path: { id } },
+          }),
+        )
+      ).cancelled,
     versions: async (dag: string, limit = 50) =>
       (
         await ok(

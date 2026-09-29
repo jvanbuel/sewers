@@ -381,7 +381,11 @@ tasks:
   2026-09-30` queues a run per partition (all keys for static partitions),
   skipping partitions that already have a queued or running run, and with
   `--missing-only` those every output has been materialized for. `serve`
-  starts them, `max_active_runs` at a time.
+  starts them, `max_active_runs` at a time. Each backfill is recorded
+  (range, params, who asked, what it queued and skipped): `sewers
+  backfills` lists them with how far their runs got, and the UI has a page
+  per backfill (from the DAG's Backfills tab) that follows its runs and
+  can cancel the ones that haven't finished.
 - **One producer per asset**: two DAGs can't write the same asset. A DAG
   whose output another registered DAG writes is refused when it's
   registered; `serve` logs it and serves the rest.
@@ -433,6 +437,7 @@ cargo run -p sewers -- run examples/etl/etl.yaml        # create a run and execu
 cargo run -p sewers -- run examples/partitions/orders.yaml --partition 2026-09-23
 cargo run -p sewers -- run report.yaml --param days=30  # see "Run parameters"
 cargo run -p sewers -- backfill examples/partitions/orders.yaml --from 2026-09-01 --to 2026-09-07
+cargo run -p sewers -- backfills                        # backfills, with how far their runs got
 cargo run -p sewers -- serve examples/partitions/*.yaml   # revenue runs as orders and rates arrive
 cargo run -p sewers -- asset marts/revenue --from 2026-09-01 --to 2026-09-07
 cargo run -p sewers -- status                           # list runs
@@ -552,6 +557,9 @@ Server-Sent Events at `/api/v1/events`, and takes actions:
 | Pause / unpause | `PATCH /api/v1/dags/{dag}` `{"paused": true}` |
 | Trigger a run | `POST /api/v1/dags/{dag}/runs` `{"partition": "2026-09-23"}` (queued; a scheduler starts it) |
 | Backfill | `POST /api/v1/dags/{dag}/backfills` `{"from": …, "to": …, "missing_only": true}` |
+| A DAG's backfills, with progress | `GET /api/v1/dags/{dag}/backfills` |
+| A backfill and its runs | `GET /api/v1/backfills/{id}` (runs also: `GET /api/v1/runs?backfill={id}`) |
+| Cancel a backfill's unfinished runs | `POST /api/v1/backfills/{id}/cancel` |
 | Cancel | `POST /api/v1/runs/{run}/cancel` |
 | Clear a task (and downstream) | `POST /api/v1/runs/{run}/tasks/{task}/clear` `{"downstream": true}` |
 | Mark a task | `POST /api/v1/runs/{run}/tasks/{task}/mark` `{"state": "success"}` (or `failed`, `skipped`) |
@@ -870,7 +878,6 @@ to `run()` for each attempt. A store implementation should pass
 
 - Deleting a DAG's history (archiving keeps it), and assets written by an
   archived DAG stay its own.
-- A record of each backfill (its runs are tagged with its id).
 - Single sign-on (OIDC): users authenticate with sewers-issued tokens.
 - Killing task processes that escape their process group (`setsid`) on a
   *timeout*; on scheduler death the service's control group or container

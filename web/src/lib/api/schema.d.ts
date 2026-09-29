@@ -100,6 +100,43 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/backfills/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A backfill, its progress and its runs. */
+        get: operations["get_backfill"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/backfills/{id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Cancel a backfill: each of its runs that hasn't finished is cancelled
+         *     (see `POST /runs/{run}/cancel`).
+         */
+        post: operations["cancel_backfill"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/dags": {
         parameters: {
             query?: never;
@@ -159,7 +196,8 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get?: never;
+        /** A DAG's backfills, newest first, with their progress. */
+        get: operations["list_backfills"];
         put?: never;
         /**
          * Queue a run for each partition in a range (a scheduler starts them,
@@ -637,12 +675,50 @@ export interface components {
             /** @description By key. */
             assets: components["schemas"]["Asset"][];
         };
-        /** @description What a backfill queued, and what it skipped. */
+        /**
+         * @description A backfill: what was asked for, what it queued and skipped, and how
+         *     far its runs are.
+         */
         Backfill: {
+            /** @description Who asked. */
+            by: string;
+            /** Format: date-time */
+            created_at: string;
+            dag: string;
+            /** @description The range asked for; neither for every static partition. */
+            from?: string | null;
             id: string;
+            missing_only: boolean;
+            /** @description The params of every run. */
+            params: {
+                [key: string]: string;
+            };
+            /** @description Its runs by state now. */
+            progress: components["schemas"]["BackfillProgress"];
             /** @description Run ids, in partition order. */
             queued: string[];
             skipped: components["schemas"]["BackfillSkip"][];
+            to?: string | null;
+        };
+        /** @description The runs of a backfill that were told to stop (those not finished). */
+        BackfillCancelled: {
+            cancelled: string[];
+        };
+        /** @description A backfill and its runs, in partition order. */
+        BackfillDetail: {
+            backfill: components["schemas"]["Backfill"];
+            runs: components["schemas"]["Run"][];
+        };
+        /** @description A DAG's backfills, newest first. */
+        BackfillList: {
+            backfills: components["schemas"]["Backfill"][];
+        };
+        /** @description How many of a backfill's runs are in each state. */
+        BackfillProgress: {
+            failed: number;
+            queued: number;
+            running: number;
+            success: number;
         };
         BackfillSkip: {
             partition: string;
@@ -1466,6 +1542,66 @@ export interface operations {
             };
         };
     };
+    get_backfill: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Backfill id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BackfillDetail"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    cancel_backfill: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Backfill id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BackfillCancelled"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     list_dags: {
         parameters: {
             query?: {
@@ -1653,6 +1789,39 @@ export interface operations {
             };
         };
     };
+    list_backfills: {
+        parameters: {
+            query?: {
+                /** @description How many (default 20, at most 100). */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description DAG name */
+                dag: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BackfillList"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     create_backfill: {
         parameters: {
             query?: never;
@@ -1767,6 +1936,8 @@ export interface operations {
                 partition?: string;
                 /** @description Only runs with a task whose last failure was of this kind. */
                 failure?: components["schemas"]["FailureKind"];
+                /** @description Only the runs of this backfill. */
+                backfill?: string;
                 /** @description From the previous page's `next`. */
                 cursor?: string;
                 /** @description Page size (default 50, at most 500). */
@@ -2339,6 +2510,8 @@ export interface operations {
                 partition?: string;
                 /** @description Only runs with a task whose last failure was of this kind. */
                 failure?: components["schemas"]["FailureKind"];
+                /** @description Only the runs of this backfill. */
+                backfill?: string;
                 /** @description From the previous page's `next`. */
                 cursor?: string;
                 /** @description Page size (default 50, at most 500). */

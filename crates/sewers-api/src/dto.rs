@@ -664,13 +664,69 @@ pub struct NewBackfill {
     pub params: BTreeMap<String, String>,
 }
 
-/// What a backfill queued, and what it skipped.
+/// A backfill: what was asked for, what it queued and skipped, and how
+/// far its runs are.
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct Backfill {
     pub id: String,
+    pub dag: String,
+    /// The range asked for; neither for every static partition.
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub missing_only: bool,
+    /// The params of every run.
+    pub params: BTreeMap<String, String>,
+    /// Who asked.
+    pub by: String,
+    pub created_at: DateTime<Utc>,
     /// Run ids, in partition order.
     pub queued: Vec<String>,
     pub skipped: Vec<BackfillSkip>,
+    /// Its runs by state now.
+    pub progress: BackfillProgress,
+}
+
+/// How many of a backfill's runs are in each state.
+#[derive(Debug, Default, Serialize, Deserialize, ToSchema)]
+pub struct BackfillProgress {
+    pub queued: usize,
+    pub running: usize,
+    pub success: usize,
+    pub failed: usize,
+}
+
+impl BackfillProgress {
+    pub(crate) fn of<'a>(runs: impl IntoIterator<Item = &'a RunRecord>) -> Self {
+        let mut p = Self::default();
+        for run in runs {
+            *match run.state {
+                sewers_core::RunState::Queued => &mut p.queued,
+                sewers_core::RunState::Running => &mut p.running,
+                sewers_core::RunState::Success => &mut p.success,
+                sewers_core::RunState::Failed => &mut p.failed,
+            } += 1;
+        }
+        p
+    }
+}
+
+/// A backfill and its runs, in partition order.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct BackfillDetail {
+    pub backfill: Backfill,
+    pub runs: Vec<Run>,
+}
+
+/// A DAG's backfills, newest first.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct BackfillList {
+    pub backfills: Vec<Backfill>,
+}
+
+/// The runs of a backfill that were told to stop (those not finished).
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct BackfillCancelled {
+    pub cancelled: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -682,10 +738,19 @@ pub struct BackfillSkip {
     pub run_id: Option<String>,
 }
 
-impl From<sewers_core::ops::Backfill> for Backfill {
-    fn from(b: sewers_core::ops::Backfill) -> Self {
+impl Backfill {
+    /// `b`, with the progress of `runs` (its runs).
+    pub(crate) fn new(b: sewers_core::ops::Backfill, runs: &[RunRecord]) -> Self {
         Self {
+            progress: BackfillProgress::of(runs),
             id: b.id,
+            dag: b.dag,
+            from: b.from,
+            to: b.to,
+            missing_only: b.missing_only,
+            params: b.params,
+            by: b.by,
+            created_at: b.created_at,
             queued: b.queued,
             skipped: b
                 .skipped

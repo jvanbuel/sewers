@@ -19,8 +19,8 @@ pub use sewers_core::*;
 pub use sewers_logs::{LocalLogs, ObjectStoreLogs};
 pub use sewers_runner_plugin::{PluginRunner, protocol as plugin_protocol};
 pub use sewers_scheduler::{
-    Backfill, BackfillSkip, Daemon, Evaluation, PartitionStatus, RunReport, RunStats, Scheduler,
-    SchedulerError,
+    Backfill, BackfillRequest, BackfillSkip, Daemon, Evaluation, PartitionStatus, RunReport,
+    RunStats, Scheduler, SchedulerError,
 };
 pub use sewers_store_redb::RedbStore;
 

@@ -11,10 +11,11 @@ use crate::dag::DagSpec;
 use crate::signal::ChangeSignal;
 use crate::state::{RunState, TaskState};
 use crate::store::{
-    AssetRecord, BreakerState, Change, ChangeCursor, ChangeKind, CommandRecord, DagRecord, Fence,
-    Lease, Materialization, MaterializationQuery, MetadataStore, NewMaterialization, NewRun,
-    PolicyRule, Pool, PoolStatus, Producer, RunCommand, RunPage, RunQuery, RunRecord, SlotGrant,
-    SlotRequest, StoreError, TaskInstance, TaskProducer, User, lease_expiry,
+    AssetRecord, BackfillRecord, BreakerState, Change, ChangeCursor, ChangeKind, CommandRecord,
+    DagRecord, Fence, Lease, Materialization, MaterializationQuery, MetadataStore,
+    NewMaterialization, NewRun, PolicyRule, Pool, PoolStatus, Producer, RunCommand, RunPage,
+    RunQuery, RunRecord, SlotGrant, SlotRequest, StoreError, TaskInstance, TaskProducer, User,
+    lease_expiry,
 };
 
 /// Non-durable [`MetadataStore`]; clones share the same data.
@@ -43,6 +44,7 @@ struct Inner {
     last_seq: u64,
     commands: BTreeMap<u64, CommandRecord>,
     last_command: u64,
+    backfills: BTreeMap<String, BackfillRecord>,
     materializations: Vec<Materialization>,
     /// Known assets: DAG outputs and external ones.
     assets: BTreeMap<String, AssetRecord>,
@@ -452,6 +454,28 @@ impl MetadataStore for MemoryStore {
         Ok(())
     }
 
+    async fn record_backfill(&self, backfill: &BackfillRecord) -> Result<(), StoreError> {
+        let mut db = self.lock();
+        if db.backfills.contains_key(&backfill.id) {
+            return Err(StoreError::DuplicateBackfill(backfill.id.clone()));
+        }
+        db.backfills.insert(backfill.id.clone(), backfill.clone());
+        Ok(())
+    }
+    async fn get_backfill(&self, id: &str) -> Result<Option<BackfillRecord>, StoreError> {
+        Ok(self.lock().backfills.get(id).cloned())
+    }
+    async fn list_backfills(
+        &self,
+        dag: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<BackfillRecord>, StoreError> {
+        Ok(crate::store::newest_backfills(
+            self.lock().backfills.values(),
+            dag,
+            limit,
+        ))
+    }
     async fn query_runs(&self, query: RunQuery) -> Result<RunPage, StoreError> {
         let db = self.lock();
         let mut runs: Vec<RunRecord> = db

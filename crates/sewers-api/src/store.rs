@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 
-use sewers_core::ops::{Backfill, OpsError, PartitionStatus};
+use sewers_core::ops::{Backfill, BackfillRequest, OpsError, PartitionStatus};
 use sewers_core::{
     AssetRecord, Change, ChangeCursor, CommandRecord, Dag, DagRecord, DagSpec, DagVersion,
     Materialization, MaterializationQuery, MetadataStore, PolicyRule, Pool, PoolStatus, RunCommand,
@@ -84,11 +84,14 @@ pub(crate) trait DynStore: Send + Sync + 'static {
     fn backfill<'a>(
         &'a self,
         dag: &'a Dag,
-        from: Option<&'a str>,
-        to: Option<&'a str>,
-        missing_only: bool,
-        params: &'a BTreeMap<String, String>,
+        request: &'a BackfillRequest,
     ) -> OpsFuture<'a, Backfill>;
+    fn get_backfill<'a>(&'a self, id: &'a str) -> StoreFuture<'a, Option<Backfill>>;
+    fn list_backfills<'a>(
+        &'a self,
+        dag: Option<&'a str>,
+        limit: usize,
+    ) -> StoreFuture<'a, Vec<Backfill>>;
     fn create_user<'a>(&'a self, user: &'a User) -> StoreFuture<'a, ()>;
     fn delete_user<'a>(&'a self, name: &'a str) -> StoreFuture<'a, bool>;
     fn list_users(&self) -> StoreFuture<'_, Vec<User>>;
@@ -216,19 +219,19 @@ impl<S: MetadataStore> DynStore for S {
     fn backfill<'a>(
         &'a self,
         dag: &'a Dag,
-        from: Option<&'a str>,
-        to: Option<&'a str>,
-        missing_only: bool,
-        params: &'a BTreeMap<String, String>,
+        request: &'a BackfillRequest,
     ) -> OpsFuture<'a, Backfill> {
-        Box::pin(sewers_core::ops::backfill(
-            self,
-            dag,
-            from,
-            to,
-            missing_only,
-            params,
-        ))
+        Box::pin(sewers_core::ops::backfill(self, dag, request))
+    }
+    fn get_backfill<'a>(&'a self, id: &'a str) -> StoreFuture<'a, Option<Backfill>> {
+        Box::pin(MetadataStore::get_backfill(self, id))
+    }
+    fn list_backfills<'a>(
+        &'a self,
+        dag: Option<&'a str>,
+        limit: usize,
+    ) -> StoreFuture<'a, Vec<Backfill>> {
+        Box::pin(MetadataStore::list_backfills(self, dag, limit))
     }
     fn create_user<'a>(&'a self, user: &'a User) -> StoreFuture<'a, ()> {
         Box::pin(MetadataStore::create_user(self, user))

@@ -2,7 +2,7 @@
 //! router agree by construction (`utoipa_axum::routes!` uses the same
 //! attribute for both).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use axum::Json;
@@ -18,11 +18,11 @@ use utoipa::IntoParams;
 
 use crate::auth::{Action, Principal, Resource, SESSION_TTL, SharedAuth};
 use crate::dto::{
-    Asset, AssetDetail, AssetList, Backfill, ClearTask, CommandAccepted, DagDefinition, DagDetail,
-    DagList, DagPatch, DagSummary, DagVersion, DagVersionList, Graph, Grid, GridCell, GridRun,
-    Health, Login, MarkTask, Materialization, MaterializationList, NewBackfill, NewMaterialization,
-    NewRun, PartitionStatus, PartitionStatusList, PushedDag, Run, RunList, RunState, TaskRun,
-    TaskRunList,
+    Asset, AssetDetail, AssetList, Backfill, BackfillCancelled, BackfillDetail, BackfillList,
+    ClearTask, CommandAccepted, DagDefinition, DagDetail, DagList, DagPatch, DagSummary,
+    DagVersion, DagVersionList, Graph, Grid, GridCell, GridRun, Health, Login, MarkTask,
+    Materialization, MaterializationList, NewBackfill, NewMaterialization, NewRun, PartitionStatus,
+    PartitionStatusList, PushedDag, Run, RunList, RunState, TaskRun, TaskRunList,
 };
 use crate::error::{ApiError, ApiResult, Problem};
 use crate::store::DynStore;
@@ -158,6 +158,8 @@ pub(crate) struct RunsParams {
     partition: Option<String>,
     /// Only runs with a task whose last failure was of this kind.
     failure: Option<crate::dto::FailureKind>,
+    /// Only the runs of this backfill.
+    backfill: Option<String>,
     /// From the previous page's `next`.
     cursor: Option<String>,
     /// Page size (default 50, at most 500).
@@ -173,6 +175,8 @@ pub(crate) struct DagRunsParams {
     partition: Option<String>,
     /// Only runs with a task whose last failure was of this kind.
     failure: Option<crate::dto::FailureKind>,
+    /// Only the runs of this backfill.
+    backfill: Option<String>,
     /// From the previous page's `next`.
     cursor: Option<String>,
     /// Page size (default 50, at most 500).
@@ -191,6 +195,7 @@ async fn list(state: &AppState, params: RunsParams) -> ApiResult<RunList> {
         dag: params.dag,
         states: parse_states(params.state.as_deref())?,
         partition: params.partition,
+        backfill: params.backfill,
         failure: params.failure.map(Into::into),
         after: params.cursor.as_deref().map(decode_cursor).transpose()?,
         limit: params.limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT),
@@ -217,6 +222,7 @@ async fn list_readable(
         dag: None,
         states: parse_states(params.state.as_deref())?,
         partition: params.partition,
+        backfill: params.backfill,
         failure: params.failure.map(Into::into),
         after: params.cursor.as_deref().map(decode_cursor).transpose()?,
         limit,
@@ -434,6 +440,7 @@ pub(crate) async fn list_dag_runs(
         state: params.state,
         partition: params.partition,
         failure: params.failure,
+        backfill: params.backfill,
         cursor: params.cursor,
         limit: params.limit,
     };
@@ -886,13 +893,142 @@ pub(crate) async fn create_backfill(
         .store
         .backfill(
             &dag,
-            body.from.as_deref(),
-            body.to.as_deref(),
-            body.missing_only,
-            &body.params,
+            &sewers_core::ops::BackfillRequest {
+                from: body.from,
+                to: body.to,
+                missing_only: body.missing_only,
+                params: body.params,
+                by: principal.name().to_owned(),
+            },
         )
         .await?;
-    Ok((StatusCode::ACCEPTED, Json(backfill.into())))
+    let runs = backfill_runs(&state, &backfill).await?;
+    Ok((StatusCode::ACCEPTED, Json(Backfill::new(backfill, &runs))))
+}
+
+/// The runs of `backfill`, in partition order.
+async fn backfill_runs(
+    state: &AppState,
+    backfill: &sewers_core::ops::Backfill,
+) -> ApiResult<Vec<sewers_core::RunRecord>> {
+    let page = state
+        .store
+        .query_runs(RunQuery {
+            dag: Some(backfill.dag.clone()),
+            backfill: Some(backfill.id.clone()),
+            limit: backfill.queued.len(),
+            ..RunQuery::default()
+        })
+        .await?;
+    let mut by_id: HashMap<String, sewers_core::RunRecord> = page
+        .runs
+        .into_iter()
+        .map(|r| (r.run_id.clone(), r))
+        .collect();
+    Ok(backfill
+        .queued
+        .iter()
+        .filter_map(|id| by_id.remove(id))
+        .collect())
+}
+
+/// The backfill `id`, if the caller may read its DAG.
+async fn find_backfill(
+    state: &AppState,
+    principal: &Principal,
+    id: &str,
+) -> ApiResult<sewers_core::ops::Backfill> {
+    let backfill = state
+        .store
+        .get_backfill(id)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("backfill `{id}` not found")))?;
+    state.authorize(principal, Action::Read, Resource::Dag(backfill.dag.clone()))?;
+    Ok(backfill)
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub(crate) struct BackfillsParams {
+    /// How many (default 20, at most 100).
+    limit: Option<usize>,
+}
+
+/// A DAG's backfills, newest first, with their progress.
+#[utoipa::path(get, path = "/api/v1/dags/{dag}/backfills", tag = "runs",
+    params(("dag" = String, Path, description = "DAG name"), BackfillsParams),
+    responses((status = OK, body = BackfillList), (status = NOT_FOUND, body = Problem)))]
+pub(crate) async fn list_backfills(
+    State(state): State<AppState>,
+    principal: axum::Extension<Principal>,
+    Path(name): Path<String>,
+    Query(params): Query<BackfillsParams>,
+) -> ApiResult<Json<BackfillList>> {
+    state.authorize(&principal, Action::Read, Resource::Dag(name.clone()))?;
+    state.dag(&name).await?;
+    let limit = params.limit.unwrap_or(20).min(100);
+    let mut backfills = Vec::new();
+    for b in state.store.list_backfills(Some(&name), limit).await? {
+        let runs = backfill_runs(&state, &b).await?;
+        backfills.push(Backfill::new(b, &runs));
+    }
+    Ok(Json(BackfillList { backfills }))
+}
+
+/// A backfill, its progress and its runs.
+#[utoipa::path(get, path = "/api/v1/backfills/{id}", tag = "runs",
+    params(("id" = String, Path, description = "Backfill id")),
+    responses((status = OK, body = BackfillDetail), (status = NOT_FOUND, body = Problem)))]
+pub(crate) async fn get_backfill(
+    State(state): State<AppState>,
+    principal: axum::Extension<Principal>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<BackfillDetail>> {
+    let backfill = find_backfill(&state, &principal, &id).await?;
+    let runs = backfill_runs(&state, &backfill).await?;
+    Ok(Json(BackfillDetail {
+        backfill: Backfill::new(backfill, &runs),
+        runs: runs.into_iter().map(Run::from).collect(),
+    }))
+}
+
+/// Cancel a backfill: each of its runs that hasn't finished is cancelled
+/// (see `POST /runs/{run}/cancel`).
+#[utoipa::path(post, path = "/api/v1/backfills/{id}/cancel", tag = "runs",
+    params(("id" = String, Path, description = "Backfill id")),
+    responses((status = ACCEPTED, body = BackfillCancelled), (status = NOT_FOUND, body = Problem)))]
+pub(crate) async fn cancel_backfill(
+    State(state): State<AppState>,
+    principal: axum::Extension<Principal>,
+    Path(id): Path<String>,
+) -> ApiResult<(StatusCode, Json<BackfillCancelled>)> {
+    let backfill = find_backfill(&state, &principal, &id).await?;
+    state.authorize(
+        &principal,
+        Action::Cancel,
+        Resource::Dag(backfill.dag.clone()),
+    )?;
+    let mut cancelled = Vec::new();
+    for run in backfill_runs(&state, &backfill).await? {
+        if run.state.is_terminal() {
+            continue;
+        }
+        match state
+            .store
+            .push_command(
+                &run.run_id,
+                sewers_core::RunCommand::Cancel,
+                principal.name(),
+            )
+            .await
+        {
+            Ok(_) => cancelled.push(run.run_id),
+            // It finished in the meantime.
+            Err(sewers_core::StoreError::RunFinished(_)) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok((StatusCode::ACCEPTED, Json(BackfillCancelled { cancelled })))
 }
 
 /// The run `run_id`, or 404.

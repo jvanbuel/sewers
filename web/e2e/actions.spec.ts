@@ -122,6 +122,16 @@ test("a backfill fills in partitions, and triggers what reads them", async ({
   await confirm(page, "Backfill");
   await expect(page.getByRole("status")).toContainText("Queued 3 runs");
 
+  // Its page follows the runs to the end.
+  await page.getByRole("link", { name: "Follow it" }).click();
+  await expect(page.getByText("Partitions 2026-09-01 to 2026-09-03")).toBeVisible();
+  await expect(page.getByRole("row")).toHaveCount(4);
+  await expect(page.getByText("3/3 succeeded")).toBeVisible({ timeout: 15_000 });
+  // And the DAG lists it.
+  await page.getByRole("link", { name: "orders" }).first().click();
+  await page.getByRole("tab", { name: "Backfills" }).click();
+  await expect(page.getByText("3/3 succeeded")).toBeVisible();
+
   await page.getByRole("link", { name: "Assets" }).click();
   await expect(page.getByRole("link", { name: "lake/orders" })).toBeVisible();
   await page.getByRole("link", { name: "lake/orders" }).click();

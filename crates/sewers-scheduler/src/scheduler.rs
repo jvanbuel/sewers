@@ -45,7 +45,7 @@ pub struct RunReport {
 
 const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(30);
 
-pub use sewers_core::ops::{Backfill, BackfillSkip};
+pub use sewers_core::ops::{Backfill, BackfillRequest, BackfillSkip};
 use sewers_core::ops::{partition_of, partition_run, stamp, unpartitioned};
 
 /// The id of the scheduled run of partition `key` of `dag`.
@@ -312,12 +312,9 @@ impl<S: MetadataStore> Scheduler<S> {
     pub async fn backfill(
         &self,
         dag: &Dag,
-        from: Option<&str>,
-        to: Option<&str>,
-        missing_only: bool,
-        params: &BTreeMap<String, String>,
+        request: &BackfillRequest,
     ) -> Result<Backfill, SchedulerError> {
-        Ok(sewers_core::ops::backfill(&self.store, dag, from, to, missing_only, params).await?)
+        Ok(sewers_core::ops::backfill(&self.store, dag, request).await?)
     }
 
     /// Creates a run and drives it to completion.

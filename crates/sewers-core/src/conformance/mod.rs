@@ -24,8 +24,9 @@ use crate::dag::{Dag, DagSpec};
 use crate::runner::RunnerRegistry;
 use crate::state::{RunState, TaskState};
 use crate::store::{
-    Change, ChangeCursor, ChangeKind, DagRecord, Fence, MetadataStore, NewRun, RunCommand,
-    RunQuery, RunRecord, RunTrigger, StoreError, TaskInstance, dag_hash,
+    BackfillRecord, BackfillSkip, Change, ChangeCursor, ChangeKind, DagRecord, Fence,
+    MetadataStore, NewRun, RunCommand, RunQuery, RunRecord, RunTrigger, StoreError, TaskInstance,
+    dag_hash,
 };
 
 /// Runs every conformance case, each against a fresh store from `fresh`.
@@ -57,6 +58,8 @@ where
     pausing_survives_reregistration(fresh().await).await;
     records_how_runs_were_created(fresh().await).await;
     records_run_params(fresh().await).await;
+    records_backfills(fresh().await).await;
+    finds_the_runs_of_a_backfill(fresh().await).await;
     queued_runs_are_active_but_not_started(fresh().await).await;
     starts_queued_runs_up_to_max_active_runs(fresh().await).await;
     manual_runs_count_toward_max_active_runs(fresh().await).await;
@@ -747,6 +750,84 @@ async fn records_run_params(store: impl MetadataStore) {
             .params
             .is_empty()
     );
+}
+
+fn backfill_record(id: &str, dag: &str, at: &str) -> BackfillRecord {
+    BackfillRecord {
+        id: id.into(),
+        dag: dag.into(),
+        from: Some("2026-09-01".into()),
+        to: Some("2026-09-03".into()),
+        missing_only: true,
+        params: BTreeMap::from([("mode".to_owned(), "full".to_owned())]),
+        by: "alice".into(),
+        created_at: at.parse().unwrap(),
+        queued: vec![format!("{dag}__2026-09-01__backfill-{id}")],
+        skipped: vec![
+            ("2026-09-02".into(), BackfillSkip::Active("busy".into())),
+            ("2026-09-03".into(), BackfillSkip::Materialized),
+        ],
+    }
+}
+
+async fn records_backfills(store: impl MetadataStore) {
+    let b1 = backfill_record("b1", "d", "2026-09-24T10:00:00Z");
+    let b2 = backfill_record("b2", "d", "2026-09-24T11:00:00Z");
+    let e1 = backfill_record("e1", "e", "2026-09-24T10:30:00Z");
+    for b in [&b1, &b2, &e1] {
+        store.record_backfill(b).await.unwrap();
+    }
+    assert_eq!(store.get_backfill("b1").await.unwrap(), Some(b1.clone()));
+    assert_eq!(store.get_backfill("nope").await.unwrap(), None);
+    // Newest first, of one DAG or all.
+    assert_eq!(
+        store.list_backfills(Some("d"), 10).await.unwrap(),
+        [b2.clone(), b1.clone()]
+    );
+    assert_eq!(
+        store.list_backfills(None, 10).await.unwrap(),
+        [b2.clone(), e1.clone(), b1.clone()]
+    );
+    assert_eq!(
+        store.list_backfills(None, 1).await.unwrap(),
+        std::slice::from_ref(&b2)
+    );
+    assert!(
+        store
+            .list_backfills(Some("x"), 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        store.record_backfill(&b1).await,
+        Err(StoreError::DuplicateBackfill(id)) if id == "b1"
+    ));
+}
+
+async fn finds_the_runs_of_a_backfill(store: impl MetadataStore) {
+    let dag = two_task_dag("d");
+    for (run, id) in [("r1", "bf1"), ("r2", "bf2"), ("r3", "bf1")] {
+        store
+            .create_run_with(
+                NewRun::new(run, &dag)
+                    .trigger(RunTrigger::Backfill { id: id.into() })
+                    .queued(),
+            )
+            .await
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    store.create_run("m", &dag).await.unwrap();
+    let page = store
+        .query_runs(RunQuery {
+            backfill: Some("bf1".into()),
+            limit: 10,
+            ..RunQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(ids(page.runs), ["r3", "r1"]);
 }
 
 async fn queued_runs_are_active_but_not_started(store: impl MetadataStore) {

@@ -15,12 +15,12 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sewers_core::breaker;
 use sewers_core::{
-    AssetDef, AssetRecord, Breaker, BreakerSettings, BreakerState, Change, ChangeCursor,
-    ChangeKind, ChangeSignal, CommandRecord, DagRecord, DagSpec, DagVersion, Fence, Lease,
-    Materialization, MaterializationQuery, MetadataStore, NewMaterialization, NewRun, PolicyRule,
-    Pool, PoolStatus, Producer, RunCommand, RunPage, RunQuery, RunRecord, RunState, SlotGrant,
-    SlotRequest, StoreError, TaskInstance, TaskProducer, TaskState, User, check_materializations,
-    dag_outputs, lease_expiry,
+    AssetDef, AssetRecord, BackfillRecord, Breaker, BreakerSettings, BreakerState, Change,
+    ChangeCursor, ChangeKind, ChangeSignal, CommandRecord, DagRecord, DagSpec, DagVersion, Fence,
+    Lease, Materialization, MaterializationQuery, MetadataStore, NewMaterialization, NewRun,
+    PolicyRule, Pool, PoolStatus, Producer, RunCommand, RunPage, RunQuery, RunRecord, RunState,
+    SlotGrant, SlotRequest, StoreError, TaskInstance, TaskProducer, TaskState, User,
+    check_materializations, dag_outputs, lease_expiry,
 };
 
 /// run_id -> JSON [`RunRecord`]
@@ -70,6 +70,8 @@ const USERS: TableDefinition<&str, &str> = TableDefinition::new("users");
 const USER_TOKENS: TableDefinition<&str, &str> = TableDefinition::new("user_tokens");
 /// JSON [`PolicyRule`] -> ()
 const POLICY_RULES: TableDefinition<&str, ()> = TableDefinition::new("policy_rules");
+/// backfill id -> JSON [`BackfillRecord`]
+const BACKFILLS: TableDefinition<&str, &str> = TableDefinition::new("backfills");
 /// pool name -> JSON [`Pool`]
 const POOLS: TableDefinition<&str, &str> = TableDefinition::new("pools");
 /// (run_id, task_id) -> the pool it holds a slot of
@@ -453,6 +455,7 @@ impl RedbStore {
         db!(txn.open_table(USER_TOKENS))?;
         db!(txn.open_table(POLICY_RULES))?;
         db!(txn.open_table(POOLS))?;
+        db!(txn.open_table(BACKFILLS))?;
         db!(txn.open_table(POOL_SLOTS))?;
         db!(txn.open_table(POOL_WAITERS))?;
         db!(txn.open_table(BREAKERS))?;
@@ -576,6 +579,29 @@ impl MetadataStore for RedbStore {
             .await
     }
 
+    async fn record_backfill(&self, backfill: &BackfillRecord) -> Result<(), StoreError> {
+        let backfill = backfill.clone();
+        self.blocking(move |db| db.record_backfill(&backfill)).await
+    }
+    async fn get_backfill(&self, id: &str) -> Result<Option<BackfillRecord>, StoreError> {
+        let id = id.to_owned();
+        self.blocking(move |db| db.get_backfill(&id)).await
+    }
+    async fn list_backfills(
+        &self,
+        dag: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<BackfillRecord>, StoreError> {
+        let dag = dag.map(str::to_owned);
+        self.blocking(move |db| {
+            Ok(sewers_core::store::newest_backfills(
+                &db.all_backfills()?,
+                dag.as_deref(),
+                limit,
+            ))
+        })
+        .await
+    }
     async fn query_runs(&self, query: RunQuery) -> Result<RunPage, StoreError> {
         self.blocking(move |db| db.query_runs(&query)).await
     }
@@ -1526,6 +1552,35 @@ impl Inner {
         }
         self.commit_recording(txn, vec![ChangeKind::AccessChanged])?;
         Ok(true)
+    }
+
+    fn record_backfill(&self, backfill: &BackfillRecord) -> Result<(), StoreError> {
+        let txn = db!(self.db.begin_write())?;
+        {
+            let mut table = db!(txn.open_table(BACKFILLS))?;
+            if db!(table.get(backfill.id.as_str()))?.is_some() {
+                return Err(StoreError::DuplicateBackfill(backfill.id.clone()));
+            }
+            db!(table.insert(backfill.id.as_str(), ser(backfill)?.as_str()))?;
+        }
+        db!(txn.commit())
+    }
+
+    fn get_backfill(&self, id: &str) -> Result<Option<BackfillRecord>, StoreError> {
+        let txn = db!(self.db.begin_read())?;
+        let table = db!(txn.open_table(BACKFILLS))?;
+        db!(table.get(id))?.map(|raw| de(raw.value())).transpose()
+    }
+
+    /// Few enough (one per backfill asked for) to read whole.
+    fn all_backfills(&self) -> Result<Vec<BackfillRecord>, StoreError> {
+        let txn = db!(self.db.begin_read())?;
+        let table = db!(txn.open_table(BACKFILLS))?;
+        let mut out = Vec::new();
+        for entry in db!(table.iter())? {
+            out.push(de(db!(entry)?.1.value())?);
+        }
+        Ok(out)
     }
 
     fn list_users(&self) -> Result<Vec<User>, StoreError> {

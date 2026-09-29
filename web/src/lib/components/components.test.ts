@@ -8,6 +8,7 @@ import {
 import { describe, expect, it, vi } from "vitest";
 import {
   ApiError,
+  type Backfill,
   type DagDetail,
   type DagSummary,
   type DagVersion,
@@ -16,6 +17,7 @@ import {
   type Run,
   type TaskRun,
 } from "../api";
+import BackfillList from "./BackfillList.svelte";
 import DagList from "./DagList.svelte";
 import GraphView from "./GraphView.svelte";
 import GridView from "./GridView.svelte";
@@ -495,13 +497,14 @@ describe("DagActions", () => {
     archive: vi.fn(async () => detail({ archived: true })),
     restore: vi.fn(async () => detail({ archived: false })),
     trigger: vi.fn(async () => run("r9", "queued")),
-    backfill: vi.fn(async () => ({
-      id: "b1",
-      queued: ["r1", "r2"],
-      skipped: [
-        { partition: "2026-09-02", reason: "materialized", run_id: null },
-      ],
-    })),
+    backfill: vi.fn(async () =>
+      backfillOf({
+        queued: ["r1", "r2"],
+        skipped: [
+          { partition: "2026-09-02", reason: "materialized", run_id: null },
+        ],
+      }),
+    ),
   });
 
   it("pauses and unpauses", async () => {
@@ -668,6 +671,56 @@ describe("DagActions", () => {
     expect(await screen.findByText(/queued 2 runs/i)).toHaveTextContent(
       "2026-09-02 (materialized)",
     );
+    expect(screen.getByRole("link", { name: /follow it/i })).toHaveAttribute(
+      "href",
+      "/backfills/b1",
+    );
+  });
+});
+
+const backfillOf = (over: Partial<Backfill> = {}): Backfill => ({
+  id: "b1",
+  dag: "orders",
+  from: "2026-09-01",
+  to: "2026-09-03",
+  missing_only: false,
+  params: {},
+  by: "alice",
+  created_at: "2026-09-25T03:00:00Z",
+  queued: ["r1", "r2", "r3"],
+  skipped: [],
+  progress: { queued: 1, running: 1, success: 1, failed: 0 },
+  ...over,
+});
+
+describe("BackfillList", () => {
+  it("links each backfill and shows how far it got", () => {
+    render(BackfillList, {
+      backfills: [
+        backfillOf(),
+        backfillOf({
+          id: "b0",
+          from: null,
+          to: null,
+          progress: { queued: 0, running: 0, success: 2, failed: 1 },
+        }),
+      ],
+    });
+    const rows = screen.getAllByRole("row").slice(1);
+    expect(within(rows[0]).getByRole("link")).toHaveAttribute(
+      "href",
+      "/backfills/b1",
+    );
+    expect(rows[0]).toHaveTextContent("2026-09-01 – 2026-09-03");
+    expect(rows[0]).toHaveTextContent("1/3 succeeded");
+    expect(rows[0]).toHaveTextContent("alice");
+    expect(rows[1]).toHaveTextContent("every partition");
+    expect(rows[1]).toHaveTextContent("2/3 succeeded, 1 failed");
+  });
+
+  it("says when there are none", () => {
+    render(BackfillList, { backfills: [] });
+    expect(screen.getByText(/no backfills/i)).toBeInTheDocument();
   });
 });
 

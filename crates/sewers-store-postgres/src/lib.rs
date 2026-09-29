@@ -15,9 +15,9 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sewers_core::breaker;
 use sewers_core::{
-    AssetDef, AssetRecord, Breaker, BreakerSettings, BreakerState, Change, ChangeCursor,
-    ChangeKind, CommandRecord, ConsumedInput, DagRecord, DagSpec, DagVersion, Fence, Lease,
-    Materialization, MaterializationQuery, MetadataStore, NewMaterialization, NewRun,
+    AssetDef, AssetRecord, BackfillRecord, Breaker, BreakerSettings, BreakerState, Change,
+    ChangeCursor, ChangeKind, CommandRecord, ConsumedInput, DagRecord, DagSpec, DagVersion, Fence,
+    Lease, Materialization, MaterializationQuery, MetadataStore, NewMaterialization, NewRun,
     PartitionsDef, PolicyRule, Pool, PoolStatus, Producer, RunCommand, RunPage, RunQuery,
     RunRecord, RunState, RunTrigger, SlotGrant, SlotRequest, StoreError, TaskInstance,
     TaskProducer, TaskState, User, check_materializations, dag_outputs,
@@ -1058,6 +1058,48 @@ impl MetadataStore for PgStore {
         Ok(())
     }
 
+    async fn record_backfill(&self, backfill: &BackfillRecord) -> Result<(), StoreError> {
+        let inserted = sqlx::query(
+            "INSERT INTO backfills (id, dag_name, created_at, record) VALUES ($1, $2, $3, $4)
+             ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(&backfill.id)
+        .bind(&backfill.dag)
+        .bind(backfill.created_at)
+        .bind(Json(backfill))
+        .execute(&self.pool)
+        .await
+        .map_err(backend)?;
+        if inserted.rows_affected() == 0 {
+            return Err(StoreError::DuplicateBackfill(backfill.id.clone()));
+        }
+        Ok(())
+    }
+    async fn get_backfill(&self, id: &str) -> Result<Option<BackfillRecord>, StoreError> {
+        let record: Option<Json<BackfillRecord>> =
+            sqlx::query_scalar("SELECT record FROM backfills WHERE id = $1")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(backend)?;
+        Ok(record.map(|r| r.0))
+    }
+    async fn list_backfills(
+        &self,
+        dag: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<BackfillRecord>, StoreError> {
+        let records: Vec<Json<BackfillRecord>> = sqlx::query_scalar(
+            "SELECT record FROM backfills WHERE ($1::text IS NULL OR dag_name = $1)
+             ORDER BY created_at DESC, id COLLATE \"C\" DESC LIMIT $2",
+        )
+        .bind(dag)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(backend)?;
+        Ok(records.into_iter().map(|r| r.0).collect())
+    }
     async fn query_runs(&self, query: RunQuery) -> Result<RunPage, StoreError> {
         if query.limit == 0 {
             return Ok(query.page(Vec::new()));
@@ -1078,6 +1120,8 @@ impl MetadataStore for PgStore {
                AND ($7::text IS NULL OR EXISTS (
                     SELECT 1 FROM task_instances t
                     WHERE t.run_id = runs.run_id AND t.failure = $7))
+               AND ($8::text IS NULL
+                    OR (trigger->>'kind' = 'backfill' AND trigger->>'id' = $8))
              ORDER BY created_at DESC, run_id COLLATE \"C\" DESC
              LIMIT $6"
         )))
@@ -1088,6 +1132,7 @@ impl MetadataStore for PgStore {
         .bind(after_id)
         .bind(i64::try_from(query.limit.saturating_add(1)).unwrap_or(i64::MAX))
         .bind(query.failure.map(enum_name))
+        .bind(&query.backfill)
         .fetch_all(&self.pool)
         .await
         .map_err(backend)?

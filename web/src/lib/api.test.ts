@@ -282,6 +282,21 @@ describe("api", () => {
       });
     });
 
+    it("reads and cancels backfills", async () => {
+      const { api: a, calls } = api({
+        "GET /api/v1/dags/orders/backfills": () =>
+          json({ backfills: [{ id: "b1" }] }),
+        "GET /api/v1/backfills/b1": () =>
+          json({ backfill: { id: "b1" }, runs: [] }),
+        "POST /api/v1/backfills/b1/cancel": () =>
+          json({ cancelled: ["r1"] }, 202),
+      });
+      expect((await a.backfills("orders")).map((b) => b.id)).toEqual(["b1"]);
+      expect(calls[0].url).toContain("limit=20");
+      expect((await a.getBackfill("b1")).backfill.id).toBe("b1");
+      expect(await a.cancelBackfill("b1")).toEqual(["r1"]);
+    });
+
     it("cancels, clears and marks", async () => {
       const { api: a, calls } = api({
         "POST /api/v1/runs/r1/cancel": () => json({ id: 1, run_id: "r1" }, 202),

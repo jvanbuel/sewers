@@ -9,8 +9,8 @@ use crate::dag::Dag;
 use crate::params::ParamError;
 use crate::partition::{Partition, PartitionError};
 use crate::store::{
-    Materialization, MaterializationQuery, MetadataStore, NewRun, RunRecord, RunTrigger,
-    StoreError, dag_outputs,
+    BackfillRecord, Materialization, MaterializationQuery, MetadataStore, NewRun, RunRecord,
+    RunTrigger, StoreError, dag_outputs,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -88,25 +88,23 @@ pub async fn queue_manual_run<S: MetadataStore>(
     Ok(store.create_run_with(new.params(params).queued()).await?)
 }
 
-/// What [`backfill`] did.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Backfill {
-    /// Recorded in each run's trigger ([`RunTrigger::Backfill`]).
-    pub id: String,
-    /// Ids of the runs it queued, in partition order.
-    pub queued: Vec<String>,
-    /// Partitions it left alone, and why.
-    pub skipped: Vec<(String, BackfillSkip)>,
-}
+/// What [`backfill`] did, as recorded in the store.
+pub type Backfill = BackfillRecord;
+pub use crate::store::BackfillSkip;
 
-/// Why a backfill skipped a partition.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BackfillSkip {
-    /// This run of it is queued or running.
-    Active(String),
-    /// Every output of the DAG has been materialised for it (with
-    /// `missing_only`).
-    Materialized,
+/// What a backfill is asked to do (see [`backfill`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BackfillRequest {
+    /// First partition; with `to`, or neither for every static partition.
+    pub from: Option<String>,
+    /// Last partition, included.
+    pub to: Option<String>,
+    /// Skip partitions every output of the DAG has been materialised for.
+    pub missing_only: bool,
+    /// Params of every run (see [`Dag::resolve_params`]).
+    pub params: BTreeMap<String, String>,
+    /// Who asks, for the record.
+    pub by: String,
 }
 
 /// Queues a run for each partition from `from` to `to` (both included;
@@ -114,15 +112,21 @@ pub enum BackfillSkip {
 /// have a queued or running run already and, with `missing_only`,
 /// partitions every output of the DAG has been materialised for. Every run
 /// gets `params`. A scheduler starts them as `max_active_runs` allows.
+/// What it did is recorded ([`MetadataStore::record_backfill`]) once its
+/// runs are queued.
 pub async fn backfill<S: MetadataStore>(
     store: &S,
     dag: &Dag,
-    from: Option<&str>,
-    to: Option<&str>,
-    missing_only: bool,
-    params: &BTreeMap<String, String>,
+    request: &BackfillRequest,
 ) -> Result<Backfill, OpsError> {
-    let params = dag.resolve_params(params)?;
+    let BackfillRequest {
+        from,
+        to,
+        missing_only,
+        ..
+    } = request;
+    let (from, to, missing_only) = (from.as_deref(), to.as_deref(), *missing_only);
+    let params = dag.resolve_params(&request.params)?;
     let partitions = dag
         .partitions()
         .ok_or_else(|| OpsError::NotPartitioned(dag.name().to_owned()))?;
@@ -162,9 +166,17 @@ pub async fn backfill<S: MetadataStore>(
         }
     }
 
-    let id = Utc::now().format("%Y%m%dT%H%M%S%.3fZ").to_string();
+    let now = Utc::now();
+    let id = stamp(now);
     let mut backfill = Backfill {
         id: id.clone(),
+        dag: dag.name().to_owned(),
+        from: from.map(str::to_owned),
+        to: to.map(str::to_owned),
+        missing_only,
+        params: params.clone(),
+        by: request.by.clone(),
+        created_at: now,
         queued: Vec::new(),
         skipped: Vec::new(),
     };
@@ -190,6 +202,7 @@ pub async fn backfill<S: MetadataStore>(
             .await?;
         backfill.queued.push(run_id);
     }
+    store.record_backfill(&backfill).await?;
     Ok(backfill)
 }
 

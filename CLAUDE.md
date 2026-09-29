@@ -158,6 +158,13 @@ Tests:
   cue); the conformance suite's `keeps_clear_and_mark_commands`; the API's
   `clears_tasks_of_finished_runs` and `marks_tasks_of_finished_runs` (202
   for active runs); the UI's `TaskActions` (unit and e2e).
+- Backfill records: the conformance suite's `records_backfills` and
+  `finds_the_runs_of_a_backfill`, recording in
+  `crates/sewers-scheduler/tests/partitions.rs`, the API's
+  `backfills_are_recorded_with_their_progress` and
+  `cancelling_a_backfill_cancels_its_unfinished_runs`, the CLI's
+  `backfills_queue_runs_for_serve_to_start` (`sewers backfills`), and the
+  UI's `BackfillList` and backfill e2e flow.
 - Run params (`sewers_core::params`; declared, resolved, `SEWERS_PARAM_*`):
   `crates/sewers-core/src/dag.rs` and `runner.rs` tests, the conformance
   suite's `records_run_params`, `crates/sewers-scheduler/tests/params.rs`,

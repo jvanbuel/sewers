@@ -342,6 +342,86 @@
         }
       }
     },
+    "/api/v1/backfills/{id}": {
+      "get": {
+        "tags": [
+          "runs"
+        ],
+        "summary": "A backfill, its progress and its runs.",
+        "operationId": "get_backfill",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Backfill id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackfillDetail"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/backfills/{id}/cancel": {
+      "post": {
+        "tags": [
+          "runs"
+        ],
+        "summary": "Cancel a backfill: each of its runs that hasn't finished is cancelled\n(see `POST /runs/{run}/cancel`).",
+        "operationId": "cancel_backfill",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Backfill id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackfillCancelled"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/dags": {
       "get": {
         "tags": [
@@ -587,6 +667,54 @@
       }
     },
     "/api/v1/dags/{dag}/backfills": {
+      "get": {
+        "tags": [
+          "runs"
+        ],
+        "summary": "A DAG's backfills, newest first, with their progress.",
+        "operationId": "list_backfills",
+        "parameters": [
+          {
+            "name": "dag",
+            "in": "path",
+            "description": "DAG name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "How many (default 20, at most 100).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackfillList"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
       "post": {
         "tags": [
           "runs"
@@ -777,6 +905,15 @@
             "required": false,
             "schema": {
               "$ref": "#/components/schemas/FailureKind"
+            }
+          },
+          {
+            "name": "backfill",
+            "in": "query",
+            "description": "Only the runs of this backfill.",
+            "required": false,
+            "schema": {
+              "type": "string"
             }
           },
           {
@@ -1543,6 +1680,15 @@
             }
           },
           {
+            "name": "backfill",
+            "in": "query",
+            "description": "Only the runs of this backfill.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "cursor",
             "in": "query",
             "description": "From the previous page's `next`.",
@@ -2194,15 +2340,56 @@
       },
       "Backfill": {
         "type": "object",
-        "description": "What a backfill queued, and what it skipped.",
+        "description": "A backfill: what was asked for, what it queued and skipped, and how\nfar its runs are.",
         "required": [
           "id",
+          "dag",
+          "missing_only",
+          "params",
+          "by",
+          "created_at",
           "queued",
-          "skipped"
+          "skipped",
+          "progress"
         ],
         "properties": {
+          "by": {
+            "type": "string",
+            "description": "Who asked."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "dag": {
+            "type": "string"
+          },
+          "from": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The range asked for; neither for every static partition."
+          },
           "id": {
             "type": "string"
+          },
+          "missing_only": {
+            "type": "boolean"
+          },
+          "params": {
+            "type": "object",
+            "description": "The params of every run.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "progress": {
+            "$ref": "#/components/schemas/BackfillProgress",
+            "description": "Its runs by state now."
           },
           "queued": {
             "type": "array",
@@ -2216,6 +2403,89 @@
             "items": {
               "$ref": "#/components/schemas/BackfillSkip"
             }
+          },
+          "to": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "BackfillCancelled": {
+        "type": "object",
+        "description": "The runs of a backfill that were told to stop (those not finished).",
+        "required": [
+          "cancelled"
+        ],
+        "properties": {
+          "cancelled": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "BackfillDetail": {
+        "type": "object",
+        "description": "A backfill and its runs, in partition order.",
+        "required": [
+          "backfill",
+          "runs"
+        ],
+        "properties": {
+          "backfill": {
+            "$ref": "#/components/schemas/Backfill"
+          },
+          "runs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Run"
+            }
+          }
+        }
+      },
+      "BackfillList": {
+        "type": "object",
+        "description": "A DAG's backfills, newest first.",
+        "required": [
+          "backfills"
+        ],
+        "properties": {
+          "backfills": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Backfill"
+            }
+          }
+        }
+      },
+      "BackfillProgress": {
+        "type": "object",
+        "description": "How many of a backfill's runs are in each state.",
+        "required": [
+          "queued",
+          "running",
+          "success",
+          "failed"
+        ],
+        "properties": {
+          "failed": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "queued": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "running": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "success": {
+            "type": "integer",
+            "minimum": 0
           }
         }
       },

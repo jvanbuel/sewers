@@ -705,9 +705,12 @@ and the UI commit after them. Differences from the proposal:
   on core only. The API reaches them through `DynStore`.
 - **Clear and mark** apply at once to a finished run (200) and through a
   command to an active one (202).
-- **No backfill records** (`GET /backfills/{id}`): a backfill answers with
-  the runs it queued and what it skipped, and its runs carry its id in
-  their trigger.
+- **Backfill records** (added later): what a backfill was asked for,
+  queued and skipped is stored once its runs are queued (a crash in
+  between leaves runs tagged with its id but no record); progress is
+  counted from its runs' states, found by their trigger
+  (`RunQuery::backfill`). Cancelling a backfill pushes `Cancel` to each of
+  its unfinished runs.
 - **Triggered runs are queued**, never started by the API: a scheduler
   picks them up from the change feed, subject to `max_active_runs` and
   pausing.

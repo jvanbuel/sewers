@@ -347,6 +347,115 @@ async fn backfills_queue_a_run_per_partition() {
 }
 
 #[tokio::test]
+async fn backfills_are_recorded_with_their_progress() {
+    let api = Api::new().await;
+    let (status, body) = api
+        .post(
+            "/api/v1/dags/orders/backfills",
+            json!({ "from": "2026-09-01", "to": "2026-09-03" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let id = body["id"].as_str().unwrap().to_owned();
+    assert_eq!(body["dag"], "orders");
+    assert_eq!(
+        (&body["from"], &body["to"]),
+        (&json!("2026-09-01"), &json!("2026-09-03"))
+    );
+    assert_eq!(body["by"], "admin");
+    assert!(body["created_at"].is_string(), "{body}");
+    assert_eq!(
+        body["progress"],
+        json!({ "queued": 3, "running": 0, "success": 0, "failed": 0 })
+    );
+    let runs: Vec<String> = body["queued"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r.as_str().unwrap().to_owned())
+        .collect();
+    api.store.start_queued_runs("orders").await.unwrap(); // two start (max 2)
+    api.store
+        .set_run_state(&runs[0], RunState::Success)
+        .await
+        .unwrap();
+
+    let detail = api.get(&format!("/api/v1/backfills/{id}")).await;
+    assert_eq!(detail["backfill"]["id"], id);
+    assert_eq!(
+        detail["backfill"]["progress"],
+        json!({ "queued": 1, "running": 1, "success": 1, "failed": 0 })
+    );
+    // Its runs, in partition order.
+    let listed: Vec<&str> = detail["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["run_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed, runs);
+
+    // A DAG's backfills, newest first.
+    let (_, second) = api
+        .post(
+            "/api/v1/dags/orders/backfills",
+            json!({ "from": "2026-09-04", "to": "2026-09-04", "params": {} }),
+        )
+        .await;
+    let list = api.get("/api/v1/dags/orders/backfills").await;
+    let ids: Vec<&str> = list["backfills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, [second["id"].as_str().unwrap(), id.as_str()]);
+    // Runs can be filtered by backfill too.
+    let page = api
+        .get(&format!("/api/v1/dags/orders/runs?backfill={id}"))
+        .await;
+    assert_eq!(page["runs"].as_array().unwrap().len(), 3);
+
+    let (status, _) = api.call(Method::GET, "/api/v1/backfills/nope", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn cancelling_a_backfill_cancels_its_unfinished_runs() {
+    let api = Api::new().await;
+    let (_, body) = api
+        .post(
+            "/api/v1/dags/orders/backfills",
+            json!({ "from": "2026-09-01", "to": "2026-09-03" }),
+        )
+        .await;
+    let id = body["id"].as_str().unwrap();
+    let first = body["queued"][0].as_str().unwrap();
+    api.store
+        .set_run_state(first, RunState::Success)
+        .await
+        .unwrap();
+
+    let (status, body) = api
+        .post(&format!("/api/v1/backfills/{id}/cancel"), json!({}))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let cancelled = body["cancelled"].as_array().unwrap();
+    assert_eq!(cancelled.len(), 2);
+    for run in cancelled {
+        let commands = api
+            .store
+            .pending_commands(run.as_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(commands[0].command, RunCommand::Cancel);
+    }
+    assert!(api.store.pending_commands(first).await.unwrap().is_empty());
+    let (status, _) = api.post("/api/v1/backfills/nope/cancel", json!({})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn cancels_active_runs_by_command() {
     let api = Api::new().await;
     api.store.create_run("r1", &etl()).await.unwrap();

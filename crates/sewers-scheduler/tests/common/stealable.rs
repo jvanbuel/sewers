@@ -6,8 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sewers_core::{
-    Change, ChangeCursor, DagRecord, DagSpec, Fence, Lease, MemoryStore, MetadataStore, NewRun,
-    RunCommand, RunPage, RunQuery, RunRecord, RunState, StoreError, TaskInstance, TaskState,
+    BackfillRecord, Change, ChangeCursor, DagRecord, DagSpec, Fence, Lease, MemoryStore,
+    MetadataStore, NewRun, RunCommand, RunPage, RunQuery, RunRecord, RunState, StoreError,
+    TaskInstance, TaskState,
 };
 
 /// Delegates to a real store, but once `steal()` is called every lease
@@ -123,6 +124,19 @@ impl MetadataStore for Stealable {
     }
     async fn release_lease(&self, run_id: &str, owner: &str) -> Result<(), StoreError> {
         self.inner.release_lease(run_id, owner).await
+    }
+    async fn record_backfill(&self, backfill: &BackfillRecord) -> Result<(), StoreError> {
+        self.inner.record_backfill(backfill).await
+    }
+    async fn get_backfill(&self, id: &str) -> Result<Option<BackfillRecord>, StoreError> {
+        self.inner.get_backfill(id).await
+    }
+    async fn list_backfills(
+        &self,
+        dag: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<BackfillRecord>, StoreError> {
+        self.inner.list_backfills(dag, limit).await
     }
     async fn query_runs(&self, query: RunQuery) -> Result<RunPage, StoreError> {
         self.inner.query_runs(query).await

@@ -251,6 +251,9 @@ pub struct RunQuery {
     /// Any of these states; all states when empty.
     pub states: Vec<RunState>,
     pub partition: Option<String>,
+    /// Only the runs of this backfill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backfill: Option<String>,
     /// Only runs with a task whose last failure was of this kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<crate::runner::FailureKind>,
@@ -258,6 +261,59 @@ pub struct RunQuery {
     pub after: Option<RunCursor>,
     /// Page size; `0` returns nothing.
     pub limit: usize,
+}
+
+/// A backfill: what was asked for, and what it queued and skipped. Its
+/// runs carry its id ([`RunTrigger::Backfill`]), so how far it got is in
+/// their states.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackfillRecord {
+    pub id: String,
+    pub dag: String,
+    /// The range asked for; neither for every static partition.
+    pub from: Option<String>,
+    pub to: Option<String>,
+    /// Whether partitions every output had been materialized for were
+    /// skipped.
+    pub missing_only: bool,
+    /// The params of every run (defaults filled in).
+    #[serde(default)]
+    pub params: BTreeMap<String, String>,
+    /// Who asked: a user, or the tool (`cli`).
+    pub by: String,
+    pub created_at: DateTime<Utc>,
+    /// Ids of the runs it queued, in partition order.
+    pub queued: Vec<String>,
+    /// Partitions it left alone, and why.
+    pub skipped: Vec<(String, BackfillSkip)>,
+}
+
+/// Up to `limit` of `backfills` (of `dag`, or all), newest first: for
+/// [`MetadataStore::list_backfills`] in stores that filter in memory.
+pub fn newest_backfills<'a>(
+    backfills: impl IntoIterator<Item = &'a BackfillRecord>,
+    dag: Option<&str>,
+    limit: usize,
+) -> Vec<BackfillRecord> {
+    let mut found: Vec<BackfillRecord> = backfills
+        .into_iter()
+        .filter(|b| dag.is_none_or(|d| b.dag == d))
+        .cloned()
+        .collect();
+    found.sort_by(|a, b| (b.created_at, &b.id).cmp(&(a.created_at, &a.id)));
+    found.truncate(limit);
+    found
+}
+
+/// Why a backfill skipped a partition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackfillSkip {
+    /// This run of it is queued or running.
+    Active(String),
+    /// Every output of the DAG has been materialised for it (with
+    /// `missing_only`).
+    Materialized,
 }
 
 /// A position in the newest-first order of runs: `(created_at, run_id)`,
@@ -298,6 +354,10 @@ impl RunQuery {
                 .partition
                 .as_ref()
                 .is_none_or(|p| run.partition.as_ref() == Some(p))
+            && self
+                .backfill
+                .as_ref()
+                .is_none_or(|b| matches!(&run.trigger, RunTrigger::Backfill { id } if id == b))
     }
 
     /// Builds the page from up to `limit + 1` matching runs in order.
@@ -970,6 +1030,8 @@ pub enum StoreError {
     UnknownAsset(String),
     #[error("user `{0}` already exists")]
     DuplicateUser(String),
+    #[error("backfill `{0}` already exists")]
+    DuplicateBackfill(String),
     #[error("corrupt record: {0}")]
     Corrupt(String),
     /// Backend-specific failure (I/O, connection, ...).
@@ -1017,6 +1079,25 @@ pub trait MetadataStore: Clone + Send + Sync + 'static {
     /// Runs not yet in a terminal state (`queued` or `running`), oldest
     /// first. Must not scan finished runs.
     fn active_runs(&self) -> impl Future<Output = Result<Vec<RunRecord>, StoreError>> + Send;
+
+    /// Records a backfill; fails with [`StoreError::DuplicateBackfill`] if
+    /// its id is taken.
+    fn record_backfill(
+        &self,
+        backfill: &BackfillRecord,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    fn get_backfill(
+        &self,
+        id: &str,
+    ) -> impl Future<Output = Result<Option<BackfillRecord>, StoreError>> + Send;
+
+    /// Up to `limit` backfills (of `dag`, or all), newest first.
+    fn list_backfills(
+        &self,
+        dag: Option<&str>,
+        limit: usize,
+    ) -> impl Future<Output = Result<Vec<BackfillRecord>, StoreError>> + Send;
 
     /// Runs matching `query`, newest first, a page at a time.
     fn query_runs(

@@ -170,6 +170,15 @@ enum Command {
     Resume { run_id: String },
     /// List runs, or show the task instances of one run.
     Status { run_id: Option<String> },
+    /// List backfills, newest first, with how far their runs got.
+    Backfills {
+        /// Only this DAG's.
+        #[arg(long)]
+        dag: Option<String>,
+        /// How many.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
     /// Manage the users who may call the API with their own token.
     User {
         #[command(subcommand)]
@@ -601,10 +610,13 @@ async fn with_store<S: MetadataStore>(
             let backfill = sched
                 .backfill(
                     &dag,
-                    from.as_deref(),
-                    to.as_deref(),
-                    *missing_only,
-                    &params.iter().cloned().collect(),
+                    &sewers::BackfillRequest {
+                        from: from.clone(),
+                        to: to.clone(),
+                        missing_only: *missing_only,
+                        params: params.iter().cloned().collect(),
+                        by: "cli".into(),
+                    },
                 )
                 .await?;
             let n = backfill.queued.len();
@@ -923,6 +935,43 @@ async fn with_store<S: MetadataStore>(
             Ok(ExitCode::SUCCESS)
         }
         Command::Resume { run_id } => drive(&sched, run_id).await,
+        Command::Backfills { dag, limit } => {
+            let store = sched.store();
+            for b in store.list_backfills(dag.as_deref(), *limit).await? {
+                let runs = store
+                    .query_runs(sewers::RunQuery {
+                        dag: Some(b.dag.clone()),
+                        backfill: Some(b.id.clone()),
+                        limit: b.queued.len(),
+                        ..sewers::RunQuery::default()
+                    })
+                    .await?
+                    .runs;
+                let count = |s: RunState| runs.iter().filter(|r| r.state == s).count();
+                let mut progress = format!("{}/{} succeeded", count(RunState::Success), runs.len());
+                for (n, what) in [
+                    (count(RunState::Failed), "failed"),
+                    (count(RunState::Running), "running"),
+                    (count(RunState::Queued), "queued"),
+                ] {
+                    if n > 0 {
+                        progress.push_str(&format!(", {n} {what}"));
+                    }
+                }
+                let range = match (&b.from, &b.to) {
+                    (Some(from), Some(to)) => format!("{from}..{to}"),
+                    _ => "every partition".to_owned(),
+                };
+                println!(
+                    "{}  {}  {range}  {progress}  by {}  {}",
+                    b.id,
+                    b.dag,
+                    b.by,
+                    b.created_at.format("%Y-%m-%d %H:%M:%S")
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Status { run_id } => {
             let store = sched.store();
             match run_id {

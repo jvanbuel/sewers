@@ -3,7 +3,8 @@
 	import { prefs } from '$lib/prefs.svelte';
 	import { page } from '$app/state';
 	import { api, live } from '$lib/app.svelte';
-	import type { DagDetail, Graph, Grid } from '$lib/api';
+	import type { Backfill, DagDetail, Graph, Grid } from '$lib/api';
+	import BackfillList from '$lib/components/BackfillList.svelte';
 	import DagActions from '$lib/components/DagActions.svelte';
 	import DagVersions from '$lib/components/DagVersions.svelte';
 	import GraphView from '$lib/components/GraphView.svelte';
@@ -14,7 +15,13 @@
 	let dag = $state<DagDetail | null>(null);
 	let grid = $state<Grid | null>(null);
 	let graph = $state<Graph | null>(null);
-	let tab = $state<'grid' | 'graph' | 'versions'>('grid');
+	let tab = $state<'grid' | 'graph' | 'versions' | 'backfills'>('grid');
+	let backfills = $state<Backfill[] | null>(null);
+
+	async function showBackfills() {
+		tab = 'backfills';
+		backfills = await api.backfills(name).catch(() => []);
+	}
 	let error = $state<string | null>(null);
 
 	async function load(dagName: string) {
@@ -86,6 +93,11 @@
 		<button role="tab" aria-selected={tab === 'versions'} onclick={() => (tab = 'versions')}
 			>Versions</button
 		>
+		{#if dag.partitions}
+			<button role="tab" aria-selected={tab === 'backfills'} onclick={showBackfills}
+				>Backfills</button
+			>
+		{/if}
 		<a href="/runs?dag={encodeURIComponent(dag.name)}">All runs</a>
 	</div>
 	{#if tab === 'grid' && grid}
@@ -94,6 +106,8 @@
 		<GraphView {graph} />
 	{:else if tab === 'versions'}
 		<DagVersions {dag} {api} onChange={() => load(name)} />
+	{:else if tab === 'backfills' && backfills}
+		<BackfillList {backfills} />
 	{/if}
 {:else}
 	<p class="muted">Loading…</p>

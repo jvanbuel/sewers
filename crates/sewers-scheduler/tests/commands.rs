@@ -224,3 +224,231 @@ async fn a_serving_daemon_reruns_cleared_runs() {
     );
     assert_eq!(env.state_of(&run_id, "t").await, (TaskState::Success, 2));
 }
+
+/// Drives `run_id` on `sched` in the background.
+fn drive_in_background(
+    sched: &sewers_scheduler::Scheduler<sewers_core::MemoryStore>,
+    run_id: &str,
+) -> tokio::task::JoinHandle<Result<RunState, sewers_scheduler::SchedulerError>> {
+    let sched = sched.clone();
+    let run_id = run_id.to_owned();
+    tokio::spawn(async move { sched.drive(&run_id).await })
+}
+
+fn tries(env: &Env, task: &str) -> Vec<u32> {
+    env.probe
+        .contexts()
+        .into_iter()
+        .filter(|c| c.task_id == task)
+        .map(|c| c.try_number)
+        .collect()
+}
+
+#[tokio::test]
+async fn clearing_a_failed_task_of_a_running_run_runs_it_again() {
+    let env = Env::new();
+    let dag = env.dag(&format!(
+        "name: c\ntasks:\n{}{}{}",
+        task("flaky", &[], "fail_times: 1"),
+        task("after", &["flaky"], ""),
+        task("slow", &[], "sleep_ms: 1500"),
+    ));
+    let sched = env.scheduler("s", TTL);
+    let run_id = sched.create_run(&dag).await.unwrap();
+    let driving = drive_in_background(&sched, &run_id);
+    // `flaky` fails (no retries) and `after` can't run, while `slow` goes on.
+    env.wait_for_start("slow").await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let tis = env.store().task_instances(&run_id).await.unwrap();
+        if tis["after"].state == TaskState::UpstreamFailed {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{tis:?}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    env.store()
+        .push_command(
+            &run_id,
+            RunCommand::Clear {
+                tasks: dag.with_downstream(["flaky"]).unwrap(),
+            },
+            "tester",
+        )
+        .await
+        .unwrap();
+
+    let state = tokio::time::timeout(Duration::from_secs(5), driving)
+        .await
+        .expect("finished")
+        .unwrap()
+        .unwrap();
+    assert_eq!(state, RunState::Success);
+    assert_eq!(tries(&env, "flaky"), [1, 2]);
+    assert_eq!(tries(&env, "after"), [1]);
+    assert_eq!(tries(&env, "slow"), [1], "the rest of the run went on");
+    let tis = env.store().task_instances(&run_id).await.unwrap();
+    assert_eq!(tis["flaky"].state, TaskState::Success);
+    assert_eq!(tis["flaky"].last_error, None);
+}
+
+#[tokio::test]
+async fn clearing_a_running_task_starts_it_over() {
+    let env = Env::new();
+    let dag = env.dag(&format!(
+        "name: c\ntasks:\n{}{}",
+        task("work", &[], "sleep_ms: 600"),
+        task("after", &["work"], ""),
+    ));
+    let sched = env.scheduler("s", TTL);
+    let run_id = sched.create_run(&dag).await.unwrap();
+    let driving = drive_in_background(&sched, &run_id);
+    env.wait_for_start("work").await;
+    env.store()
+        .push_command(
+            &run_id,
+            RunCommand::Clear {
+                tasks: vec!["work".into()],
+            },
+            "tester",
+        )
+        .await
+        .unwrap();
+    let state = tokio::time::timeout(Duration::from_secs(5), driving)
+        .await
+        .expect("finished")
+        .unwrap()
+        .unwrap();
+    assert_eq!(state, RunState::Success);
+    assert_eq!(tries(&env, "work"), [1, 2]);
+    // The first attempt was stopped, not waited for.
+    let ends = env
+        .probe
+        .journal()
+        .iter()
+        .filter(|e| **e == Entry::End("work".into()))
+        .count();
+    assert_eq!(ends, 1);
+    assert_eq!(tries(&env, "after"), [1]);
+}
+
+#[tokio::test]
+async fn marking_tasks_of_a_running_run() {
+    let env = Env::new();
+    let dag = env.dag(&format!(
+        "name: m\ntasks:\n{}{}{}",
+        task("stuck", &[], "sleep_ms: 5000"),
+        task("next", &["stuck"], ""),
+        task("optional", &["stuck"], ""),
+    ));
+    let sched = env.scheduler("s", TTL);
+    let run_id = sched.create_run(&dag).await.unwrap();
+    let driving = drive_in_background(&sched, &run_id);
+    env.wait_for_start("stuck").await;
+    // A pending task can be skipped before it starts...
+    env.store()
+        .push_command(
+            &run_id,
+            RunCommand::Mark {
+                tasks: vec!["optional".into()],
+                state: TaskState::Skipped,
+            },
+            "tester",
+        )
+        .await
+        .unwrap();
+    // ...and a running one declared done, stopping its attempt.
+    env.store()
+        .push_command(
+            &run_id,
+            RunCommand::Mark {
+                tasks: vec!["stuck".into()],
+                state: TaskState::Success,
+            },
+            "tester",
+        )
+        .await
+        .unwrap();
+    let state = tokio::time::timeout(Duration::from_secs(3), driving)
+        .await
+        .expect("finished promptly")
+        .unwrap()
+        .unwrap();
+    assert_eq!(state, RunState::Success);
+    assert!(!env.probe.journal().contains(&Entry::End("stuck".into())));
+    assert_eq!(tries(&env, "next"), [1]);
+    assert!(tries(&env, "optional").is_empty());
+    let tis = env.store().task_instances(&run_id).await.unwrap();
+    assert_eq!(tis["stuck"].state, TaskState::Success);
+    assert_eq!(tis["optional"].state, TaskState::Skipped);
+}
+
+#[tokio::test]
+async fn a_command_that_arrives_as_the_run_ends_still_applies() {
+    let env = Env::new();
+    let dag = env.dag(&format!(
+        "name: late\ntasks:\n{}",
+        task("a", &[], "sleep_ms: 300")
+    ));
+    // Renewals (the only other time commands are read) are far off.
+    let sched = env.scheduler("s", Duration::from_secs(60));
+    let run_id = sched.create_run(&dag).await.unwrap();
+    let driving = drive_in_background(&sched, &run_id);
+    env.wait_for_start("a").await;
+    env.store()
+        .push_command(
+            &run_id,
+            RunCommand::Clear {
+                tasks: vec!["a".into()],
+            },
+            "tester",
+        )
+        .await
+        .unwrap();
+    let state = tokio::time::timeout(Duration::from_secs(5), driving)
+        .await
+        .expect("finished")
+        .unwrap()
+        .unwrap();
+    assert_eq!(state, RunState::Success);
+    assert_eq!(tries(&env, "a"), [1, 2]);
+    assert!(
+        env.store()
+            .pending_commands(&run_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_command_that_arrives_as_the_run_is_finished_applies_to_the_finished_run() {
+    let env = Env::new();
+    let dag = env.dag(&format!("name: late\ntasks:\n{}", task("a", &[], "")));
+    env.store().register_dag(dag.spec(), "s").await.unwrap();
+    let store = common::stealable::Stealable::new(env.store().clone());
+    let sched = sewers_scheduler::Scheduler::new(store.clone(), env.registry.clone(), "/logs");
+    let run_id = sched.create_run(&dag).await.unwrap();
+    // Too late for the scheduler to apply, but not refused: the run hadn't
+    // finished yet when it was pushed.
+    store.push_as_the_run_ends(
+        &run_id,
+        RunCommand::Clear {
+            tasks: vec!["a".into()],
+        },
+    );
+    assert_eq!(sched.drive(&run_id).await.unwrap(), RunState::Success);
+
+    // It applied as to any finished run: queued to run `a` again.
+    let run = env.store().get_run(&run_id).await.unwrap().unwrap();
+    assert_eq!(run.state, RunState::Queued);
+    let tis = env.store().task_instances(&run_id).await.unwrap();
+    assert_eq!(tis["a"].state, TaskState::Pending);
+    assert!(
+        env.store()
+            .pending_commands(&run_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}

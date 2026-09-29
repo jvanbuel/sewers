@@ -41,7 +41,7 @@ curl -H "Authorization: Bearer pick-a-secret" localhost:8080/api/v1/runs
 Open <http://localhost:8080> and log in with the token: a list of DAGs, a
 grid of recent runs by task that fills in live, the task graph, and each
 attempt's log. From there you can pause a DAG, trigger or backfill runs,
-cancel a run, and clear or mark tasks of a finished one; asset pages show
+cancel a run, and clear, mark or skip its tasks, running or finished; asset pages show
 each partition as missing, materialized or stale. Runs can be filtered by
 DAG, state, partition and kind of failure (the filters are in the URL, to
 share); tasks waiting to retry say when they will; the pools page shows
@@ -553,8 +553,17 @@ Server-Sent Events at `/api/v1/events`, and takes actions:
 | Trigger a run | `POST /api/v1/dags/{dag}/runs` `{"partition": "2026-09-23"}` (queued; a scheduler starts it) |
 | Backfill | `POST /api/v1/dags/{dag}/backfills` `{"from": …, "to": …, "missing_only": true}` |
 | Cancel | `POST /api/v1/runs/{run}/cancel` |
-| Clear a task (and downstream) | `POST /api/v1/runs/{run}/tasks/{task}/clear` `{"downstream": true}` (finished runs) |
-| Mark a task | `POST /api/v1/runs/{run}/tasks/{task}/mark` `{"state": "success"}` (finished runs) |
+| Clear a task (and downstream) | `POST /api/v1/runs/{run}/tasks/{task}/clear` `{"downstream": true}` |
+| Mark a task | `POST /api/v1/runs/{run}/tasks/{task}/mark` `{"state": "success"}` (or `failed`, `skipped`) |
+
+Clearing starts tasks over (back to `pending`, attempt numbers still
+growing); marking sets a finished state, and downstream tasks go on from
+there. On a finished run it applies at once (200; a clear queues the run
+again). On a queued or running run the scheduler driving it applies it
+(202): a running attempt is stopped first, the rest of the run carries on,
+and a command that arrives just as the run ends applies to the finished
+run. Like cancelling, commands apply at least once, so a scheduler dying
+at the wrong moment may run a cleared task once more.
 | Report an external materialization | `POST /api/v1/assets/{key}/materializations` |
 | Push a DAG (a new version) | `PUT /api/v1/dags/{dag}` with the DAG as JSON (checked like a file) |
 | Archive / restore a DAG | `DELETE /api/v1/dags/{dag}` / `PATCH /api/v1/dags/{dag}` `{"archived": false}` |
@@ -861,9 +870,7 @@ to `run()` for each attempt. A store implementation should pass
 
 - Deleting a DAG's history (archiving keeps it), and assets written by an
   archived DAG stay its own.
-- Clearing or marking tasks of a run that is still running (only finished
-  runs, for now), and a record of each backfill (its runs are tagged with
-  its id).
+- A record of each backfill (its runs are tagged with its id).
 - Single sign-on (OIDC): users authenticate with sewers-issued tokens.
 - Killing task processes that escape their process group (`setsid`) on a
   *timeout*; on scheduler death the service's control group or container

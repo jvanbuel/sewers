@@ -151,6 +151,13 @@ Tests:
   `crates/sewers-core/src/environment.rs`, and the CLI's
   `serve_posts_failed_runs_to_webhooks`. Metrics: `crates/sewers-api/tests/metrics.rs`.
   See `docs/design/alerts.md`.
+- Operator commands on active runs (cancel, and clear and mark, which the
+  driver applies by setting states directly): `crates/sewers-scheduler/tests/commands.rs`,
+  including a command arriving just as the run ends (via
+  `tests/common/stealable.rs`, a `MemoryStore` wrapper that misbehaves on
+  cue); the conformance suite's `keeps_clear_and_mark_commands`; the API's
+  `clears_tasks_of_finished_runs` and `marks_tasks_of_finished_runs` (202
+  for active runs); the UI's `TaskActions` (unit and e2e).
 - Run params (`sewers_core::params`; declared, resolved, `SEWERS_PARAM_*`):
   `crates/sewers-core/src/dag.rs` and `runner.rs` tests, the conformance
   suite's `records_run_params`, `crates/sewers-scheduler/tests/params.rs`,

@@ -394,15 +394,24 @@ async fn clears_tasks_of_finished_runs() {
     assert_eq!(tis["a"].state, TaskState::Success);
     assert_eq!(tis["b"].state, TaskState::Pending);
 
-    // Not while it runs; not for unknown tasks.
+    // While it runs, the scheduler driving it is told to.
     api.store.create_run("r3", &etl()).await.unwrap();
-    let (status, _) = api
+    let (status, body) = api
         .post(
             "/api/v1/runs/r3/tasks/a/clear",
-            json!({ "downstream": false }),
+            json!({ "downstream": true }),
         )
         .await;
-    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["run_id"], "r3");
+    let commands = api.store.pending_commands("r3").await.unwrap();
+    assert_eq!(
+        commands[0].command,
+        RunCommand::Clear {
+            tasks: vec!["a".into(), "b".into()]
+        }
+    );
+    // Not for unknown tasks.
     let (status, _) = api
         .post(
             "/api/v1/runs/r1/tasks/zzz/clear",
@@ -435,11 +444,28 @@ async fn marks_tasks_of_finished_runs() {
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+    // While it runs, the scheduler driving it is told to.
     api.store.create_run("r2", &etl()).await.unwrap();
-    let (status, _) = api
+    let (status, body) = api
         .post("/api/v1/runs/r2/tasks/b/mark", json!({ "state": "failed" }))
         .await;
-    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["run_id"], "r2");
+    let commands = api.store.pending_commands("r2").await.unwrap();
+    assert_eq!(
+        commands[0].command,
+        RunCommand::Mark {
+            tasks: vec!["b".into()],
+            state: TaskState::Failed
+        }
+    );
+    let (status, _) = api
+        .post(
+            "/api/v1/runs/r2/tasks/zzz/mark",
+            json!({ "state": "failed" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

@@ -21,46 +21,60 @@
 	} = $props();
 
 	const finished = $derived(run.state === 'success' || run.state === 'failed');
-	const done = () => onChange?.();
-	const canClear = $derived(allowed.includes('clear'));
+	// On an active run the scheduler driving it applies the action.
+	let sent = $state(false);
+	const done = () => {
+		sent = !finished;
+		onChange?.();
+	};
+	const canClear = $derived(allowed.includes('clear') && task.state !== 'pending');
 	const canMark = $derived(allowed.includes('mark'));
+	const started = $derived(!['pending', 'queued', 'up_for_retry'].includes(task.state));
+	const stopping = $derived(task.state === 'running' ? ' Its attempt is stopped.' : '');
 </script>
 
-{#if canClear || canMark}
+{#if allowed.includes('clear') || canMark}
 <div class="task-actions" role="group" aria-label="Task {task.task_id}">
 	<span class="caption">Task <code>{task.task_id}</code></span>
-	{#if finished}
-		{#if canClear}
+	{#if canClear}
 		<Confirm
 			label="Clear"
-			prompt={`Run ${task.task_id} again?`}
+			prompt={`Run ${task.task_id} again?${stopping}`}
 			action={() => actions.clear(run.run_id, task.task_id, false)}
 			onDone={done}
 		/>
 		<Confirm
 			label="Clear with downstream"
-			prompt={`Run ${task.task_id} and everything after it again?`}
+			prompt={`Run ${task.task_id} and everything after it again?${stopping}`}
 			action={() => actions.clear(run.run_id, task.task_id, true)}
 			onDone={done}
 		/>
+	{/if}
+	{#if canMark}
+		{#if !finished && !started}
+			<Confirm
+				label="Skip"
+				prompt={`Skip ${task.task_id}? Tasks after it go on as after a skipped task.`}
+				action={() => actions.mark(run.run_id, task.task_id, 'skipped')}
+				onDone={done}
+			/>
 		{/if}
-		{#if canMark}
 		<Confirm
 			label="Mark success"
-			prompt={`Mark ${task.task_id} as succeeded?`}
+			prompt={`Mark ${task.task_id} as succeeded?${stopping}`}
 			action={() => actions.mark(run.run_id, task.task_id, 'success')}
 			onDone={done}
 		/>
 		<Confirm
 			label="Mark failed"
-			prompt={`Mark ${task.task_id} as failed?`}
+			prompt={`Mark ${task.task_id} as failed?${stopping}`}
 			danger
 			action={() => actions.mark(run.run_id, task.task_id, 'failed')}
 			onDone={done}
 		/>
-		{/if}
-	{:else}
-		<p class="small muted">Clear or mark tasks once the run has finished.</p>
+	{/if}
+	{#if sent}
+		<p class="small muted" role="status">Sent to the scheduler driving the run.</p>
 	{/if}
 </div>
 {/if}

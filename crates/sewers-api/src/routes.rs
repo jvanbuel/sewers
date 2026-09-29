@@ -933,22 +933,52 @@ pub(crate) async fn cancel_run(
     ))
 }
 
-/// Set a task of a finished run (and optionally everything downstream of
-/// it) back to pending, so a scheduler runs them again.
+/// Applies `command` to a run: through the scheduler driving it while it
+/// is active (202, the run as it was), or at once to a finished one (200,
+/// the run after). A run that finishes in between is caught either way.
+async fn apply_to_run(
+    state: &AppState,
+    run: sewers_core::RunRecord,
+    command: sewers_core::RunCommand,
+) -> ApiResult<(StatusCode, Json<Run>)> {
+    use sewers_core::{RunCommand, StoreError};
+    if !run.state.is_terminal() {
+        match state
+            .store
+            .push_command(&run.run_id, command.clone(), "api")
+            .await
+        {
+            Ok(_) => return Ok((StatusCode::ACCEPTED, Json(run.into()))),
+            Err(StoreError::RunFinished(_)) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let run = match command {
+        RunCommand::Clear { tasks } => state.store.clear_tasks(&run.run_id, &tasks).await?,
+        RunCommand::Mark { tasks, state: to } => {
+            state.store.mark_tasks(&run.run_id, &tasks, to).await?
+        }
+        other => unreachable!("only clears and marks come here, not {other:?}"),
+    };
+    Ok((StatusCode::OK, Json(run.into())))
+}
+
+/// Set a task of a run (and optionally everything downstream of it) back
+/// to pending, so it runs again. A running attempt is stopped first.
 #[utoipa::path(post, path = "/api/v1/runs/{run}/tasks/{task}/clear", tag = "runs",
     params(("run" = String, Path, description = "Run id"), ("task" = String, Path, description = "Task id")),
     request_body = ClearTask,
     responses(
-        (status = OK, body = Run),
+        (status = OK, body = Run, description = "Cleared (a finished run: it is queued again)"),
+        (status = ACCEPTED, body = Run, description = "The scheduler driving the run will clear it"),
         (status = NOT_FOUND, body = Problem),
-        (status = CONFLICT, body = Problem, description = "The run hasn't finished"),
     ))]
 pub(crate) async fn clear_task(
     State(state): State<AppState>,
     principal: axum::Extension<Principal>,
     Path((run_id, task)): Path<(String, String)>,
     Json(body): Json<ClearTask>,
-) -> ApiResult<Json<Run>> {
+) -> ApiResult<(StatusCode, Json<Run>)> {
     let run = run_of(&state, &run_id).await?;
     state.authorize(
         &principal,
@@ -967,37 +997,51 @@ pub(crate) async fn clear_task(
     } else {
         vec![task]
     };
-    let run = state.store.clear_tasks(&run_id, &tasks).await?;
-    Ok(Json(run.into()))
+    apply_to_run(&state, run, sewers_core::RunCommand::Clear { tasks }).await
 }
 
-/// Set a task of a finished run to a finished state (e.g. `success` after
-/// fixing its output by hand); the run's state follows.
+/// Set a task of a run to a finished state (e.g. `success` after fixing its
+/// output by hand, or `skipped` before it starts). A running attempt is
+/// stopped first; downstream tasks go on from there, and a finished run's
+/// state follows.
 #[utoipa::path(post, path = "/api/v1/runs/{run}/tasks/{task}/mark", tag = "runs",
     params(("run" = String, Path, description = "Run id"), ("task" = String, Path, description = "Task id")),
     request_body = MarkTask,
     responses(
-        (status = OK, body = Run),
+        (status = OK, body = Run, description = "Marked (a finished run)"),
+        (status = ACCEPTED, body = Run, description = "The scheduler driving the run will mark it"),
         (status = BAD_REQUEST, body = Problem, description = "Not a finished state"),
         (status = NOT_FOUND, body = Problem),
-        (status = CONFLICT, body = Problem, description = "The run hasn't finished"),
     ))]
 pub(crate) async fn mark_task(
     State(state): State<AppState>,
     principal: axum::Extension<Principal>,
     Path((run_id, task)): Path<(String, String)>,
     Json(body): Json<MarkTask>,
-) -> ApiResult<Json<Run>> {
+) -> ApiResult<(StatusCode, Json<Run>)> {
     let run = run_of(&state, &run_id).await?;
-    state.authorize(&principal, Action::Mark, Resource::Dag(run.dag_name))?;
+    state.authorize(
+        &principal,
+        Action::Mark,
+        Resource::Dag(run.dag_name.clone()),
+    )?;
     let target: sewers_core::TaskState = body.state.into();
     if !target.is_terminal() {
         return Err(ApiError::bad_request(format!(
             "`{target}` is not a finished state"
         )));
     }
-    let run = state.store.mark_tasks(&run_id, &[task], target).await?;
-    Ok(Json(run.into()))
+    let dag = state.snapshot(&run.dag_hash).await?;
+    if dag.task(&task).is_none() {
+        return Err(ApiError::not_found(format!(
+            "run `{run_id}` has no task `{task}`"
+        )));
+    }
+    let command = sewers_core::RunCommand::Mark {
+        tasks: vec![task],
+        state: target,
+    };
+    apply_to_run(&state, run, command).await
 }
 
 /// An asset: who writes it, which DAGs it triggers, and its latest

@@ -673,7 +673,13 @@ impl<S: MetadataStore> RunDriver<S> {
             self.dispatch();
 
             if self.unfinished == 0 {
-                return self.finalize().await;
+                // A command pushed since the last check (a clear, say) may
+                // give the run more to do.
+                self.apply_commands().await?;
+                if self.unfinished == 0 {
+                    return self.finalize().await;
+                }
+                continue;
             }
             let waiting = self.waiting_pools();
             if self.running == 0 && self.retries_pending == 0 && waiting.is_empty() {
@@ -784,8 +790,8 @@ impl<S: MetadataStore> RunDriver<S> {
     }
 
     /// Applies the run's pending commands, commits the result, and then
-    /// acknowledges them (so a crash in between re-applies them, which is
-    /// harmless: cancelling is idempotent).
+    /// acknowledges them (so a crash in between re-applies them; see
+    /// [`RunCommand`]).
     async fn apply_commands(&mut self) -> Result<(), SchedulerError> {
         let commands = self.sched.store.pending_commands(&self.run_id).await?;
         if commands.is_empty() {
@@ -804,6 +810,16 @@ impl<S: MetadataStore> RunDriver<S> {
                         }
                     }
                 }
+                RunCommand::Clear { tasks } => {
+                    for pos in self.positions(tasks, "clear") {
+                        self.set_state(pos, TaskState::Pending, &c.by)?;
+                    }
+                }
+                RunCommand::Mark { tasks, state } if state.is_terminal() => {
+                    for pos in self.positions(tasks, "mark") {
+                        self.set_state(pos, *state, &c.by)?;
+                    }
+                }
                 other => tracing::warn!(run = %self.run_id, command = ?other,
                     "ignoring a command this scheduler doesn't know"),
             }
@@ -817,12 +833,22 @@ impl<S: MetadataStore> RunDriver<S> {
             .map_err(|e| self.fenced_error(e))
     }
 
-    /// Fails an unfinished task without retrying it, aborting its attempt if
-    /// one is in flight.
-    fn cancel_task(&mut self, pos: usize, by: &str) -> Result<(), SchedulerError> {
-        if self.instances[pos].state.is_terminal() {
-            return Ok(());
-        }
+    /// The positions of `tasks`, leaving out (and logging) unknown ones.
+    fn positions(&self, tasks: &[String], what: &str) -> Vec<usize> {
+        tasks
+            .iter()
+            .filter_map(|task| {
+                let pos = self.dag.position(task);
+                if pos.is_none() {
+                    tracing::warn!(run = %self.run_id, %task, "cannot {what} unknown task");
+                }
+                pos
+            })
+            .collect()
+    }
+
+    /// Stops the task's attempt, if one is in flight.
+    fn stop_attempt(&mut self, pos: usize) {
         if let Some((attempt, ctx)) = self.in_flight.remove(&pos) {
             attempt.abort();
             self.running -= 1;
@@ -832,6 +858,55 @@ impl<S: MetadataStore> RunDriver<S> {
             let config = self.sched.runners.resolve(&run.kind, &run.config);
             tokio::spawn(async move { runner.cancel(&config, &ctx).await });
         }
+    }
+
+    /// Puts the task at `pos` in `to`, whatever state it is in: an
+    /// operator's clear (`pending`: it starts over) or mark (a finished
+    /// state). Not a transition of the state machine: the attempt in flight
+    /// is stopped, and what its old state told its downstream tasks is
+    /// taken back.
+    fn set_state(&mut self, pos: usize, to: TaskState, by: &str) -> Result<(), SchedulerError> {
+        let from = self.instances[pos].state;
+        if from == to {
+            return Ok(());
+        }
+        self.stop_attempt(pos);
+        self.dirty.entry(pos).or_insert(from);
+        // The commit gives a slot or place in line back.
+        self.granted.remove(&pos);
+        if from.is_terminal() {
+            self.unfinished += 1;
+            for down in self.dag.downstream_positions(pos) {
+                self.upstream[down].unfinish(from);
+            }
+        }
+        let now = Utc::now();
+        let ti = &mut self.instances[pos];
+        ti.state = to;
+        ti.failure = None;
+        ti.last_error = (to == TaskState::Failed).then(|| format!("marked failed by {by}"));
+        if to == TaskState::Pending {
+            ti.started_at = None;
+            ti.ended_at = None;
+            self.candidates.push(pos);
+        } else {
+            ti.ended_at = Some(now);
+            self.unfinished -= 1;
+            for down in self.dag.downstream_positions(pos) {
+                self.upstream[down].finish(to);
+                self.candidates.push(down);
+            }
+        }
+        Ok(())
+    }
+
+    /// Fails an unfinished task without retrying it, aborting its attempt if
+    /// one is in flight.
+    fn cancel_task(&mut self, pos: usize, by: &str) -> Result<(), SchedulerError> {
+        if self.instances[pos].state.is_terminal() {
+            return Ok(());
+        }
+        self.stop_attempt(pos);
         let now = Utc::now();
         let reason = format!("cancelled by {by}");
         self.transition(pos, TaskState::Failed, |ti| {
@@ -1246,7 +1321,46 @@ impl<S: MetadataStore> RunDriver<S> {
             .map_err(|e| self.fenced_error(e))?;
         self.stats.commits += 1;
         tracing::info!(run = %self.run_id, %state, "run finished");
+        self.apply_late_commands().await;
         Ok(state)
+    }
+
+    /// Commands pushed after the last look but before the run finished
+    /// (a later push is refused) apply as to any finished run: a clear
+    /// queues the run to run those tasks again. Best effort: the run's
+    /// outcome stands whatever happens here.
+    async fn apply_late_commands(&self) {
+        let store = &self.sched.store;
+        let commands = match store.pending_commands(&self.run_id).await {
+            Ok(commands) => commands,
+            Err(e) => {
+                tracing::warn!(run = %self.run_id, "cannot read commands after finishing: {e}");
+                return;
+            }
+        };
+        if commands.is_empty() {
+            return;
+        }
+        for c in &commands {
+            tracing::info!(run = %self.run_id, by = %c.by, command = ?c.command,
+                "applying a command that arrived as the run finished");
+            let applied = match &c.command {
+                RunCommand::Clear { tasks } => store.clear_tasks(&self.run_id, tasks).await,
+                RunCommand::Mark { tasks, state } => {
+                    store.mark_tasks(&self.run_id, tasks, *state).await
+                }
+                // Nothing left to stop.
+                _ => continue,
+            };
+            if let Err(e) = applied {
+                tracing::warn!(run = %self.run_id, command = ?c.command,
+                    "cannot apply a command to the finished run: {e}");
+            }
+        }
+        let ids: Vec<u64> = commands.iter().map(|c| c.id).collect();
+        if let Err(e) = store.ack_commands(&self.run_id, None, &ids).await {
+            tracing::warn!(run = %self.run_id, "cannot acknowledge commands: {e}");
+        }
     }
 
     /// Applies a state change in memory and marks it for the next commit.

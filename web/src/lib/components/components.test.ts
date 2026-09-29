@@ -737,15 +737,38 @@ describe("TaskActions", () => {
     );
   });
 
-  it("does nothing while the run is active", () => {
+  it("acts on tasks of an active run through its scheduler", async () => {
+    const a = actions();
     render(TaskActions, {
       run: run("r1", "running"),
       task: taskRun("b", "running"),
       allowed: ALL,
-      actions: actions(),
+      actions: a,
     });
-    expect(screen.queryByRole("button")).not.toBeInTheDocument();
-    expect(screen.getByText(/once the run has finished/i)).toBeInTheDocument();
+    await confirm("Clear");
+    await waitFor(() => expect(a.clear).toHaveBeenCalledWith("r1", "b", false));
+    expect(await screen.findByRole("status")).toHaveTextContent(/scheduler/i);
+    await confirm("Mark success");
+    await waitFor(() =>
+      expect(a.mark).toHaveBeenCalledWith("r1", "b", "success"),
+    );
+    // It has started: too late to skip it.
+    expect(screen.queryByRole("button", { name: "Skip" })).toBeNull();
+  });
+
+  it("skips a task that hasn't started, and has nothing to clear", async () => {
+    const a = actions();
+    render(TaskActions, {
+      run: run("r1", "running"),
+      task: taskRun("c", "pending"),
+      allowed: ALL,
+      actions: a,
+    });
+    expect(screen.queryByRole("button", { name: "Clear" })).toBeNull();
+    await confirm("Skip");
+    await waitFor(() =>
+      expect(a.mark).toHaveBeenCalledWith("r1", "c", "skipped"),
+    );
   });
 
   it("offers only what the caller may do", () => {
@@ -766,7 +789,6 @@ describe("TaskActions", () => {
       allowed: ["read"],
       actions: actions(),
     });
-    // Not even the hint about finished runs.
     expect(container).toHaveTextContent(/^$/);
   });
 });

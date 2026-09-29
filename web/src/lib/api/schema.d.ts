@@ -537,8 +537,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Set a task of a finished run (and optionally everything downstream of
-         *     it) back to pending, so a scheduler runs them again.
+         * Set a task of a run (and optionally everything downstream of it) back
+         *     to pending, so it runs again. A running attempt is stopped first.
          */
         post: operations["clear_task"];
         delete?: never;
@@ -557,8 +557,10 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Set a task of a finished run to a finished state (e.g. `success` after
-         *     fixing its output by hand); the run's state follows.
+         * Set a task of a run to a finished state (e.g. `success` after fixing its
+         *     output by hand, or `skipped` before it starts). A running attempt is
+         *     stopped first; downstream tasks go on from there, and a finished run's
+         *     state follows.
          */
         post: operations["mark_task"];
         delete?: never;
@@ -2534,6 +2536,7 @@ export interface operations {
             };
         };
         responses: {
+            /** @description Cleared (a finished run: it is queued again) */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -2542,16 +2545,16 @@ export interface operations {
                     "application/json": components["schemas"]["Run"];
                 };
             };
-            404: {
+            /** @description The scheduler driving the run will clear it */
+            202: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["Problem"];
+                    "application/json": components["schemas"]["Run"];
                 };
             };
-            /** @description The run hasn't finished */
-            409: {
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2579,7 +2582,17 @@ export interface operations {
             };
         };
         responses: {
+            /** @description Marked (a finished run) */
             200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Run"];
+                };
+            };
+            /** @description The scheduler driving the run will mark it */
+            202: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2597,15 +2610,6 @@ export interface operations {
                 };
             };
             404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-            /** @description The run hasn't finished */
-            409: {
                 headers: {
                     [name: string]: unknown;
                 };

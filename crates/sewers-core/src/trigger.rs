@@ -70,6 +70,18 @@ impl UpstreamCounts {
         }
     }
 
+    /// Undoes [`UpstreamCounts::finish`]: an upstream that ended in `state`
+    /// was started over (cleared, or marked differently).
+    pub fn unfinish(&mut self, state: TaskState) {
+        debug_assert!(state.is_terminal());
+        self.unfinished += 1;
+        match state {
+            TaskState::Success => self.succeeded -= 1,
+            TaskState::Skipped => self.skipped -= 1,
+            _ => self.failed -= 1,
+        }
+    }
+
     fn is_empty(&self) -> bool {
         self.succeeded + self.failed + self.skipped + self.unfinished == 0
     }

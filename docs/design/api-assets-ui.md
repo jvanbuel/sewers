@@ -533,13 +533,19 @@ them. Differences from the proposal above:
   order, and a `ChangeCursor` is just `seq`. The cost is serialising the
   tail of writing transactions, which bounds cluster-wide write throughput
   at roughly one commit per fsync.
-- **Commands cover cancellation only.** `Cancel` fails started tasks and
-  skips the rest, as Airflow's "mark run failed" does; `CancelTasks` fails
-  the named tasks without retries. Both are idempotent, so the driver
-  applies, commits, then acknowledges (at least once). Clearing or marking
-  tasks of a *running* run would need the acknowledgement in the same
-  transaction as the writes, and is left out. `clear_tasks` and
-  `mark_tasks` work on finished runs.
+- **Commands.** `Cancel` fails started tasks and skips the rest, as
+  Airflow's "mark run failed" does; `CancelTasks` fails the named tasks
+  without retries. `Clear` and `Mark` (added later) put tasks of an active
+  run back to `pending` or in a finished state, stopping a running
+  attempt first; the driver sets the state directly (not a transition of
+  the state machine) and takes back what the old state told downstream
+  tasks. The driver applies, commits, then acknowledges (at least once):
+  cancelling and marking twice change nothing, clearing twice may run a
+  task once more, which at-least-once tasks allow. Before finishing a run
+  the driver looks for commands once more, and one pushed between that
+  look and the run's end is applied to the finished run (`clear_tasks`,
+  `mark_tasks`) afterwards; later pushes are refused and the API applies
+  them itself.
 - **Run queries** filter by DAG, states and partition. There are no time
   filters yet; keyset pagination covers browsing.
 - **`max_active_runs`** also bounds scheduled ticks: a tick is skipped
@@ -697,9 +703,8 @@ and the UI commit after them. Differences from the proposal:
 - **Shared operations live in `sewers_core::ops`** (backfill, partition
   status, queuing manual runs), so the API can use them and still depend
   on core only. The API reaches them through `DynStore`.
-- **Clear and mark need a finished run** (409 otherwise). Clearing tasks of
-  a running run would need a `ClearTasks` command applied by the driver;
-  cancel is the only command so far.
+- **Clear and mark** apply at once to a finished run (200) and through a
+  command to an active one (202).
 - **No backfill records** (`GET /backfills/{id}`): a backfill answers with
   the runs it queued and what it skipped, and its runs carry its id in
   their trigger.

@@ -77,6 +77,7 @@ where
     refuses_to_clear_active_runs_or_unknown_tasks(fresh().await).await;
     marks_tasks_of_finished_runs(fresh().await).await;
     queues_commands_for_active_runs(fresh().await).await;
+    keeps_clear_and_mark_commands(fresh().await).await;
     acknowledging_commands_needs_the_lease(fresh().await).await;
     assets::run_all(&mut fresh).await;
     access::run_all(&mut fresh).await;
@@ -1379,6 +1380,32 @@ async fn marks_tasks_of_finished_runs(store: impl MetadataStore) {
         .await
         .unwrap_err();
     assert!(matches!(err, StoreError::RunActive(_)), "{err}");
+}
+
+async fn keeps_clear_and_mark_commands(store: impl MetadataStore) {
+    store.create_run("r1", &two_task_dag("d")).await.unwrap();
+    let clear = store
+        .push_command(
+            "r1",
+            RunCommand::Clear {
+                tasks: vec!["a".into(), "b".into()],
+            },
+            "api",
+        )
+        .await
+        .unwrap();
+    let mark = store
+        .push_command(
+            "r1",
+            RunCommand::Mark {
+                tasks: vec!["b".into()],
+                state: TaskState::Success,
+            },
+            "api",
+        )
+        .await
+        .unwrap();
+    assert_eq!(store.pending_commands("r1").await.unwrap(), [clear, mark]);
 }
 
 async fn queues_commands_for_active_runs(store: impl MetadataStore) {

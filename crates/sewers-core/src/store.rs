@@ -407,9 +407,11 @@ pub enum ChangeKind {
     },
 }
 
-/// An instruction for whichever scheduler drives a run. Applying one is
-/// idempotent, so a command is applied at least once: a scheduler that
-/// dies between applying and acknowledging it leaves it for the next.
+/// An instruction for whichever scheduler drives a run. A command is
+/// applied at least once: a scheduler that dies between applying and
+/// acknowledging it leaves it for the next. Cancelling and marking twice
+/// changes nothing; clearing twice may run the tasks once more, which
+/// tasks allow for anyway (they run at least once).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
@@ -419,6 +421,15 @@ pub enum RunCommand {
     Cancel,
     /// Stop these tasks the same way (without retries); the run goes on.
     CancelTasks { tasks: Vec<String> },
+    /// Start these tasks over: back to `pending` (a running attempt is
+    /// stopped first), to run again once their upstreams allow.
+    Clear { tasks: Vec<String> },
+    /// Set these tasks to the finished `state` (a running attempt is
+    /// stopped first); downstream tasks go on from there.
+    Mark {
+        tasks: Vec<String>,
+        state: TaskState,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

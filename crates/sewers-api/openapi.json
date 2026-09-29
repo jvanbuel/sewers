@@ -1820,7 +1820,7 @@
         "tags": [
           "runs"
         ],
-        "summary": "Set a task of a finished run (and optionally everything downstream of\nit) back to pending, so a scheduler runs them again.",
+        "summary": "Set a task of a run (and optionally everything downstream of it) back\nto pending, so it runs again. A running attempt is stopped first.",
         "operationId": "clear_task",
         "parameters": [
           {
@@ -1854,6 +1854,17 @@
         },
         "responses": {
           "200": {
+            "description": "Cleared (a finished run: it is queued again)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Run"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "The scheduler driving the run will clear it",
             "content": {
               "application/json": {
                 "schema": {
@@ -1870,16 +1881,6 @@
                 }
               }
             }
-          },
-          "409": {
-            "description": "The run hasn't finished",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
           }
         }
       }
@@ -1889,7 +1890,7 @@
         "tags": [
           "runs"
         ],
-        "summary": "Set a task of a finished run to a finished state (e.g. `success` after\nfixing its output by hand); the run's state follows.",
+        "summary": "Set a task of a run to a finished state (e.g. `success` after fixing its\noutput by hand, or `skipped` before it starts). A running attempt is\nstopped first; downstream tasks go on from there, and a finished run's\nstate follows.",
         "operationId": "mark_task",
         "parameters": [
           {
@@ -1923,6 +1924,17 @@
         },
         "responses": {
           "200": {
+            "description": "Marked (a finished run)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Run"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "The scheduler driving the run will mark it",
             "content": {
               "application/json": {
                 "schema": {
@@ -1942,16 +1954,6 @@
             }
           },
           "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "The run hasn't finished",
             "content": {
               "application/json": {
                 "schema": {

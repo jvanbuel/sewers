@@ -84,6 +84,25 @@ test("cancels a running run", async ({ page }) => {
   );
 });
 
+test("marks a task of a running run done, and the run finishes", async ({
+  page,
+}) => {
+  await logIn(page);
+  const runId = await trigger(page, "slow");
+  await page.goto(`/runs/${encodeURIComponent(runId)}`);
+  await expect(page.getByRole("row", { name: /^wait/ })).toContainText(
+    "running",
+    { timeout: 15_000 },
+  );
+  await page.getByRole("button", { name: "wait", exact: true }).click();
+  await confirm(page, "Mark success");
+  await expect(page.getByRole("status").first()).toContainText("scheduler");
+  // The minute-long attempt is stopped; the run succeeds.
+  await expect(page.locator(".run-state")).toHaveText("success", {
+    timeout: 15_000,
+  });
+});
+
 test("pauses and unpauses a DAG", async ({ page }) => {
   await logIn(page);
   await page.goto("/dags/demo");

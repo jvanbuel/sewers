@@ -50,21 +50,25 @@ Done afterwards:
   so recreating the account doesn't revive it (`tests/sessions.rs`, the
   conformance suite's `keeps_one_session_secret`).
 
+- **GitHub logins**: people are named by their account's numeric id by
+  default (`a_login_taken_over_by_another_account_gets_nothing`).
+- **Backfills** are recorded before their runs are created
+  (`a_backfill_that_fails_part_way_is_on_record`).
+- **Process runner**: SIGTERM, then SIGKILL after the task's
+  `kill_grace` (default 10s), on timeout and cancellation; marked
+  processes are signalled through pidfds, and the `/proc` sweep runs on
+  the blocking pool (`a_timed_out_task_may_clean_up_before_it_is_killed`
+  and neighbours).
+- **Postgres lock order**: DAG registrations and purges are serialised
+  per DAG (an advisory lock); a commit locks every pool it may change in
+  one ordered pass; breaker times come from the database's clock
+  (`racing_pushes_and_purges_of_a_dag_dont_deadlock`, which deadlocked
+  before).
+
 ## Open (proposed, not done)
 
 Design choices or larger changes, left for a decision:
 
-- **GitHub logins** can be renamed and re-registered: keying people on
-  GitHub's numeric id would stop a new owner of a login inheriting rules.
-- **Postgres lock order**: pool rows (with breakers), and DAG and asset
-  rows, can be locked in different orders by concurrent transactions:
-  rare deadlocks (retried by the caller as errors). Breaker times use each
-  scheduler's clock rather than the database's.
-- **Process runner**: the `/proc` sweep runs on async threads (also in
-  `Drop`), signals by PID (a reused PID could be hit), and kills without
-  a grace period (SIGTERM first would let tasks clean up).
-- **Backfills** are recorded after their runs (a crash leaves runs
-  without a record).
 - **Plugins**: logs are read without a size limit; one failing cluster in
   a `status` call fails the whole call for every cluster; `prepare` runs
   plugins synchronously on async threads.

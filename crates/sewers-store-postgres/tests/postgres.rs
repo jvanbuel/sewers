@@ -493,3 +493,52 @@ async fn readers_never_skip_changes_committed_late() {
     assert_eq!(after, ["slow", "fast"]);
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn racing_pushes_and_purges_of_a_dag_dont_deadlock() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let schema = db.schema().await;
+    let mut stores = Vec::new();
+    for _ in 0..6 {
+        stores.push(PgStore::from_pool(db.pool(&schema).await).await.unwrap());
+    }
+    // Versions of one DAG swapping which assets it writes, pushed at once,
+    // while it is archived and purged: every call ends in an answer, not
+    // in a deadlock (which Postgres reports as an error).
+    let version = |i: usize| {
+        let outputs: &[&str] = if i.is_multiple_of(2) {
+            &["lake/x", "lake/y"]
+        } else {
+            &["lake/y", "lake/z"]
+        };
+        conformance::assets::dag_with_outputs("swap", false, outputs)
+    };
+    for round in 0..15 {
+        let mut calls = tokio::task::JoinSet::new();
+        for (i, store) in stores.iter().enumerate() {
+            let store = store.clone();
+            let dag = version(round + i);
+            calls.spawn(async move {
+                if i == 0 {
+                    let _ = store.set_dag_archived("swap", true).await;
+                    match store.purge_dag("swap").await {
+                        Ok(_) | Err(StoreError::NotArchived(_) | StoreError::UnknownDag(_)) => {
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    store.register_dag(&dag, "s").await.map(|_| ())
+                }
+            });
+        }
+        while let Some(done) = calls.join_next().await {
+            if let Err(e) = done.unwrap() {
+                panic!("round {round}: {e}");
+            }
+        }
+    }
+    db.cleanup().await;
+}

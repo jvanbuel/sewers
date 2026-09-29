@@ -264,12 +264,58 @@ async fn release_probes(
     .fetch_all(&mut *tx)
     .await
     .map_err(backend)?;
-    let now = Utc::now();
+    let now = db_now(tx).await?;
     for (pool, task) in probing {
         if tasks.is_none_or(|t| t.contains(&task.as_str())) {
             update_breaker(tx, &pool, |_, b| b.on_release(run_id, &task, now)).await?;
         }
     }
+    Ok(())
+}
+
+/// The database's clock, for breaker times: schedulers' clocks may
+/// disagree, and one breaker is shared by all of them.
+async fn db_now(tx: &mut sqlx::PgConnection) -> Result<chrono::DateTime<Utc>, StoreError> {
+    sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(backend)
+}
+
+/// Locks, in name order (as claims do), every pool a commit of `writes`
+/// to `run_id` may change: those its tasks hold slots or places in line
+/// of, and those one of the run's tasks is probing. Taking them in one
+/// ordered pass, before any is changed, keeps commits and claims from
+/// deadlocking.
+async fn lock_pools_of(
+    tx: &mut sqlx::PgConnection,
+    run_id: &str,
+    writes: &[(TaskState, TaskInstance)],
+) -> Result<(), StoreError> {
+    let tasks: Vec<&str> = writes.iter().map(|(_, ti)| ti.task_id.as_str()).collect();
+    sqlx::query(
+        "SELECT name FROM pools
+         WHERE name IN (SELECT pool FROM pool_slots WHERE run_id = $1 AND task_id = ANY($2)
+                        UNION SELECT pool FROM pool_waiters WHERE run_id = $1 AND task_id = ANY($2))
+            OR breaker_state->'state'->>'probe_run' = $1
+         ORDER BY name FOR UPDATE",
+    )
+    .bind(run_id)
+    .bind(&tasks)
+    .execute(&mut *tx)
+    .await
+    .map_err(backend)?;
+    Ok(())
+}
+
+/// Serialises writes to DAG `name`'s registration (its row and its
+/// assets) for the rest of the transaction, whether or not it exists yet.
+async fn lock_dag(tx: &mut sqlx::PgConnection, name: &str) -> Result<(), StoreError> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('sewers-dag:' || $1))")
+        .bind(name)
+        .execute(&mut *tx)
+        .await
+        .map_err(backend)?;
     Ok(())
 }
 
@@ -351,7 +397,7 @@ async fn attempts_ended(
     .fetch_all(&mut *tx)
     .await
     .map_err(backend)?;
-    let now = Utc::now();
+    let now = db_now(tx).await?;
     let mut changed = Vec::new();
     for (task, pool) in held {
         let Some((_, ti)) = writes.iter().find(|(_, ti)| ti.task_id == task) else {
@@ -890,6 +936,7 @@ impl MetadataStore for PgStore {
                 try_number: ti.try_number,
             })
             .collect();
+        lock_pools_of(&mut tx, run_id, &writes).await?;
         changes.extend(attempts_ended(&mut tx, run_id, &dag, &writes).await?);
         changes.extend(release_tasks(&mut tx, run_id, &writes).await?);
         if !materialized.is_empty() {
@@ -1407,6 +1454,7 @@ impl MetadataStore for PgStore {
         let max_active_runs =
             i32::try_from(dag.max_active_runs).map_err(|e| StoreError::Corrupt(e.to_string()))?;
         let mut tx = self.pool.begin().await.map_err(backend)?;
+        lock_dag(&mut tx, &dag.name).await?;
         // Claim the outputs: release the ones the previous definition had,
         // insert (or update) the new ones, waiting on a concurrent claim of
         // the same asset, then look for any held by another DAG or
@@ -1885,7 +1933,7 @@ impl MetadataStore for PgStore {
             grants.insert(r.task_id.clone(), SlotGrant::Waiting);
             asked.insert(r.pool.clone());
         }
-        let now = Utc::now();
+        let now = db_now(&mut tx).await?;
         let mut changes = Vec::new();
         for pool in asked {
             // The breaker (the pool row is locked): time may have ended
@@ -2263,6 +2311,7 @@ impl MetadataStore for PgStore {
 
     async fn purge_dag(&self, name: &str) -> Result<PurgeReport, StoreError> {
         let mut tx = self.pool.begin().await.map_err(backend)?;
+        lock_dag(&mut tx, name).await?;
         let archived: Option<bool> =
             sqlx::query_scalar("SELECT archived FROM dags WHERE name = $1 FOR UPDATE")
                 .bind(name)

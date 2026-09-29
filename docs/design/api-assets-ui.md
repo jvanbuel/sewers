@@ -432,7 +432,8 @@ Everything lives under `/api/v1`. Errors are RFC 9457
   listening on loopback. Tokens are compared in constant time.
 - API clients send `Authorization: Bearer <token>`.
 - The UI posts the token once to `/auth/session` and receives a session
-  cookie: HMAC-signed with a key derived from the token, carrying an
+  cookie: HMAC-signed with a key derived from a random secret the store
+  keeps (`session_secret`, made by the first process) and the token, carrying an
   expiry, `HttpOnly`, `SameSite=Strict`, and `Secure` unless `--insecure-cookies`.
   Rotating the token invalidates every session. A cookie is also what makes
   SSE work, because the browser's `EventSource` can't send headers.

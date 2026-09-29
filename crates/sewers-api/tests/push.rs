@@ -558,3 +558,63 @@ async fn a_version_shows_what_it_changed() {
         assert_eq!(get(path.clone()).await.0, StatusCode::NOT_FOUND, "{path}");
     }
 }
+
+#[tokio::test]
+async fn pushing_a_dag_that_writes_an_asset_needs_rights_on_the_asset() {
+    let api = Api::new().await;
+    let writes = |asset: &str| json!({ "name": "team_x", "tasks": [{ "id": "t", "outputs": [asset], "run": { "type": "empty" } }] });
+    // Carol may push `team_*`, but the DAG would write finance's asset,
+    // and trigger whatever waits on it.
+    let (status, body) = api.push("carol", "team_x", writes("finance/revenue")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(
+        body["detail"].as_str().unwrap().contains("finance/revenue"),
+        "{body}"
+    );
+    assert!(api.store.get_dag("team_x").await.unwrap().is_none());
+    // Given the right to write her team's assets, she may.
+    api.store
+        .add_policy_rule(&PolicyRule {
+            ptype: "p".into(),
+            values: vec![
+                "carol".into(),
+                "asset/lake/team_x/*".into(),
+                "materialize".into(),
+            ],
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let (status, body) = api.push("carol", "team_x", writes("lake/team_x/out")).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    // Going back to a version is a push too.
+    let (status, _) = api
+        .push("carol", "team_x", writes("lake/team_x/other"))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    api.store
+        .remove_policy_rule(&PolicyRule {
+            ptype: "p".into(),
+            values: vec![
+                "carol".into(),
+                "asset/lake/team_x/*".into(),
+                "materialize".into(),
+            ],
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let first = api.versions("team_x").await.last().unwrap()["dag_hash"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (status, _) = api
+        .call(
+            "carol",
+            Method::POST,
+            &format!("/api/v1/dags/team_x/versions/{first}/activate"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}

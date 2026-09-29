@@ -108,6 +108,7 @@ pub(crate) trait DynStore: Send + Sync + 'static {
         until: chrono::DateTime<chrono::Utc>,
     ) -> StoreFuture<'a, ()>;
     fn session_revocations(&self) -> StoreFuture<'_, Vec<sewers_core::SessionRevocation>>;
+    fn session_secret(&self, fresh: [u8; 32]) -> StoreFuture<'_, [u8; 32]>;
     fn set_pool<'a>(&'a self, pool: &'a Pool) -> StoreFuture<'a, ()>;
     fn delete_pool<'a>(&'a self, name: &'a str) -> StoreFuture<'a, bool>;
     fn pools(&self) -> StoreFuture<'_, Vec<PoolStatus>>;
@@ -274,6 +275,9 @@ impl<S: MetadataStore> DynStore for S {
     }
     fn session_revocations(&self) -> StoreFuture<'_, Vec<sewers_core::SessionRevocation>> {
         Box::pin(MetadataStore::session_revocations(self))
+    }
+    fn session_secret(&self, fresh: [u8; 32]) -> StoreFuture<'_, [u8; 32]> {
+        Box::pin(MetadataStore::session_secret(self, fresh))
     }
     fn remove_policy_rule<'a>(&'a self, rule: &'a PolicyRule) -> StoreFuture<'a, bool> {
         Box::pin(MetadataStore::remove_policy_rule(self, rule))

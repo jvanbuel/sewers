@@ -244,6 +244,11 @@ pub fn router(store: impl MetadataStore, config: ApiConfig) -> Router {
         auth::authenticate,
     ));
     let (routes, spec) = public.merge(protected).split_for_parts();
+    // Every route may sign or check a session: the key first.
+    let routes = routes.layer(axum::middleware::from_fn_with_state(
+        state.auth.clone(),
+        auth::with_session_key,
+    ));
     let spec_json = openapi_json();
     routes
         .route(

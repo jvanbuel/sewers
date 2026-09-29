@@ -259,6 +259,9 @@ impl MetadataStore for Stealable {
     ) -> Result<(), StoreError> {
         self.inner.revoke_sessions(key, at, until).await
     }
+    async fn session_secret(&self, fresh: [u8; 32]) -> Result<[u8; 32], StoreError> {
+        self.inner.session_secret(fresh).await
+    }
     async fn session_revocations(&self) -> Result<Vec<sewers_core::SessionRevocation>, StoreError> {
         self.inner.session_revocations().await
     }

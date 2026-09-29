@@ -88,7 +88,10 @@ names where the provider can end it (`<provider> sid <sid>` and
 sign-in, so a change at the provider applies at the next sign-in; to
 keep the cookie small, only groups some policy rule names are kept, so a
 rule for a new group also applies from the next sign-in. Rotating the
-root token ends every session.
+root token ends every session: cookies are signed with a key from a
+random secret kept in the store (`session_secret`; the same for every
+API process) and the root token, so, unlike a key from the token alone,
+a signed cookie can't be used to guess the token offline.
 
 ## Signing out
 

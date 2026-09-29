@@ -39,18 +39,21 @@ test that failed first.
 | Notifier | Webhook errors logged the target URL (Slack URLs hold a secret); redirects re-sent secret headers; a change-feed read error spun | `redirects_are_not_followed` |
 | CLI | `serve --listen` on a taken port kept scheduling without its API, reporting it only at shutdown | `serve_stops_if_the_api_cannot_listen` |
 
+Done afterwards:
+
+- **Asset ownership on push**: pushing a DAG now also needs
+  `materialize` on each asset it writes
+  (`pushing_a_dag_that_writes_an_asset_needs_rights_on_the_asset`).
+- **Session keys**: sessions are signed with a key from a random secret
+  the store keeps and the root token, so a cookie can't be used to guess
+  the token offline; a service account's session names its token's hash,
+  so recreating the account doesn't revive it (`tests/sessions.rs`, the
+  conformance suite's `keeps_one_session_secret`).
+
 ## Open (proposed, not done)
 
 Design choices or larger changes, left for a decision:
 
-- **Asset ownership on push**: pushing a DAG needs `push` on the DAG
-  only; it can declare outputs (assets) its pusher has no rights on.
-  Requiring `materialize` on each output would close this.
-- **Session keys**: sessions are signed with a key derived from the root
-  token by one SHA-256; a random session secret (or HKDF and a minimum
-  token length) would keep a weak root token from being guessed offline
-  from a signed cookie. Recreating a deleted service account also revives
-  its old sessions (the session could name the token's hash).
 - **GitHub logins** can be renamed and re-registered: keying people on
   GitHub's numeric id would stop a new owner of a login inheriting rules.
 - **Postgres lock order**: pool rows (with breakers), and DAG and asset

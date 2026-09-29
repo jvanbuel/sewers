@@ -2189,6 +2189,23 @@ impl MetadataStore for PgStore {
         .map_err(backend)?;
         Ok(())
     }
+    async fn session_secret(&self, fresh: [u8; 32]) -> Result<[u8; 32], StoreError> {
+        // The first process's candidate wins; everyone reads what won.
+        sqlx::query(
+            "INSERT INTO secrets (name, value) VALUES ('session', $1) ON CONFLICT (name) DO NOTHING",
+        )
+        .bind(fresh.as_slice())
+        .execute(&self.pool)
+        .await
+        .map_err(backend)?;
+        let stored: Vec<u8> =
+            sqlx::query_scalar("SELECT value FROM secrets WHERE name = 'session'")
+                .fetch_one(&self.pool)
+                .await
+                .map_err(backend)?;
+        <[u8; 32]>::try_from(stored.as_slice())
+            .map_err(|_| StoreError::Corrupt("session secret".into()))
+    }
     async fn session_revocations(&self) -> Result<Vec<sewers_core::SessionRevocation>, StoreError> {
         sqlx::query(
             "SELECT key, at, until FROM session_revocations WHERE until > now()

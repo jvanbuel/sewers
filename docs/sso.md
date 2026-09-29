@@ -36,8 +36,8 @@ accounts. See `docs/design/sso.md` for how it works.
 
 3. Start the API with it: `sewers serve --listen … --sso sso.yaml` (or
    `sewers api --sso …`, or `SEWERS_SSO=sso.yaml`). It needs
-   `SEWERS_API_TOKEN` (sessions are signed with it; rotating it signs
-   everyone out), and HTTPS in production (session cookies are `Secure`).
+   `SEWERS_API_TOKEN` (sessions are signed with it and a random secret
+   kept in the store; rotating it signs everyone out), and HTTPS in production (session cookies are `Secure`).
    Mistakes in the file stop sewers at start.
 
 The sign-in page then offers a button per provider, next to the token

@@ -19,6 +19,7 @@ where
     deleting_a_user_removes_their_rules(fresh().await).await;
     adds_and_removes_policy_rules(fresh().await).await;
     keeps_session_revocations_until_they_expire(fresh().await).await;
+    keeps_one_session_secret(fresh().await).await;
 }
 
 fn user(name: &str, token: &str) -> User {
@@ -182,4 +183,11 @@ async fn keeps_session_revocations_until_they_expire(store: impl MetadataStore) 
         store.session_revocations().await.unwrap()[1],
         revoked("kc sub alice", now + hour, now + hour * 2)
     );
+}
+
+async fn keeps_one_session_secret(store: impl MetadataStore) {
+    // The first caller's candidate becomes the secret; later ones get it.
+    let first = store.session_secret([1; 32]).await.unwrap();
+    assert_eq!(first, [1; 32]);
+    assert_eq!(store.session_secret([2; 32]).await.unwrap(), [1; 32]);
 }

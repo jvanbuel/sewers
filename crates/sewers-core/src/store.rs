@@ -1546,6 +1546,14 @@ pub trait MetadataStore: Clone + Send + Sync + 'static {
         until: DateTime<Utc>,
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
+    /// The secret API processes sign sessions with: `fresh` (random, from
+    /// the caller) the first time, the stored one ever after, so every
+    /// process sharing the store agrees on it.
+    fn session_secret(
+        &self,
+        fresh: [u8; 32],
+    ) -> impl Future<Output = Result<[u8; 32], StoreError>> + Send;
+
     /// The revocations not yet past their `until`, by key.
     fn session_revocations(
         &self,

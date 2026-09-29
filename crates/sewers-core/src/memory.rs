@@ -34,6 +34,8 @@ struct Inner {
     registry: BTreeMap<String, DagRecord>,
     /// Notification key -> when it was claimed.
     notification_claims: BTreeMap<String, chrono::DateTime<Utc>>,
+    /// What sessions are signed with (see `session_secret`).
+    session_secret: Option<[u8; 32]>,
     /// Session key -> (revoked at, kept until).
     session_revocations: BTreeMap<String, (chrono::DateTime<Utc>, chrono::DateTime<Utc>)>,
     /// Per DAG, its definitions, oldest first.
@@ -829,6 +831,9 @@ impl MetadataStore for MemoryStore {
             .or_insert((at, until));
         *entry = (entry.0.max(at), entry.1.max(until));
         Ok(())
+    }
+    async fn session_secret(&self, fresh: [u8; 32]) -> Result<[u8; 32], StoreError> {
+        Ok(*self.lock().session_secret.get_or_insert(fresh))
     }
     async fn session_revocations(
         &self,

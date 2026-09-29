@@ -175,6 +175,11 @@ Tests:
   quay.io is blocked here; CI runs it); the CLI's `--sso` in
   `single_sign_on_is_set_up_from_a_file`; the UI's `Login` and
   `e2e/sso.spec.ts` with a fake provider in Node (`e2e/fake-idp.mjs`).
+- Sessions (signed with the store's `session_secret` and the root token;
+  service accounts' bound to their token): `crates/sewers-api/tests/sessions.rs`,
+  the conformance suite's `keeps_one_session_secret`. Pushing a DAG needs
+  `materialize` on its outputs: the API's
+  `pushing_a_dag_that_writes_an_asset_needs_rights_on_the_asset`.
 - Purging archived DAGs: the conformance suite's `purges_archived_dags`,
   the API's `purging_deletes_an_archived_dags_history`, the CLI's
   `archive_takes_a_dag_out_of_service` (`sewers purge --yes`), and the

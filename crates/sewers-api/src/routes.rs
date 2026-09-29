@@ -85,6 +85,20 @@ impl AppState {
         principal: &Principal,
         spec: &sewers_core::DagSpec,
     ) -> ApiResult<(StatusCode, bool)> {
+        // A DAG that writes an asset triggers whatever waits on it: pushing
+        // one takes the right to write (materialize) each of its outputs.
+        for asset in sewers_core::dag_outputs(spec) {
+            if !self.auth.allows(
+                principal,
+                Action::Materialize,
+                &Resource::Asset(asset.to_owned()),
+            ) {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    format!("not allowed to write asset `{asset}` (needs `materialize` on it)"),
+                ));
+            }
+        }
         let before = self.store.get_dag(&spec.name).await?;
         let after = self.store.register_dag(spec, principal.name()).await?;
         let status = match before {
@@ -293,7 +307,7 @@ pub(crate) async fn login(
     };
     let value = state
         .auth
-        .session_value(&principal, Utc::now() + SESSION_TTL);
+        .session_for_token(&principal, &login.token, Utc::now() + SESSION_TTL);
     let cookie = state.auth.set_cookie(&value, SESSION_TTL.num_seconds());
     Ok((StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response())
 }

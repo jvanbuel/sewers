@@ -459,7 +459,8 @@ new versions: it checks every file first (running DAG programs, as
 the current version changes nothing.
 
 - **Where to.** Without `--api`, straight into `--db`. With `--api URL
-  --token T` (a user's token with the `push` permission), through the
+  --token T` (a user's token with the `push` permission, and
+  `materialize` on the assets the DAG writes), through the
   REST API, e.g. from CI, which needs neither database access nor, for DAG
   programs, Python or Node on the schedulers' hosts.
 - **Paths.** Relative paths in a DAG (`module:`, `cwd:`) are resolved by
@@ -596,8 +597,11 @@ SEWERS_API_TOKEN=… sewers --db postgres://… api --listen 0.0.0.0:8080
 A standalone `sewers api` needs PostgreSQL: a redb file can only be
 opened by one process. Callers send `Authorization: Bearer <token>`;
 browsers exchange the token once at `POST /api/v1/auth/session` for an
-HttpOnly session cookie (signed, 12 hours, invalidated when the token
-changes). `--no-auth` is only accepted on loopback addresses. Behind a
+HttpOnly session cookie (12 hours; signed with a key from a random
+secret kept in the metadata store and the root token, so every API
+process accepts it, rotating the root token ends every session, and a
+cookie says nothing about the token; a service account's session ends
+when its token changes). `--no-auth` is only accepted on loopback addresses. Behind a
 proxy that serves plain HTTP to users, pass `--insecure-cookies`.
 
 ### Users and access
@@ -626,7 +630,10 @@ sewers user remove alice                   # her token and sessions stop working
 Three roles are built in: `viewer` reads everything; `operator` also
 triggers, pauses, backfills, cancels, clears, marks and reports
 materializations; `admin` may do anything, including pushing DAGs. Grant
-`push` to let others deploy DAGs (`sewers policy add p ci 'dag/*' push`). Define your own with policy
+`push` to let others deploy DAGs (`sewers policy add p ci 'dag/*' push`);
+a DAG that writes assets (`outputs`) also needs `materialize` on each of
+them, as its runs trigger whatever waits on them (operators have it on
+everything; `sewers policy add p ci 'asset/lake/*' materialize`). Define your own with policy
 rules ([Casbin](https://casbin.org) RBAC): `p` rules say a user or role
 may do an action to an object, `g` rules grant roles.
 

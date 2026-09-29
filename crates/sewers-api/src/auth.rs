@@ -116,8 +116,12 @@ const RULES_TTL: Duration = Duration::from_secs(1);
 
 pub(crate) struct AuthState {
     pub auth: Auth,
-    /// HMAC key for session cookies, derived from the root token.
-    session_key: [u8; 32],
+    /// HMAC key for session cookies: from the store's secret (so every
+    /// process sharing it agrees, and a cookie says nothing about the root
+    /// token) and the root token (so rotating it ends every session).
+    /// Loaded before the first request is handled
+    /// ([`AuthState::ensure_session_key`]).
+    session_key: std::sync::OnceLock<[u8; 32]>,
     pub secure_cookies: bool,
     store: Arc<dyn DynStore>,
     rbac: Rbac,
@@ -126,7 +130,13 @@ pub(crate) struct AuthState {
     /// Sessions providers ended: key -> sessions started until then are void.
     revocations:
         std::sync::RwLock<std::collections::HashMap<String, chrono::DateTime<chrono::Utc>>>,
+    /// Service accounts' token hashes, by name: a session opened with a
+    /// token only lasts while the account has that token.
+    user_tokens: std::sync::RwLock<std::collections::HashMap<String, String>>,
 }
+
+/// How much of a token's hash a service account's session names.
+const TOKEN_PREFIX: usize = 16;
 
 /// What a person's session says about where it came from.
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -141,28 +151,51 @@ pub(crate) struct Origin {
     /// When it ends (Unix seconds); `None` for a token, which doesn't.
     #[serde(skip)]
     pub expires: Option<i64>,
+    /// For a service account's session, the start of its token's hash.
+    #[serde(skip)]
+    pub token: Option<String>,
 }
 
 impl AuthState {
     pub fn new(auth: Auth, store: Arc<dyn DynStore>, secure_cookies: bool) -> Self {
-        let token = match &auth {
-            Auth::Token(t) => t.as_str(),
-            Auth::Disabled => "",
-        };
-        let session_key = Sha256::new()
-            .chain_update(b"sewers-session-v2\0")
-            .chain_update(token.as_bytes())
-            .finalize()
-            .into();
         Self {
             auth,
-            session_key,
+            session_key: std::sync::OnceLock::new(),
             secure_cookies,
             store,
             rbac: Rbac::new(),
             loaded: tokio::sync::Mutex::new(None),
             revocations: std::sync::RwLock::default(),
+            user_tokens: std::sync::RwLock::default(),
         }
+    }
+
+    /// Loads the session key (once): see [`AuthState::session_key`].
+    pub async fn ensure_session_key(&self) -> ApiResult<()> {
+        if self.session_key.get().is_some() {
+            return Ok(());
+        }
+        let mut fresh = [0u8; 32];
+        getrandom::fill(&mut fresh).map_err(|e| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("no random source: {e}"),
+            )
+        })?;
+        let secret = self.store.session_secret(fresh).await?;
+        let root = match &self.auth {
+            Auth::Token(t) => t.as_str(),
+            Auth::Disabled => "",
+        };
+        let key = Sha256::new()
+            .chain_update(b"sewers-session-v3\0")
+            .chain_update(secret)
+            .chain_update(root.as_bytes())
+            .finalize()
+            .into();
+        // Racing loads find the same secret, so the same key.
+        let _ = self.session_key.set(key);
+        Ok(())
     }
 
     /// Reloads users and rules from the store if they are older than
@@ -173,12 +206,11 @@ impl AuthState {
             return Ok(());
         }
         let rules = self.store.policy_rules().await?;
-        let users = self
-            .store
-            .list_users()
-            .await?
+        let accounts = self.store.list_users().await?;
+        let users = accounts.iter().map(|u| u.name.clone()).collect();
+        let tokens = accounts
             .into_iter()
-            .map(|u| u.name)
+            .map(|u| (u.name, u.token_hash))
             .collect();
         let revocations = self
             .store
@@ -194,6 +226,7 @@ impl AuthState {
             )
         })?;
         *self.revocations.write().expect("not poisoned") = revocations;
+        *self.user_tokens.write().expect("not poisoned") = tokens;
         *loaded = Some(Instant::now());
         Ok(())
     }
@@ -248,7 +281,11 @@ impl AuthState {
     }
 
     fn mac(&self, subject: &str, expiry: &str) -> Hmac<Sha256> {
-        <Hmac<Sha256> as KeyInit>::new_from_slice(&self.session_key)
+        let key = self
+            .session_key
+            .get()
+            .expect("the session key is loaded before any request is handled");
+        <Hmac<Sha256> as KeyInit>::new_from_slice(key)
             .expect("any key length")
             .chain_update(subject.as_bytes())
             .chain_update(b"\0")
@@ -285,12 +322,44 @@ impl AuthState {
 
     /// A signed session for `principal` valid until `expires`:
     /// `<subject>.<expiry>.<signature>`, the subject base64url-encoded.
+    #[cfg(test)]
     pub fn session_value(
         &self,
         principal: &Principal,
         expires: chrono::DateTime<chrono::Utc>,
     ) -> String {
         self.person_session_value(principal, &Origin::default(), expires)
+    }
+
+    /// [`Self::session_value`] for a session opened with `token`: a service
+    /// account's lasts only while the account has that token.
+    pub fn session_for_token(
+        &self,
+        principal: &Principal,
+        token: &str,
+        expires: chrono::DateTime<chrono::Utc>,
+    ) -> String {
+        let origin = Origin {
+            token: Some(sewers_core::token_hash(token)[..TOKEN_PREFIX].to_owned()),
+            ..Origin::default()
+        };
+        self.person_session_value(principal, &origin, expires)
+    }
+
+    /// Whether service account `name` still exists, and (for a session
+    /// opened with a token) still has that token.
+    fn user_holds(&self, name: &str, origin: &Origin) -> bool {
+        if !self.rbac.has_user(name) {
+            return false;
+        }
+        let Some(prefix) = &origin.token else {
+            return true;
+        };
+        self.user_tokens
+            .read()
+            .expect("not poisoned")
+            .get(name)
+            .is_some_and(|hash| hash.starts_with(prefix.as_str()))
     }
 
     /// [`Self::session_value`], for a person with where it came from.
@@ -301,7 +370,18 @@ impl AuthState {
         expires: chrono::DateTime<chrono::Utc>,
     ) -> String {
         let subject = match principal {
-            Principal::User(name) => format!("user:{name}"),
+            // Names can't hold a `#`.
+            Principal::User(name) => {
+                let token = origin.token.clone().unwrap_or_else(|| {
+                    self.user_tokens
+                        .read()
+                        .expect("not poisoned")
+                        .get(name)
+                        .map(|h| h[..TOKEN_PREFIX.min(h.len())].to_owned())
+                        .unwrap_or_default()
+                });
+                format!("user:{name}#{token}")
+            }
             Principal::Person { name, groups } => {
                 let mut person = serde_json::json!({ "name": name, "groups": groups });
                 if !origin.revoke.is_empty() {
@@ -368,14 +448,19 @@ impl AuthState {
             };
             return Some((principal, p.origin));
         }
-        let principal = match subject.strip_prefix("user:") {
-            Some(name) => Principal::User(name.to_owned()),
-            None if subject == "admin" => Principal::Admin,
-            None => return None,
-        };
-        let origin = Origin {
+        let mut origin = Origin {
             expires: Some(expires),
             ..Origin::default()
+        };
+        let principal = match subject.strip_prefix("user:") {
+            // Sessions from before they named the token don't count.
+            Some(user) => {
+                let (name, token) = user.split_once('#')?;
+                origin.token = Some(token.to_owned());
+                Principal::User(name.to_owned())
+            }
+            None if subject == "admin" => Principal::Admin,
+            None => return None,
         };
         Some((principal, origin))
     }
@@ -401,7 +486,7 @@ impl AuthState {
             return false;
         }
         match principal {
-            Principal::User(name) => self.rbac.has_user(name),
+            Principal::User(name) => self.user_holds(name, origin),
             _ => true,
         }
     }
@@ -447,6 +532,16 @@ fn same_origin(headers: &HeaderMap) -> bool {
         .is_some_and(|host| host == origin_host)
 }
 
+/// Loads the session key before the request is handled.
+pub(crate) async fn with_session_key(
+    State(auth): State<SharedAuth>,
+    req: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    auth.ensure_session_key().await?;
+    Ok(next.run(req).await)
+}
+
 /// Establishes the [`Principal`] of every request that reaches it.
 pub(crate) async fn authenticate(
     State(auth): State<SharedAuth>,
@@ -490,8 +585,9 @@ pub(crate) async fn authenticate(
                 auth.refresh(false).await?;
             }
             if let Principal::User(name) = &principal {
-                // A deleted user's sessions end with them.
-                if !auth.rbac.has_user(name) {
+                // A deleted user's sessions end with them, and a session
+                // with the token it was opened with.
+                if !auth.user_holds(name, &session_origin) {
                     return Err(ApiError::unauthorized());
                 }
             }
@@ -509,7 +605,10 @@ mod tests {
 
     fn state() -> AuthState {
         let store: Arc<dyn DynStore> = Arc::new(sewers_core::MemoryStore::new());
-        AuthState::new(Auth::Token("root".into()), store, false)
+        let auth = AuthState::new(Auth::Token("root".into()), store, false);
+        // As `ensure_session_key` would, with some secret.
+        auth.session_key.set([7; 32]).unwrap();
+        auth
     }
 
     #[test]
@@ -537,12 +636,14 @@ mod tests {
             auth.session_principal(&auth.session_value(&person, past)),
             None
         );
-        // Another root token signs differently.
+        // Another key (another root token or secret: see
+        // `tests/sessions.rs`) signs differently.
         let other = AuthState::new(
             Auth::Token("other".into()),
             Arc::new(sewers_core::MemoryStore::new()),
             false,
         );
+        other.session_key.set([8; 32]).unwrap();
         assert_eq!(other.session_principal(&value), None);
     }
 }

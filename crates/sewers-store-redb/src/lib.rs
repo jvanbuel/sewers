@@ -53,6 +53,9 @@ fn from_micros(micros: i64) -> Result<chrono::DateTime<Utc>, StoreError> {
         .ok_or_else(|| StoreError::Backend(format!("bad timestamp {micros}").into()))
 }
 
+/// Secrets by name (`session`: what sessions are signed with).
+const SECRETS: TableDefinition<&str, &[u8]> = TableDefinition::new("secrets");
+
 /// Session key -> (revoked at, kept until), in microseconds.
 const SESSION_REVOCATIONS: TableDefinition<&str, (i64, i64)> =
     TableDefinition::new("session_revocations");
@@ -469,6 +472,7 @@ impl RedbStore {
         db!(txn.open_table(BREAKERS))?;
         db!(txn.open_table(NOTIFICATION_CLAIMS))?;
         db!(txn.open_table(SESSION_REVOCATIONS))?;
+        db!(txn.open_table(SECRETS))?;
         migrate_producers(&txn)?;
         migrate_versions(&txn)?;
         // Files written before the indexes existed: build them once.
@@ -779,6 +783,26 @@ impl MetadataStore for RedbStore {
             }
             db!(txn.commit())?;
             Ok(())
+        })
+        .await
+    }
+    async fn session_secret(&self, fresh: [u8; 32]) -> Result<[u8; 32], StoreError> {
+        self.blocking(move |db| {
+            let txn = db!(db.db.begin_write())?;
+            let secret = {
+                let mut table = db!(txn.open_table(SECRETS))?;
+                let stored = db!(table.get("session"))?.map(|v| v.value().to_vec());
+                match stored {
+                    Some(bytes) => <[u8; 32]>::try_from(bytes.as_slice())
+                        .map_err(|_| StoreError::Corrupt("session secret".into()))?,
+                    None => {
+                        db!(table.insert("session", fresh.as_slice()))?;
+                        fresh
+                    }
+                }
+            };
+            db!(txn.commit())?;
+            Ok(secret)
         })
         .await
     }

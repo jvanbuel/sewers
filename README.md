@@ -804,6 +804,7 @@ business. Two variables make that easy:
 | `SEWERS_LOGICAL_TIME` | The point in time the run is for (RFC 3339, UTC): its schedule tick, or its creation time for manual runs. Identical for every attempt, so a rerun processes the same data slice. |
 | `SEWERS_TRY_NUMBER` | Increases with every attempt of a task, whichever scheduler starts it. A scheduler that lost the run can no longer start attempts. |
 | `SEWERS_RUN_ID`, `SEWERS_TASK_ID` | Which run and task this attempt belongs to. |
+| `SEWERS_ATTEMPT_ID` | Names this attempt (`sewers-` and 16 hex digits); the same one a plugin names its Job or container after. |
 | `SEWERS_PARTITION`, `SEWERS_PARTITION_START`, `SEWERS_PARTITION_END` | For partitioned runs: the partition key, and for time partitions its window. |
 | `SEWERS_PARAM_<NAME>` | Each of the run's [params](#run-parameters), defaults filled in. |
 
@@ -819,8 +820,13 @@ So:
 
 ### No orphaned task processes
 
-On timeout or cancellation sewers kills the task's whole process group. If
-the scheduler itself is killed (`kill -9`, OOM), it can't; that is the job
+On timeout or cancellation sewers kills the task's whole process group,
+and on Linux also every process that left it (`setsid`, a daemon forking
+twice) but still carries the attempt's `SEWERS_ATTEMPT_ID` in its
+environment: sewers looks for them in `/proc`. Only processes that cleared
+their environment or run as another user escape that. A task that
+succeeds or fails on its own may leave processes running on purpose; they
+are left alone. If the scheduler itself is killed (`kill -9`, OOM), it can't; that is the job
 of whatever runs it, and every production process manager does it:
 
 - **systemd**: see [`deploy/sewers.service`](deploy/sewers.service). The
@@ -879,9 +885,10 @@ to `run()` for each attempt. A store implementation should pass
 - Deleting a DAG's history (archiving keeps it), and assets written by an
   archived DAG stay its own.
 - Single sign-on (OIDC): users authenticate with sewers-issued tokens.
-- Killing task processes that escape their process group (`setsid`) on a
-  *timeout*; on scheduler death the service's control group or container
-  covers them (see "No orphaned task processes").
+- Killing task processes that both leave their process group and clear
+  their environment (or change user), on a timeout or cancellation, or
+  any on macOS; on scheduler death the service's control group or
+  container covers them (see "No orphaned task processes").
 - Exactly-once task execution. Writes are fenced (see above), so a
   scheduler that lost a run can't change it any more, but an attempt that
   was already running when its scheduler died or stalled may overlap with

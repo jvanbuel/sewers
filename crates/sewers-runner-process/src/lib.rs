@@ -9,7 +9,9 @@
 //! ```
 //!
 //! Each task leads its own process group, so a timeout or cancellation kills
-//! everything it spawned, not just the direct child.
+//! everything it spawned, not just the direct child. On Linux it also kills
+//! the processes that left the group (`setsid`, daemons) but still carry
+//! the attempt's `SEWERS_ATTEMPT_ID` in their environment.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -119,7 +121,10 @@ async fn run_process(spec: &ProcessConfig, ctx: &TaskContext) -> TaskOutcome {
 
     // Kills the group if this future is dropped (timeout or cancellation)
     // before the child has been reaped.
-    let mut group = GroupKillGuard(child.id());
+    let mut group = GroupKillGuard {
+        pgid: child.id(),
+        marker: format!("SEWERS_ATTEMPT_ID={}", ctx.attempt_id()),
+    };
 
     let status = match ctx.timeout {
         Some(limit) => match tokio::time::timeout(limit, child.wait()).await {
@@ -136,7 +141,7 @@ async fn run_process(spec: &ProcessConfig, ctx: &TaskContext) -> TaskOutcome {
         None => child.wait().await,
     };
     // The leader is reaped: its pgid may be reused, and processes the task
-    // deliberately left running on success are not ours to kill.
+    // deliberately left running when it ended are not ours to kill.
     group.disarm();
 
     match status {
@@ -151,21 +156,75 @@ async fn run_process(spec: &ProcessConfig, ctx: &TaskContext) -> TaskOutcome {
     }
 }
 
-struct GroupKillGuard(Option<u32>);
+/// Kills an attempt's processes: its process group, and (on Linux) those
+/// that left it but carry `marker` (`SEWERS_ATTEMPT_ID=…`) in their
+/// environment.
+struct GroupKillGuard {
+    pgid: Option<u32>,
+    marker: String,
+}
 
 impl GroupKillGuard {
     fn kill(&mut self) {
+        let Some(pgid) = self.pgid.take() else {
+            return;
+        };
         #[cfg(unix)]
-        if let Some(pgid) = self.0.take().and_then(|p| libc::pid_t::try_from(p).ok()) {
+        if let Ok(pgid) = libc::pid_t::try_from(pgid) {
             // SAFETY: plain syscall; a negative pid targets the process group.
             unsafe {
                 libc::kill(-pgid, libc::SIGKILL);
             }
         }
+        #[cfg(target_os = "linux")]
+        kill_marked(self.marker.as_bytes());
+        #[cfg(not(target_os = "linux"))]
+        let _ = (pgid, &self.marker);
     }
 
     fn disarm(&mut self) {
-        self.0 = None;
+        self.pgid = None;
+    }
+}
+
+/// Kills every process whose environment has the entry `marker`, until a
+/// pass finds no new one (one may fork while we look). Processes that
+/// cleared their environment, or run as another user, are out of reach.
+#[cfg(target_os = "linux")]
+fn kill_marked(marker: &[u8]) {
+    let me = std::process::id();
+    let mut killed = std::collections::HashSet::new();
+    loop {
+        let Ok(procs) = std::fs::read_dir("/proc") else {
+            return;
+        };
+        let mut found = false;
+        for entry in procs.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<libc::pid_t>().ok())
+            else {
+                continue;
+            };
+            if pid as u32 == me || killed.contains(&pid) {
+                continue;
+            }
+            let Ok(environ) = std::fs::read(format!("/proc/{pid}/environ")) else {
+                continue;
+            };
+            if environ.split(|b| *b == 0).any(|e| e == marker) {
+                // SAFETY: plain syscall on a pid that just carried the marker.
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+                killed.insert(pid);
+                found = true;
+            }
+        }
+        if !found {
+            return;
+        }
     }
 }
 
@@ -239,7 +298,9 @@ mod tests {
 
     fn ctx(dir: &std::path::Path, timeout: Option<Duration>) -> TaskContext {
         TaskContext {
-            run_id: "run-1".into(),
+            // Unique per test, as attempts are: tests run side by side, and
+            // a timeout kills every process of its attempt.
+            run_id: dir.file_name().unwrap().to_string_lossy().into_owned(),
             task_id: "t".into(),
             try_number: 2,
             started_at: chrono::Utc::now(),
@@ -405,6 +466,67 @@ mod tests {
         task.abort();
         let _ = task.await;
         assert_dies(pid).await;
+    }
+
+    /// A shell whose background child leaves the process group (`setsid`,
+    /// as daemons do) and records its pid.
+    #[cfg(target_os = "linux")]
+    fn spawns_escapee(dir: &std::path::Path) -> ProcessConfig {
+        ProcessConfig {
+            command: vec![
+                "sh".into(),
+                "-c".into(),
+                "setsid sleep 30 >/dev/null 2>&1 & echo $! > escaped.pid; wait".into(),
+            ],
+            env: Default::default(),
+            cwd: Some(dir.to_owned()),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn timeout_kills_processes_that_left_the_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = spawns_escapee(dir.path());
+        let c = ctx(dir.path(), Some(Duration::from_millis(500)));
+        let task = tokio::spawn(async move { run_process(&spec, &c).await });
+        let pid = wait_for_pid_file(&dir.path().join("escaped.pid")).await;
+        wait_until_own_group(pid).await;
+        let out = task.await.unwrap();
+        assert!(matches!(out, TaskOutcome::Failed(ref f) if f.reason.contains("timed out")));
+        assert_dies(pid).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancellation_kills_processes_that_left_the_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = spawns_escapee(dir.path());
+        let c = ctx(dir.path(), None);
+        let task = tokio::spawn(async move { run_process(&spec, &c).await });
+        let pid = wait_for_pid_file(&dir.path().join("escaped.pid")).await;
+        wait_until_own_group(pid).await;
+        task.abort();
+        let _ = task.await;
+        assert_dies(pid).await;
+    }
+
+    /// Waits until `pid` leads its own session (it has run `setsid`).
+    #[cfg(target_os = "linux")]
+    async fn wait_until_own_group(pid: u32) {
+        for _ in 0..100 {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            // After the parenthesised name: state, ppid, pgrp, session.
+            let fields: Vec<&str> = stat
+                .rsplit_once(')')
+                .map(|(_, rest)| rest.split_whitespace().collect())
+                .unwrap_or_default();
+            if fields.get(3) == Some(&pid.to_string().as_str()) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("{pid} never left the task's session");
     }
 
     #[cfg(target_os = "linux")]

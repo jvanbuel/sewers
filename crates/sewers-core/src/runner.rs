@@ -70,7 +70,10 @@ impl TaskContext {
     /// so it can fence writes to external systems. Partitioned runs add
     /// `SEWERS_PARTITION`, and for time partitions `SEWERS_PARTITION_START`
     /// and `SEWERS_PARTITION_END` (the window `[start, end)`). Each of the
-    /// run's params is `SEWERS_PARAM_<NAME>`.
+    /// run's params is `SEWERS_PARAM_<NAME>`. `SEWERS_ATTEMPT_ID` (see
+    /// [`TaskContext::attempt_id`]) names the attempt; runners can find
+    /// the processes it started by it, even ones that left its process
+    /// group.
     pub fn env(&self) -> Vec<(String, String)> {
         let time = |t: &chrono::DateTime<chrono::Utc>| {
             t.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
@@ -80,6 +83,7 @@ impl TaskContext {
             ("SEWERS_TASK_ID", self.task_id.clone()),
             ("SEWERS_TRY_NUMBER", self.try_number.to_string()),
             ("SEWERS_LOGICAL_TIME", time(&self.logical_time)),
+            ("SEWERS_ATTEMPT_ID", self.attempt_id()),
         ];
         if let Some(p) = &self.partition {
             env.push(("SEWERS_PARTITION", p.key.clone()));
@@ -511,6 +515,8 @@ mod tests {
         assert_eq!(env["SEWERS_TASK_ID"], "t");
         assert_eq!(env["SEWERS_TRY_NUMBER"], "1");
         assert_eq!(env["SEWERS_LOGICAL_TIME"], "2026-09-24T12:00:00Z");
+        // Unique to the attempt, and inherited by whatever it starts.
+        assert_eq!(env["SEWERS_ATTEMPT_ID"], ctx().attempt_id());
         assert!(!env.contains_key("SEWERS_PARTITION"));
     }
 

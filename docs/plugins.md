@@ -91,7 +91,8 @@ Executes one attempt and exits when it has finished. Request:
     "started_at": "2026-09-26T03:00:04Z",
     "timeout_secs": 600,
     "env": {"SEWERS_RUN_ID": "…", "SEWERS_TASK_ID": "load", "SEWERS_TRY_NUMBER": "2",
-            "SEWERS_LOGICAL_TIME": "2026-09-26T03:00:00Z"}
+            "SEWERS_LOGICAL_TIME": "2026-09-26T03:00:00Z",
+            "SEWERS_ATTEMPT_ID": "sewers-9f86d081884c7d65"}
   }
 }
 ```

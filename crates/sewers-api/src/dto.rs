@@ -1026,14 +1026,36 @@ impl ChangeData {
     }
 }
 
+/// A provider people can sign in with.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct SsoProvider {
+    pub id: String,
+    /// For the sign-in button.
+    pub name: String,
+    /// Where to send the browser to sign in (append `?next=/path`).
+    pub login: String,
+}
+
+/// The single sign-on providers (none when it isn't set up).
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct SsoProviders {
+    pub providers: Vec<SsoProvider>,
+}
+
 /// Who the caller is.
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct Me {
-    /// The user; null for the root token (and when auth is off).
+    /// The service account, or the person (`<provider>:<username>`); null
+    /// for the root token (and when auth is off).
     pub user: Option<String>,
+    /// `root`, `service_account`, `person` or `anonymous` (auth off).
+    pub kind: String,
+    /// A person's groups at their provider, as policy subjects
+    /// (`group:<provider>/<group>`; only those some rule names).
+    pub groups: Vec<String>,
     /// Whether the caller may manage users and policies.
     pub admin: bool,
-    /// The user's roles, directly or through other roles.
+    /// The caller's roles, directly or through other roles or groups.
     pub roles: Vec<String>,
 }
 

@@ -100,6 +100,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/auth/sso": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The providers people can sign in with (none without single sign-on). */
+        get: operations["providers"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth/sso/{provider}/callback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Where the provider sends people back: sets their session. */
+        get: operations["callback"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth/sso/{provider}/login": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Starts signing in with `provider`: redirects to it. */
+        get: operations["login"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/backfills/{id}": {
         parameters: {
             query?: never;
@@ -1097,9 +1148,19 @@ export interface components {
         Me: {
             /** @description Whether the caller may manage users and policies. */
             admin: boolean;
-            /** @description The user's roles, directly or through other roles. */
+            /**
+             * @description A person's groups at their provider, as policy subjects
+             *     (`group:<provider>/<group>`; only those some rule names).
+             */
+            groups: string[];
+            /** @description `root`, `service_account`, `person` or `anonymous` (auth off). */
+            kind: string;
+            /** @description The caller's roles, directly or through other roles or groups. */
             roles: string[];
-            /** @description The user; null for the root token (and when auth is off). */
+            /**
+             * @description The service account, or the person (`<provider>:<username>`); null
+             *     for the root token (and when auth is off).
+             */
             user?: string | null;
         };
         /**
@@ -1268,6 +1329,18 @@ export interface components {
         };
         /** @enum {string} */
         RunState: "queued" | "running" | "success" | "failed";
+        /** @description A provider people can sign in with. */
+        SsoProvider: {
+            id: string;
+            /** @description Where to send the browser to sign in (append `?next=/path`). */
+            login: string;
+            /** @description For the sign-in button. */
+            name: string;
+        };
+        /** @description The single sign-on providers (none when it isn't set up). */
+        SsoProviders: {
+            providers: components["schemas"]["SsoProvider"][];
+        };
         TaskChange: {
             fields: components["schemas"]["FieldChange"][];
             task_id: string;
@@ -1569,6 +1642,92 @@ export interface operations {
                 content?: never;
             };
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    providers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SsoProviders"];
+                };
+            };
+        };
+    };
+    callback: {
+        parameters: {
+            query?: {
+                code?: string;
+                state?: string;
+                /** @description Set by the provider when it refused. */
+                error?: string;
+                error_description?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Provider id */
+                provider: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Signed in (the session cookie is set), or back to the UI with `sso_error` */
+            303: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    login: {
+        parameters: {
+            query?: {
+                /** @description Where to go once signed in: a path on this server (default `/`). */
+                next?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Provider id */
+                provider: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description To the provider */
+            303: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

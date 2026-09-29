@@ -602,7 +602,18 @@ proxy that serves plain HTTP to users, pass `--insecure-cookies`.
 ### Users and access
 
 `SEWERS_API_TOKEN` is the *root* token: whoever holds it may do anything,
-including managing users. Give everyone else their own token and roles:
+including managing users. People sign in through single sign-on
+(Keycloak, Okta, Entra ID, Google or GitHub; see [docs/sso.md](docs/sso.md)),
+their groups there granting them roles:
+
+```sh
+sewers serve --listen 0.0.0.0:8080 --sso sso.yaml
+sewers policy add g group:keycloak/data-eng operator
+```
+
+Programs (CI jobs, scripts, other services) use service accounts, each
+with its own token and roles (also how people sign in without single
+sign-on):
 
 ```sh
 sewers user add alice --role viewer        # prints alice's token, once
@@ -890,11 +901,12 @@ to `run()` for each attempt. A store implementation should pass
 
 ## Not yet implemented
 
-- Single sign-on (OIDC): users authenticate with sewers-issued tokens.
 - Killing task processes that both leave their process group and clear
   their environment (or change user), on a timeout or cancellation, or
   any on macOS; on scheduler death the service's control group or
   container covers them (see "No orphaned task processes").
+- Single sign-on: following Entra ID's group overage, Google Workspace
+  groups, and signing out at the provider (see docs/sso.md).
 - Exactly-once task execution. Writes are fenced (see above), so a
   scheduler that lost a run can't change it any more, but an attempt that
   was already running when its scheduler died or stalled may overlap with

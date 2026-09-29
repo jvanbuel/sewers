@@ -110,6 +110,8 @@ struct Snapshot {
     users: HashSet<String>,
     /// `g` rules: (member, role).
     groups: Vec<(String, String)>,
+    /// Every subject some rule names.
+    named: HashSet<String>,
 }
 
 async fn enforcer(rules: &[PolicyRule]) -> Result<Enforcer, casbin::Error> {
@@ -166,6 +168,13 @@ impl Rbac {
                 .filter(|r| r.ptype == "g")
                 .map(|r| (r.values[0].clone(), r.values[1].clone()))
                 .collect(),
+            named: rules
+                .iter()
+                .flat_map(|r| match r.ptype.as_str() {
+                    "g" => r.values.iter().take(2).cloned().collect::<Vec<_>>(),
+                    _ => r.values.first().cloned().into_iter().collect(),
+                })
+                .collect(),
         };
         *self.current.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(snapshot));
         Ok(())
@@ -190,6 +199,27 @@ impl Rbac {
                 tracing::error!("access check failed: {e}");
                 false
             })
+    }
+
+    /// Whether any of `subjects` may perform `action` on `resource`.
+    pub fn allows_any(&self, subjects: &[String], action: Action, resource: &Resource) -> bool {
+        subjects.iter().any(|s| self.allows(s, action, resource))
+    }
+
+    /// The roles any of `subjects` has, directly or through other roles.
+    pub fn roles_of(&self, subjects: &[String]) -> Vec<String> {
+        let mut roles: Vec<String> = Vec::new();
+        for role in subjects.iter().flat_map(|s| self.roles(s)) {
+            if !roles.contains(&role) {
+                roles.push(role);
+            }
+        }
+        roles
+    }
+
+    /// Whether some rule names `subject` (as a member or a rule's subject).
+    pub fn names(&self, subject: &str) -> bool {
+        self.snapshot().is_some_and(|s| s.named.contains(subject))
     }
 
     /// The roles `user` has, directly or through other roles.
@@ -306,6 +336,30 @@ mod tests {
         let mut roles = r.roles("bob");
         roles.sort();
         assert_eq!(roles, ["team-a", "team-a-lead"]);
+    }
+
+    #[tokio::test]
+    async fn a_person_may_do_what_any_of_their_subjects_may() {
+        let r = rbac(&[
+            rule("g", &["group:kc/data-eng", "operator"]),
+            rule("p", &["kc:alice", "dag/special", "pause"]),
+            rule("p", &["group:kc/viewers", "dag/etl", "read"]),
+        ])
+        .await;
+        let alice = ["kc:alice".to_owned(), "group:kc/data-eng".to_owned()];
+        assert!(r.allows_any(&alice, Action::Trigger, &dag("etl")));
+        assert!(r.allows_any(&alice, Action::Pause, &dag("special")));
+        assert!(!r.allows_any(&alice, Action::Push, &dag("etl")));
+        // Without the group, only their own rule.
+        assert!(!r.allows_any(&alice[..1], Action::Trigger, &dag("etl")));
+        assert!(r.allows_any(&alice[..1], Action::Pause, &dag("special")));
+        assert_eq!(r.roles_of(&alice), ["operator"]);
+        // Which subjects some rule names (the rest needn't be kept).
+        assert!(r.names("group:kc/data-eng"));
+        assert!(r.names("group:kc/viewers"));
+        assert!(!r.names("group:kc/other"));
+        // A person is no user: no user table entry needed, none implied.
+        assert!(!r.has_user("kc:alice"));
     }
 
     #[tokio::test]

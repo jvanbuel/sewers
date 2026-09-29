@@ -158,6 +158,17 @@ Tests:
   cue); the conformance suite's `keeps_clear_and_mark_commands`; the API's
   `clears_tasks_of_finished_runs` and `marks_tasks_of_finished_runs` (202
   for active runs); the UI's `TaskActions` (unit and e2e).
+- Single sign-on (`sewers_api::sso`; `docs/design/sso.md`): people and
+  their groups as policy subjects in `authz.rs` and `auth.rs` tests; the
+  OpenID Connect flow against a fake provider
+  (`crates/sewers-api/tests/support/fake_idp.rs`) in `tests/sso.rs`, GitHub
+  against a fake GitHub in `tests/sso_github.rs` (both need feature
+  `sso`, on in workspace builds); a real Keycloak in `tests/keycloak.rs`,
+  skipped unless `SEWERS_TEST_KEYCLOAK` is set (`scripts/keycloak-test.sh`
+  runs one in Docker; the image is on Docker Hub, `keycloak/keycloak`, as
+  quay.io is blocked here; CI runs it); the CLI's `--sso` in
+  `single_sign_on_is_set_up_from_a_file`; the UI's `Login` and
+  `e2e/sso.spec.ts` with a fake provider in Node (`e2e/fake-idp.mjs`).
 - Purging archived DAGs: the conformance suite's `purges_archived_dags`,
   the API's `purging_deletes_an_archived_dags_history`, the CLI's
   `archive_takes_a_dag_out_of_service` (`sewers purge --yes`), and the

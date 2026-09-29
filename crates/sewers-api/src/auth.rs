@@ -44,8 +44,13 @@ pub enum Principal {
     Anonymous,
     /// Holds the root API token: may do anything.
     Admin,
-    /// A user (see `sewers user add`), limited by the access policy.
+    /// A service account (see `sewers user add`), limited by the access
+    /// policy.
     User(String),
+    /// A person signed in through single sign-on: `name` is
+    /// `<provider>:<username>`, `groups` their groups as policy subjects
+    /// (`group:<provider>/<group>`). Limited by the access policy.
+    Person { name: String, groups: Vec<String> },
 }
 
 impl Principal {
@@ -54,7 +59,18 @@ impl Principal {
         match self {
             Principal::Anonymous => "anonymous",
             Principal::Admin => "admin",
-            Principal::User(name) => name,
+            Principal::User(name) | Principal::Person { name, .. } => name,
+        }
+    }
+
+    /// The policy subjects the caller may act as: their name, and a
+    /// person's groups.
+    pub fn subjects(&self) -> Vec<String> {
+        match self {
+            Principal::Person { name, groups } => std::iter::once(name.clone())
+                .chain(groups.iter().cloned())
+                .collect(),
+            other => vec![other.name().to_owned()],
         }
     }
 }
@@ -160,12 +176,21 @@ impl AuthState {
         match principal {
             Principal::Anonymous | Principal::Admin => true,
             Principal::User(name) => self.rbac.allows(name, action, resource),
+            Principal::Person { .. } => {
+                self.rbac
+                    .allows_any(&principal.subjects(), action, resource)
+            }
         }
     }
 
     /// The roles `user` has, directly or through other roles.
     pub fn roles(&self, user: &str) -> Vec<String> {
         self.rbac.roles(user)
+    }
+
+    /// The roles any of `subjects` has.
+    pub fn roles_of(&self, subjects: &[String]) -> Vec<String> {
+        self.rbac.roles_of(subjects)
     }
 
     /// Who holds `token`: the root token or a user's; `None` for anyone
@@ -203,6 +228,34 @@ impl AuthState {
             .chain_update(expiry.as_bytes())
     }
 
+    #[cfg(feature = "sso")]
+    /// `payload`, signed: `<payload>.<signature>`, both base64url-encoded
+    /// (for state kept in the browser, e.g. a sign-in in progress).
+    pub fn sign(&self, payload: &str) -> String {
+        let sig = self.mac("signed", payload).finalize().into_bytes();
+        format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(payload),
+            URL_SAFE_NO_PAD.encode(sig)
+        )
+    }
+
+    #[cfg(feature = "sso")]
+    /// The payload of a [`AuthState::sign`]ed value, if it is genuine.
+    pub fn verified(&self, value: &str) -> Option<String> {
+        let (payload, sig) = value.split_once('.')?;
+        let payload = String::from_utf8(URL_SAFE_NO_PAD.decode(payload).ok()?).ok()?;
+        let sig = URL_SAFE_NO_PAD.decode(sig).ok()?;
+        self.mac("signed", &payload).verify_slice(&sig).ok()?;
+        Some(payload)
+    }
+
+    #[cfg(feature = "sso")]
+    /// Whether some policy rule names `subject`.
+    pub fn names(&self, subject: &str) -> bool {
+        self.rbac.names(subject)
+    }
+
     /// A signed session for `principal` valid until `expires`:
     /// `<subject>.<expiry>.<signature>`, the subject base64url-encoded.
     pub fn session_value(
@@ -212,6 +265,10 @@ impl AuthState {
     ) -> String {
         let subject = match principal {
             Principal::User(name) => format!("user:{name}"),
+            Principal::Person { name, groups } => format!(
+                "person:{}",
+                serde_json::json!({ "name": name, "groups": groups })
+            ),
             Principal::Admin | Principal::Anonymous => "admin".to_owned(),
         };
         let expiry = expires.timestamp().to_string();
@@ -235,6 +292,18 @@ impl AuthState {
         self.mac(&subject, expiry).verify_slice(&sig).ok()?;
         if expiry.parse::<i64>().ok()? <= chrono::Utc::now().timestamp() {
             return None;
+        }
+        if let Some(person) = subject.strip_prefix("person:") {
+            #[derive(serde::Deserialize)]
+            struct Person {
+                name: String,
+                groups: Vec<String>,
+            }
+            let p: Person = serde_json::from_str(person).ok()?;
+            return Some(Principal::Person {
+                name: p.name,
+                groups: p.groups,
+            });
         }
         match subject.strip_prefix("user:") {
             Some(name) => Some(Principal::User(name.to_owned())),
@@ -325,4 +394,48 @@ pub(crate) async fn authenticate(
     };
     req.extensions_mut().insert(principal);
     Ok(next.run(req).await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> AuthState {
+        let store: Arc<dyn DynStore> = Arc::new(sewers_core::MemoryStore::new());
+        AuthState::new(Auth::Token("root".into()), store, false)
+    }
+
+    #[test]
+    fn sessions_carry_a_person_and_their_groups() {
+        let auth = state();
+        let person = Principal::Person {
+            name: "kc:alice".into(),
+            groups: vec!["group:kc/data-eng".into(), "group:kc/on-call".into()],
+        };
+        let later = chrono::Utc::now() + chrono::TimeDelta::hours(1);
+        let value = auth.session_value(&person, later);
+        assert_eq!(auth.session_principal(&value), Some(person.clone()));
+        assert_eq!(person.name(), "kc:alice");
+        assert_eq!(
+            person.subjects(),
+            ["kc:alice", "group:kc/data-eng", "group:kc/on-call"]
+        );
+
+        // Tampered with, or expired: no one.
+        let mut forged = value.clone();
+        forged.replace_range(0..1, if value.starts_with('A') { "B" } else { "A" });
+        assert_eq!(auth.session_principal(&forged), None);
+        let past = chrono::Utc::now() - chrono::TimeDelta::seconds(1);
+        assert_eq!(
+            auth.session_principal(&auth.session_value(&person, past)),
+            None
+        );
+        // Another root token signs differently.
+        let other = AuthState::new(
+            Auth::Token("other".into()),
+            Arc::new(sewers_core::MemoryStore::new()),
+            false,
+        );
+        assert_eq!(other.session_principal(&value), None);
+    }
 }

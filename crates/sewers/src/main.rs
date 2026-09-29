@@ -302,6 +302,11 @@ struct ApiArgs {
     /// (default: the current directory).
     #[arg(long, env = "SEWERS_DAG_ROOT")]
     dag_root: Option<PathBuf>,
+    /// Let people sign in to the UI through the identity providers in this
+    /// file (OpenID Connect: Keycloak, Okta, Entra ID, Google; GitHub).
+    /// See docs/sso.md.
+    #[arg(long, env = "SEWERS_SSO")]
+    sso: Option<PathBuf>,
 }
 
 /// Where to listen and how to authenticate, checked before anything starts.
@@ -311,6 +316,8 @@ struct ApiPlan {
     token: Option<String>,
     secure_cookies: bool,
     dag_root: PathBuf,
+    #[cfg(feature = "api")]
+    sso: Option<sewers_api::sso::SsoConfig>,
 }
 
 impl ApiArgs {
@@ -334,7 +341,24 @@ impl ApiArgs {
                  or pass --no-auth when listening on loopback"
             ),
         };
+        #[cfg(feature = "api")]
+        let sso = match &self.sso {
+            None => None,
+            Some(_) if token.is_none() => anyhow::bail!(
+                "single sign-on needs sessions, which need a token: drop --no-auth and set SEWERS_API_TOKEN"
+            ),
+            Some(path) => {
+                let text = std::fs::read_to_string(path)
+                    .with_context(|| format!("cannot read {}", path.display()))?;
+                Some(
+                    sewers_api::sso::SsoConfig::from_yaml(&text)
+                        .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?,
+                )
+            }
+        };
         Ok(Some(ApiPlan {
+            #[cfg(feature = "api")]
+            sso,
             listen,
             token,
             secure_cookies: !self.insecure_cookies,
@@ -1124,6 +1148,13 @@ async fn serve_api<S: MetadataStore>(
         sewers_api::ApiConfig::new(auth).with_dags(Arc::new(runners), plan.dag_root.clone());
     config.secure_cookies = plan.secure_cookies;
     config.logs = logs;
+    if let Some(sso) = plan.sso {
+        let providers: Vec<String> = sso.providers.iter().map(|p| p.id().to_owned()).collect();
+        config = config
+            .with_sso(sso)
+            .map_err(|e| anyhow::anyhow!("single sign-on: {e}"))?;
+        tracing::info!(providers = %providers.join(", "), "people can sign in through single sign-on");
+    }
     let listener = tokio::net::TcpListener::bind(plan.listen)
         .await
         .with_context(|| format!("cannot listen on {}", plan.listen))?;

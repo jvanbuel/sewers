@@ -1,0 +1,363 @@
+//! OpenID Connect: the authorization code flow with PKCE, and the ID
+//! token's checks (signature against the provider's JWKS, issuer,
+//! audience, expiry, nonce).
+
+use std::time::{Duration, Instant};
+
+use jsonwebtoken::jwk::JwkSet;
+use jsonwebtoken::{Algorithm, DecodingKey, Validation};
+use serde::Deserialize;
+use serde_json::{Map, Value};
+
+use super::Identity;
+use super::config::OidcConfig;
+
+/// What discovery says about the provider.
+#[derive(Debug, Clone, Deserialize)]
+struct Metadata {
+    issuer: String,
+    authorization_endpoint: String,
+    token_endpoint: String,
+    #[serde(default)]
+    userinfo_endpoint: Option<String>,
+    jwks_uri: String,
+    #[serde(default)]
+    token_endpoint_auth_methods_supported: Option<Vec<String>>,
+}
+
+/// Keys are fetched again for an unknown `kid` (the provider rotated
+/// them), but not more often than this.
+const JWKS_REFRESH: Duration = Duration::from_secs(60);
+
+pub(super) struct Oidc {
+    config: OidcConfig,
+    secret: String,
+    http: reqwest::Client,
+    meta: tokio::sync::Mutex<Option<Metadata>>,
+    jwks: tokio::sync::Mutex<Option<(JwkSet, Instant)>>,
+}
+
+#[derive(Deserialize)]
+struct TokenResponse {
+    #[serde(default)]
+    access_token: Option<String>,
+    #[serde(default)]
+    id_token: Option<String>,
+}
+
+impl Oidc {
+    pub(super) fn new(config: OidcConfig, secret: String, http: reqwest::Client) -> Self {
+        Self {
+            config,
+            secret,
+            http,
+            meta: tokio::sync::Mutex::new(None),
+            jwks: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    /// Discovery, fetched once (again after a failure).
+    async fn metadata(&self) -> Result<Metadata, String> {
+        let mut meta = self.meta.lock().await;
+        if let Some(m) = &*meta {
+            return Ok(m.clone());
+        }
+        let issuer = self.config.issuer.trim_end_matches('/');
+        let url = format!("{issuer}/.well-known/openid-configuration");
+        let m: Metadata = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|e| format!("cannot read the provider's configuration at {url}: {e}"))?
+            .json()
+            .await
+            .map_err(|e| format!("the provider's configuration at {url}: {e}"))?;
+        if m.issuer.trim_end_matches('/') != issuer {
+            return Err(format!(
+                "the provider says its issuer is {}, not {}",
+                m.issuer, self.config.issuer
+            ));
+        }
+        *meta = Some(m.clone());
+        Ok(m)
+    }
+
+    pub(super) async fn authorize_url(
+        &self,
+        redirect_uri: &str,
+        state: &str,
+        nonce: &str,
+        challenge: &str,
+    ) -> Result<String, String> {
+        let meta = self.metadata().await?;
+        let scopes = self
+            .config
+            .scopes
+            .clone()
+            .unwrap_or_else(|| vec!["openid".into(), "profile".into(), "email".into()]);
+        let mut url = url::Url::parse(&meta.authorization_endpoint)
+            .map_err(|e| format!("authorization endpoint: {e}"))?;
+        url.query_pairs_mut()
+            .append_pair("response_type", "code")
+            .append_pair("client_id", &self.config.client_id)
+            .append_pair("redirect_uri", redirect_uri)
+            .append_pair("scope", &scopes.join(" "))
+            .append_pair("state", state)
+            .append_pair("nonce", nonce)
+            .append_pair("code_challenge", challenge)
+            .append_pair("code_challenge_method", "S256");
+        Ok(url.into())
+    }
+
+    /// Exchanges `code` and checks what comes back: who signed in.
+    pub(super) async fn identify(
+        &self,
+        code: &str,
+        verifier: &str,
+        nonce: &str,
+        redirect_uri: &str,
+    ) -> Result<Identity, String> {
+        let meta = self.metadata().await?;
+        let mut form = vec![
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("redirect_uri", redirect_uri),
+            ("code_verifier", verifier),
+        ];
+        // `client_secret_basic` is the default when the provider doesn't say.
+        let basic = meta
+            .token_endpoint_auth_methods_supported
+            .as_ref()
+            .is_none_or(|m| m.iter().any(|m| m == "client_secret_basic"));
+        let mut req = self.http.post(&meta.token_endpoint);
+        if basic {
+            req = req.basic_auth(&self.config.client_id, Some(&self.secret));
+        } else {
+            form.push(("client_id", &self.config.client_id));
+            form.push(("client_secret", &self.secret));
+        }
+        let res = req
+            .header(reqwest::header::ACCEPT, "application/json")
+            .form(&form)
+            .send()
+            .await
+            .map_err(|e| format!("cannot reach the provider's token endpoint: {e}"))?;
+        if !res.status().is_success() {
+            let status = res.status();
+            let body = res.text().await.unwrap_or_default();
+            return Err(format!(
+                "the provider refused the code ({status}): {}",
+                body.chars().take(200).collect::<String>()
+            ));
+        }
+        let tokens: TokenResponse = res
+            .json()
+            .await
+            .map_err(|e| format!("the provider's token response: {e}"))?;
+        let id_token = tokens
+            .id_token
+            .ok_or("the provider sent no ID token (is `openid` among the scopes?)")?;
+        let mut claims = self.verify(&meta, &id_token, nonce).await?;
+
+        // What the ID token lacks, userinfo may have (e.g. groups).
+        let wanted = [&self.config.username_claim, &self.config.groups_claim];
+        if wanted.iter().any(|c| !claims.contains_key(c.as_str()))
+            && let (Some(endpoint), Some(access)) = (&meta.userinfo_endpoint, &tokens.access_token)
+        {
+            let info: Map<String, Value> = self
+                .http
+                .get(endpoint)
+                .bearer_auth(access)
+                .send()
+                .await
+                .and_then(reqwest::Response::error_for_status)
+                .map_err(|e| format!("cannot read userinfo: {e}"))?
+                .json()
+                .await
+                .map_err(|e| format!("userinfo: {e}"))?;
+            if info.get("sub") != claims.get("sub") {
+                return Err("userinfo is about someone else (`sub` differs)".into());
+            }
+            for (k, v) in info {
+                claims.entry(k).or_insert(v);
+            }
+        }
+        identity(&self.config, &claims)
+    }
+
+    /// The ID token's claims, once its signature and claims check out.
+    async fn verify(
+        &self,
+        meta: &Metadata,
+        token: &str,
+        nonce: &str,
+    ) -> Result<Map<String, Value>, String> {
+        let bad = |e: &dyn std::fmt::Display| format!("invalid ID token: {e}");
+        let header = jsonwebtoken::decode_header(token).map_err(|e| bad(&e))?;
+        let asymmetric = matches!(
+            header.alg,
+            Algorithm::RS256
+                | Algorithm::RS384
+                | Algorithm::RS512
+                | Algorithm::PS256
+                | Algorithm::PS384
+                | Algorithm::PS512
+                | Algorithm::ES256
+                | Algorithm::ES384
+                | Algorithm::EdDSA
+        );
+        if !asymmetric {
+            return Err(bad(&format!(
+                "{:?} signatures are not accepted",
+                header.alg
+            )));
+        }
+        let jwk = self.key(meta, header.kid.as_deref()).await?;
+        let key = DecodingKey::from_jwk(&jwk).map_err(|e| bad(&e))?;
+        let mut validation = Validation::new(header.alg);
+        validation.set_issuer(&[&meta.issuer]);
+        validation.set_audience(&[&self.config.client_id]);
+        validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
+        validation.leeway = 60;
+        let data = jsonwebtoken::decode::<Map<String, Value>>(token, &key, &validation)
+            .map_err(|e| bad(&e))?;
+        if data.claims.get("nonce").and_then(Value::as_str) != Some(nonce) {
+            return Err("the ID token's nonce is not this sign-in's".into());
+        }
+        Ok(data.claims)
+    }
+
+    /// The provider's key `kid` (the only one, without a `kid`).
+    async fn key(
+        &self,
+        meta: &Metadata,
+        kid: Option<&str>,
+    ) -> Result<jsonwebtoken::jwk::Jwk, String> {
+        let mut cache = self.jwks.lock().await;
+        let find = |set: &JwkSet| match kid {
+            Some(kid) => set.find(kid).cloned(),
+            None if set.keys.len() == 1 => set.keys.first().cloned(),
+            None => None,
+        };
+        if let Some((set, _)) = &*cache
+            && let Some(key) = find(set)
+        {
+            return Ok(key);
+        }
+        if cache
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() < JWKS_REFRESH)
+        {
+            return Err(format!("invalid ID token: the provider has no key {kid:?}"));
+        }
+        let set: JwkSet = self
+            .http
+            .get(&meta.jwks_uri)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|e| format!("cannot read the provider's keys: {e}"))?
+            .json()
+            .await
+            .map_err(|e| format!("the provider's keys: {e}"))?;
+        let key = find(&set);
+        *cache = Some((set, Instant::now()));
+        key.ok_or_else(|| format!("invalid ID token: the provider has no key {kid:?}"))
+    }
+}
+
+/// Who `claims` name, as `config` says to read them.
+fn identity(config: &OidcConfig, claims: &Map<String, Value>) -> Result<Identity, String> {
+    let claim = &config.username_claim;
+    let username = match claims.get(claim) {
+        Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_owned(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => return Err(format!("the provider sent no `{claim}` to name you by")),
+    };
+    let email = claims.get("email").and_then(Value::as_str);
+    let unverified = matches!(claims.get("email_verified"), Some(Value::Bool(false)))
+        || claims.get("email_verified").and_then(Value::as_str) == Some("false");
+    if claim == "email" && unverified {
+        return Err("your email address is not verified at the provider".into());
+    }
+    if !config.allowed_domains.is_empty() {
+        let Some(email) = email else {
+            return Err("the provider sent no email to check the domain of".into());
+        };
+        if unverified {
+            return Err("your email address is not verified at the provider".into());
+        }
+        let domain = email
+            .rsplit_once('@')
+            .map_or("", |(_, d)| d)
+            .to_ascii_lowercase();
+        let allowed = |d: &str| {
+            config
+                .allowed_domains
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(d))
+        };
+        if !allowed(&domain) {
+            return Err(format!("the domain {domain} may not sign in here"));
+        }
+        // Google Workspace accounts name their domain.
+        if let Some(hd) = claims.get("hd").and_then(Value::as_str)
+            && !allowed(hd)
+        {
+            return Err(format!("the domain {hd} may not sign in here"));
+        }
+    }
+    if claims.contains_key("_claim_names") && !claims.contains_key(&config.groups_claim) {
+        tracing::warn!(
+            provider = %config.id,
+            "the provider left out groups (too many?); assign groups to the application, or use app roles"
+        );
+    }
+    let groups = match claims.get(&config.groups_claim) {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|v| match v {
+                Value::String(s) => Some(s.clone()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            })
+            .collect(),
+        Some(Value::String(s)) => vec![s.clone()],
+        _ => Vec::new(),
+    };
+    Ok(Identity { username, groups })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(extra: &str) -> OidcConfig {
+        serde_yaml_ng::from_str(&format!(
+            "{{ id: kc, issuer: 'https://i', client_id: c, client_secret: s{extra} }}"
+        ))
+        .unwrap()
+    }
+
+    fn claims(v: Value) -> Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn names_people_by_the_configured_claims() {
+        let c = config(", username_claim: preferred_username, groups_claim: roles");
+        let who = identity(
+            &c,
+            &claims(serde_json::json!({
+                "preferred_username": "alice", "roles": ["reader", 7], "groups": ["x"]
+            })),
+        )
+        .unwrap();
+        assert_eq!(who.username, "alice");
+        assert_eq!(who.groups, ["reader", "7"]);
+        let err = identity(&c, &claims(serde_json::json!({ "email": "a@b" }))).unwrap_err();
+        assert!(err.contains("preferred_username"), "{err}");
+    }
+}

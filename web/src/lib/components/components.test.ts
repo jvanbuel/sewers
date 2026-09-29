@@ -61,6 +61,41 @@ describe("Login", () => {
     expect(login).toHaveBeenCalledWith("s3cret");
   });
 
+  it("offers single sign-on, returning to the page asked for", () => {
+    render(Login, {
+      login: vi.fn(),
+      onLogin: vi.fn(),
+      providers: [
+        { id: "kc", name: "Keycloak", login: "/api/v1/auth/sso/kc/login" },
+        { id: "gh", name: "GitHub", login: "/api/v1/auth/sso/gh/login" },
+      ],
+      next: "/dags/etl?tab=grid",
+    });
+    expect(
+      screen.getByRole("link", { name: "Sign in with Keycloak" }),
+    ).toHaveAttribute(
+      "href",
+      "/api/v1/auth/sso/kc/login?next=%2Fdags%2Fetl%3Ftab%3Dgrid",
+    );
+    expect(
+      screen.getByRole("link", { name: "Sign in with GitHub" }),
+    ).toBeInTheDocument();
+    // Tokens (service accounts, the root token) still work.
+    expect(screen.getByLabelText(/token/i)).toBeInTheDocument();
+  });
+
+  it("says why single sign-on failed", () => {
+    render(Login, {
+      login: vi.fn(),
+      onLogin: vi.fn(),
+      providers: [{ id: "kc", name: "Keycloak", login: "/x" }],
+      error: "the domain evil.test may not sign in here",
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "the domain evil.test may not sign in here",
+    );
+  });
+
   it("says when the token is wrong", async () => {
     const login = vi.fn(async () => {
       throw new ApiError(401, "wrong token");

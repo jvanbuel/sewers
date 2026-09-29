@@ -506,3 +506,55 @@ fn pushing_to_the_api_deploys_a_dag() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("tick: unchanged"));
     server.stop();
 }
+
+#[test]
+fn single_sign_on_is_set_up_from_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("sso.yaml"),
+        "public_url: http://sewers.test\nproviders:\n  - { id: kc, name: Keycloak, type: oidc, issuer: 'http://127.0.0.1:9/realms/x', client_id: sewers, client_secret_env: SEWERS_TEST_KC_SECRET }\n",
+    )
+    .unwrap();
+    // Its problems stop sewers before it starts: here, the missing secret.
+    let out = sewers(dir.path())
+        .args(["serve", "--listen", "127.0.0.1:0", "--sso", "sso.yaml"])
+        .env("SEWERS_API_TOKEN", TOKEN)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("SEWERS_TEST_KC_SECRET"), "{err}");
+    // People signing in need sessions, which need a token.
+    let out = sewers(dir.path())
+        .args([
+            "serve",
+            "--listen",
+            "127.0.0.1:0",
+            "--no-auth",
+            "--sso",
+            "sso.yaml",
+        ])
+        .env("SEWERS_TEST_KC_SECRET", "x")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("--no-auth"), "{err}");
+
+    let mut server = Server::start({
+        let mut cmd = sewers(dir.path());
+        cmd.args(["serve", "--listen", "127.0.0.1:0"])
+            .env("SEWERS_SSO", dir.path().join("sso.yaml"))
+            .env("SEWERS_TEST_KC_SECRET", "x")
+            .env("SEWERS_API_TOKEN", TOKEN)
+            .env("RUST_LOG", "info");
+        cmd
+    });
+    let addr = server.addr();
+    // Listed without credentials, for the sign-in page.
+    let (status, body) = get(&addr, "/api/v1/auth/sso", None);
+    assert_eq!(status, 200, "{body}");
+    let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["providers"][0]["name"], "Keycloak");
+    server.stop();
+}

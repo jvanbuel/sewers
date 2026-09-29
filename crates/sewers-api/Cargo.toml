@@ -28,12 +28,20 @@ tracing.workspace = true
 utoipa.workspace = true
 utoipa-axum.workspace = true
 utoipa-scalar.workspace = true
+jsonwebtoken = { version = "11", default-features = false, features = ["aws_lc_rs"], optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "form"], optional = true }
+serde_yaml_ng = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
 
 [features]
 # Serve the web UI (web/build, embedded at compile time) at `/`.
 ui = ["dep:rust-embed", "dep:mime_guess"]
+# Single sign-on through OpenID Connect providers and GitHub.
+sso = ["dep:jsonwebtoken", "dep:reqwest", "dep:serde_yaml_ng", "dep:url"]
 
 [dev-dependencies]
+jsonwebtoken = { version = "11", default-features = false, features = ["aws_lc_rs", "use_pem"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "form", "cookies"] }
 futures-util.workspace = true
 http-body-util.workspace = true
 sewers-core = { path = "../sewers-core", features = ["testing"] }

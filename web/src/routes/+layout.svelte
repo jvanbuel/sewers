@@ -10,6 +10,7 @@
 	import TimeZoneToggle from '$lib/components/TimeZoneToggle.svelte';
 	import { page } from '$app/state';
 	import { api, session } from '$lib/app.svelte';
+	import type { SsoProvider } from '$lib/api';
 
 
 	let { children } = $props();
@@ -18,6 +19,15 @@
 	$effect(() => {
 		if (!session.needsLogin) api.me().then((m) => (session.me = m), () => {});
 	});
+	// For the sign-in page: the providers, and why a sign-in failed.
+	let providers = $state<SsoProvider[]>([]);
+	$effect(() => {
+		if (session.needsLogin) api.ssoProviders().then((p) => (providers = p), () => {});
+	});
+	const ssoError = $derived(page.url.searchParams.get('sso_error'));
+	const next = $derived(
+		ssoError ? '/' : page.url.pathname + page.url.search
+	);
 
 	const sections = [
 		{ href: '/', label: 'DAGs', match: (p: string) => p === '/' || p.startsWith('/dags') },
@@ -33,7 +43,13 @@
 </script>
 
 {#if session.needsLogin}
-	<Login login={api.login} onLogin={() => location.reload()} />
+	<Login
+		login={api.login}
+		onLogin={() => location.reload()}
+		{providers}
+		{next}
+		error={ssoError}
+	/>
 {:else}
 	<header>
 		<a class="brand" href="/" aria-label="sewers home"><ManholeMark /><span>sewers</span></a>

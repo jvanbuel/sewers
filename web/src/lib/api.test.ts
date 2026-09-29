@@ -282,6 +282,16 @@ describe("api", () => {
       });
     });
 
+    it("lists single sign-on providers", async () => {
+      const { api: a } = api({
+        "GET /api/v1/auth/sso": () =>
+          json({ providers: [{ id: "kc", name: "Keycloak", login: "/x" }] }),
+      });
+      expect((await a.ssoProviders()).map((p) => p.name)).toEqual([
+        "Keycloak",
+      ]);
+    });
+
     it("purges archived DAGs", async () => {
       const { api: a, calls } = api({
         "POST /api/v1/dags/etl/purge": () => json({ dag: "etl", runs: 2 }),

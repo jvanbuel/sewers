@@ -28,11 +28,27 @@ pub(crate) async fn me(
     Json(match &*principal {
         Principal::User(name) => Me {
             user: Some(name.clone()),
+            kind: "service_account".into(),
+            groups: Vec::new(),
             admin,
             roles: state.auth.roles(name),
         },
+        Principal::Person { name, groups } => Me {
+            user: Some(name.clone()),
+            kind: "person".into(),
+            groups: groups.clone(),
+            admin,
+            roles: state.auth.roles_of(&principal.subjects()),
+        },
         Principal::Admin | Principal::Anonymous => Me {
             user: None,
+            kind: if *principal == Principal::Admin {
+                "root"
+            } else {
+                "anonymous"
+            }
+            .into(),
+            groups: Vec::new(),
             admin,
             roles: Vec::new(),
         },

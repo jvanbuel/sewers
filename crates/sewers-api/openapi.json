@@ -342,6 +342,145 @@
         }
       }
     },
+    "/api/v1/auth/sso": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "The providers people can sign in with (none without single sign-on).",
+        "operationId": "providers",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SsoProviders"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
+    "/api/v1/auth/sso/{provider}/callback": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Where the provider sends people back: sets their session.",
+        "operationId": "callback",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "description": "Provider id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "code",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "error",
+            "in": "query",
+            "description": "Set by the provider when it refused.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "error_description",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "303": {
+            "description": "Signed in (the session cookie is set), or back to the UI with `sso_error`"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
+    "/api/v1/auth/sso/{provider}/login": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Starts signing in with `provider`: redirects to it.",
+        "operationId": "login",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "description": "Provider id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "next",
+            "in": "query",
+            "description": "Where to go once signed in: a path on this server (default `/`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "303": {
+            "description": "To the provider"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
     "/api/v1/backfills/{id}": {
       "get": {
         "tags": [
@@ -3649,6 +3788,8 @@
         "type": "object",
         "description": "Who the caller is.",
         "required": [
+          "kind",
+          "groups",
           "admin",
           "roles"
         ],
@@ -3657,19 +3798,30 @@
             "type": "boolean",
             "description": "Whether the caller may manage users and policies."
           },
+          "groups": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "A person's groups at their provider, as policy subjects\n(`group:<provider>/<group>`; only those some rule names)."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`root`, `service_account`, `person` or `anonymous` (auth off)."
+          },
           "roles": {
             "type": "array",
             "items": {
               "type": "string"
             },
-            "description": "The user's roles, directly or through other roles."
+            "description": "The caller's roles, directly or through other roles or groups."
           },
           "user": {
             "type": [
               "string",
               "null"
             ],
-            "description": "The user; null for the root token (and when auth is off)."
+            "description": "The service account, or the person (`<provider>:<username>`); null\nfor the root token (and when auth is off)."
           }
         }
       },
@@ -4167,6 +4319,43 @@
           "success",
           "failed"
         ]
+      },
+      "SsoProvider": {
+        "type": "object",
+        "description": "A provider people can sign in with.",
+        "required": [
+          "id",
+          "name",
+          "login"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "login": {
+            "type": "string",
+            "description": "Where to send the browser to sign in (append `?next=/path`)."
+          },
+          "name": {
+            "type": "string",
+            "description": "For the sign-in button."
+          }
+        }
+      },
+      "SsoProviders": {
+        "type": "object",
+        "description": "The single sign-on providers (none when it isn't set up).",
+        "required": [
+          "providers"
+        ],
+        "properties": {
+          "providers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SsoProvider"
+            }
+          }
+        }
       },
       "TaskChange": {
         "type": "object",

@@ -1,23 +1,38 @@
 <script lang="ts">
-	import { ApiError } from '../api';
+	import { ApiError, type SsoProvider } from '../api';
 	import ManholeMark from './ManholeMark.svelte';
 
-	let { login, onLogin }: { login: (token: string) => Promise<unknown>; onLogin: () => void } =
-		$props();
+	let {
+		login,
+		onLogin,
+		providers = [],
+		next = '/',
+		error: ssoError = null
+	}: {
+		login: (token: string) => Promise<unknown>;
+		onLogin: () => void;
+		/** Single sign-on providers, if any. */
+		providers?: SsoProvider[];
+		/** Where to come back to after signing in. */
+		next?: string;
+		/** Why the last single sign-on failed. */
+		error?: string | null;
+	} = $props();
 
 	let token = $state('');
-	let error = $state<string | null>(null);
+	let tokenError = $state<string | null>(null);
+	const error = $derived(tokenError ?? ssoError);
 	let busy = $state(false);
 
 	async function submit(e: SubmitEvent) {
 		e.preventDefault();
 		busy = true;
-		error = null;
+		tokenError = null;
 		try {
 			await login(token);
 			onLogin();
 		} catch (err) {
-			error = err instanceof ApiError ? err.message : String(err);
+			tokenError = err instanceof ApiError ? err.message : String(err);
 		} finally {
 			busy = false;
 		}
@@ -27,10 +42,20 @@
 <div class="ground">
 	<form class="login" onsubmit={submit}>
 		<div class="brand"><ManholeMark size={44} /><h1>sewers</h1></div>
-		<p class="muted small">A scheduler for pipelines. Log in with an API token.</p>
+		{#if providers.length}
+			<p class="muted small">A scheduler for pipelines.</p>
+			{#each providers as p (p.id)}
+				<a class="button primary sso" href="{p.login}?next={encodeURIComponent(next)}"
+					>Sign in with {p.name}</a
+				>
+			{/each}
+			<p class="muted small or">Or, for service accounts, an API token:</p>
+		{:else}
+			<p class="muted small">A scheduler for pipelines. Log in with an API token.</p>
+		{/if}
 		<label for="token">API token</label>
 		<input id="token" type="password" bind:value={token} autocomplete="current-password" required />
-		<button class="primary" disabled={busy}>Log in</button>
+		<button class={providers.length ? '' : 'primary'} disabled={busy}>Log in</button>
 		{#if error}<p class="error small" role="alert">{error}</p>{/if}
 	</form>
 </div>
@@ -73,5 +98,13 @@
 	}
 	button {
 		margin-top: 0.25rem;
+	}
+	.sso {
+		display: block;
+		text-align: center;
+		text-decoration: none;
+	}
+	.or {
+		margin-top: 0.75rem;
 	}
 </style>

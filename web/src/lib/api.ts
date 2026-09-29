@@ -19,6 +19,7 @@ export type ChangeEvent = S["ChangeEvent"];
 export type Asset = S["Asset"];
 export type AssetDetail = S["AssetDetail"];
 export type Backfill = S["Backfill"];
+export type SsoProvider = S["SsoProvider"];
 export type Purged = S["Purged"];
 export type BackfillDetail = S["BackfillDetail"];
 export type Materialization = S["Materialization"];
@@ -104,6 +105,9 @@ export function createApi(opts: ApiOptions = {}) {
 
   return {
     me: () => ok(client.GET("/api/v1/me")),
+    /** Where people can sign in (none without single sign-on). */
+    ssoProviders: async () =>
+      (await ok(client.GET("/api/v1/auth/sso"))).providers,
     dags: async ({ archived = false } = {}) =>
       (
         await ok(

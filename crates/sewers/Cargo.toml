@@ -41,7 +41,7 @@ aws = ["sewers-logs/aws"]
 gcp = ["sewers-logs/gcp"]
 azure = ["sewers-logs/azure"]
 # The REST API (`serve --listen`, `sewers api`).
-api = ["dep:sewers-api", "dep:axum", "tokio/net"]
+api = ["dep:sewers-api", "sewers-api/sso", "dep:axum", "tokio/net"]
 # HTTP clients: `sewers push --api`, and webhooks for notifications.
 remote = ["dep:reqwest", "dep:sewers-notify"]
 # The web UI at `/` of the API (embeds web/build; a placeholder if unbuilt).

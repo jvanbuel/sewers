@@ -105,6 +105,15 @@ jobs:
         env:
           SEWERS_TEST_DOCKER: "1"
 
+  # Signing in through a real Keycloak (single sign-on).
+  keycloak:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: scripts/keycloak-test.sh
+
   # The Lean models and their proofs, and the differential tests holding
   # the Rust to them.
   proofs:

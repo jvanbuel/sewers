@@ -19,6 +19,7 @@ mod logs;
 mod metrics;
 mod pools;
 mod routes;
+pub mod sso;
 mod store;
 #[cfg(feature = "ui")]
 pub mod ui;
@@ -53,6 +54,9 @@ pub struct ApiConfig {
     pub logs: Option<Arc<dyn sewers_core::LogStore>>,
     /// What pushed DAGs are checked with; without it, pushing answers 501.
     pub dags: Option<DagChecks>,
+    /// Single sign-on for people.
+    #[cfg(feature = "sso")]
+    sso: Option<Arc<sso::Sso>>,
 }
 
 /// How the API checks a pushed DAG, as a scheduler loads a file: every
@@ -71,7 +75,16 @@ impl ApiConfig {
             secure_cookies: true,
             logs: None,
             dags: None,
+            #[cfg(feature = "sso")]
+            sso: None,
         }
+    }
+
+    /// Let people sign in through the providers in `config`.
+    #[cfg(feature = "sso")]
+    pub fn with_sso(mut self, config: sso::SsoConfig) -> Result<Self, String> {
+        self.sso = Some(Arc::new(sso::Sso::new(config)?));
+        Ok(self)
     }
 
     /// Accept pushed DAGs, checked with `runners` (relative paths resolved
@@ -132,7 +145,10 @@ impl Modify for SecuritySchemes {
 fn api_routes() -> (OpenApiRouter<AppState>, OpenApiRouter<AppState>) {
     let public = OpenApiRouter::with_openapi(ApiDoc::openapi())
         .routes(routes!(routes::health))
-        .routes(routes!(routes::login));
+        .routes(routes!(routes::login))
+        .routes(routes!(sso::providers))
+        .routes(routes!(sso::login))
+        .routes(routes!(sso::callback));
     let protected = OpenApiRouter::new()
         .routes(routes!(routes::logout))
         .routes(routes!(routes::list_dags))
@@ -218,6 +234,8 @@ pub fn router(store: impl MetadataStore, config: ApiConfig) -> Router {
         auth: auth.clone(),
         logs: config.logs,
         dags: config.dags.map(Arc::new),
+        #[cfg(feature = "sso")]
+        sso: config.sso,
     };
     let (public, protected) = api_routes();
     let protected = protected.layer(axum::middleware::from_fn_with_state(

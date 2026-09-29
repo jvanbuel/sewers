@@ -1,0 +1,128 @@
+//! Signing in through a real Keycloak, with the realm in
+//! `fixtures/keycloak-realm.json`. Skipped unless `SEWERS_TEST_KEYCLOAK`
+//! is its URL (`scripts/keycloak-test.sh` starts one in Docker and runs
+//! this).
+#![cfg(feature = "sso")]
+
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode, header};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use sewers_api::sso::SsoConfig;
+use sewers_api::{ApiConfig, Auth};
+use sewers_core::{MemoryStore, MetadataStore, PolicyRule};
+use tower::ServiceExt;
+
+const PUBLIC: &str = "http://sewers.test";
+
+/// The `action` of Keycloak's login form, unescaped.
+fn form_action(html: &str) -> String {
+    let form = &html[html.find("id=\"kc-form-login\"").expect("a login form")..];
+    let start = form.find("action=\"").unwrap() + "action=\"".len();
+    let end = start + form[start..].find('"').unwrap();
+    form[start..end].replace("&amp;", "&")
+}
+
+#[tokio::test]
+async fn people_sign_in_through_keycloak_with_their_groups() {
+    let Ok(keycloak) = std::env::var("SEWERS_TEST_KEYCLOAK") else {
+        eprintln!("skipped: set SEWERS_TEST_KEYCLOAK (see scripts/keycloak-test.sh)");
+        return;
+    };
+    let store = MemoryStore::new();
+    store
+        .add_policy_rule(&PolicyRule {
+            ptype: "g".into(),
+            values: vec!["group:kc/data-eng".into(), "operator".into()],
+        })
+        .await
+        .unwrap();
+    let yaml = format!(
+        "public_url: {PUBLIC}\nproviders:\n  - id: kc\n    type: oidc\n    issuer: {keycloak}/realms/sewers\n    client_id: sewers\n    client_secret: sewers-secret\n    username_claim: preferred_username\n"
+    );
+    let config = ApiConfig::new(Auth::Token("root".into()))
+        .with_sso(SsoConfig::from_yaml(&yaml).unwrap())
+        .unwrap();
+    let app = sewers_api::router(store, config);
+    let call = |uri: String, cookie: Option<String>| {
+        let app = app.clone();
+        async move {
+            let mut req = Request::builder().method(Method::GET).uri(uri);
+            if let Some(c) = cookie {
+                req = req.header(header::COOKIE, c);
+            }
+            app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap()
+        }
+    };
+
+    // sewers sends the browser to Keycloak...
+    let res = call("/api/v1/auth/sso/kc/login?next=/runs".into(), None).await;
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    let to_keycloak = res.headers()[header::LOCATION].to_str().unwrap().to_owned();
+    let flow = res.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    // ...where the person fills in the login form...
+    let browser = reqwest::Client::builder()
+        .cookie_store(true)
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.url().as_str().starts_with(PUBLIC) {
+                attempt.stop()
+            } else {
+                attempt.follow()
+            }
+        }))
+        .build()
+        .unwrap();
+    let page = browser.get(&to_keycloak).send().await.unwrap();
+    assert!(page.status().is_success(), "{}", page.status());
+    let action = form_action(&page.text().await.unwrap());
+    let back = browser
+        .post(&action)
+        .form(&[("username", "alice"), ("password", "alice-password")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        back.status(),
+        StatusCode::FOUND,
+        "{}",
+        back.text().await.unwrap()
+    );
+    let callback = back.headers()[header::LOCATION]
+        .to_str()
+        .unwrap()
+        .to_owned();
+
+    // ...and Keycloak sends them back to sewers, signed in.
+    let res = call(
+        callback.strip_prefix(PUBLIC).unwrap().to_owned(),
+        Some(flow),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(res.headers()[header::LOCATION], "/runs");
+    let session = res
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|c| c.to_str().unwrap().split(';').next().unwrap().to_owned())
+        .find(|c| c.starts_with("sewers_session=") && c.len() > 16)
+        .expect("a session");
+    let res = call("/api/v1/me".into(), Some(session)).await;
+    let me: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        me,
+        json!({
+            "user": "kc:alice", "kind": "person",
+            "groups": ["group:kc/data-eng"],
+            "admin": false, "roles": ["operator"],
+        })
+    );
+}

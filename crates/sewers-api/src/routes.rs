@@ -34,6 +34,8 @@ pub(crate) struct AppState {
     pub auth: SharedAuth,
     pub logs: Option<Arc<dyn sewers_core::LogStore>>,
     pub dags: Option<Arc<crate::DagChecks>>,
+    #[cfg(feature = "sso")]
+    pub sso: Option<Arc<crate::sso::Sso>>,
 }
 
 impl AppState {

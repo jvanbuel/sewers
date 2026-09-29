@@ -143,7 +143,10 @@ async fn the_root_token_is_an_admin() {
     let api = Api::new().await;
     let (status, me) = api.get(ROOT, "/api/v1/me").await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(me, json!({ "user": null, "admin": true, "roles": [] }));
+    assert_eq!(
+        me,
+        json!({ "user": null, "kind": "root", "groups": [], "admin": true, "roles": [] })
+    );
     let (status, _) = api.get(ROOT, "/api/v1/users").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
@@ -158,7 +161,7 @@ async fn viewers_read_but_do_not_act() {
     let (_, me) = api.get("alice", "/api/v1/me").await;
     assert_eq!(
         me,
-        json!({ "user": "alice", "admin": false, "roles": ["viewer"] })
+        json!({ "user": "alice", "kind": "service_account", "groups": [], "admin": false, "roles": ["viewer"] })
     );
     let (_, dags) = api.get("alice", "/api/v1/dags").await;
     assert_eq!(

@@ -46,11 +46,14 @@ Rules that keep it passing:
 
 ## Durations in the grid
 
-A success in the grid is shaded by how long it took, against the same
+The grid is a heatmap: a row per task, a column per run (times read
+upwards so a column is one tile wide), 24px square tiles. A success is a
+plain filled tile with no mark, shaded by how long it took, against the same
 task's other runs in view, on a log scale (`durationDepths` in
 `src/lib/format.ts`): shallow for its quickest, deep for its slowest, so
 drift shows as a row darkening run by run. The scale spans at least a
-factor of 4, so jitter stays light. Ink flips to light on the deep end.
+factor of 4, so jitter stays light. Every other state keeps its drawn
+mark on an outlined tile, and the run row's tiles always carry theirs.
 In dark mode "deep" is brighter and more saturated. A running task
 pulses (grid and graph); reduced motion stills it. The legend under the
 grid says so.

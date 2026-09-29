@@ -235,7 +235,9 @@ describe("GridView", () => {
     render(GridView, { grid });
     const mark = (title: string) =>
       screen.getByTitle(title).querySelector("[data-mark]")?.getAttribute("data-mark");
-    expect(mark("extract in etl__2: success")).toBe("success");
+    // A success is a filled tile, its shade the message; every other state
+    // is drawn on its tile.
+    expect(mark("extract in etl__2: success")).toBeUndefined();
     expect(mark("extract in etl__1: failed (attempt 3)")).toBe("failed");
     expect(mark("load in etl__1: upstream failed")).toBe("upstream_failed");
     expect(mark("load in etl__2: running (attempt 2)")).toBe("running");

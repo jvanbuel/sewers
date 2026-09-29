@@ -29,7 +29,7 @@
 	<table class="grid">
 		<thead>
 			<tr>
-				<th>Task</th>
+				<th class="corner">Run</th>
 				{#each grid.runs as { run }, i (run.run_id)}
 					{@const label = labels[i]}
 					<th class="col" class:new-day={label.day !== null}>
@@ -39,11 +39,12 @@
 								? `${run.run_id} (partition ${run.partition})`
 								: `${run.run_id} (${formatTime(run.logical_time, prefs.tz)})`}
 						>
-							<span class="cell state-{run.state}"><StateMark state={run.state} /></span>
 							<span class="label"
-								><span class="day">{label.day ?? ''}</span>
-								<span class="time">{label.time}</span></span
+								>{#if label.day}<span class="day">{label.day}</span>{' '}{/if}<span
+									class="time">{label.time}</span
+								></span
 							>
+							<span class="cell state-{run.state}"><StateMark state={run.state} /></span>
 						</a>
 					</th>
 				{/each}
@@ -72,7 +73,8 @@
 										class:pulse={cell.state === 'running'}
 										data-depth={depth}
 										style:--depth={depth}
-										title={label}><StateMark state={cell.state} /></span
+										title={label}
+											>{#if cell.state !== 'success'}<StateMark state={cell.state} />{/if}</span
 									>
 								</a>
 							{/if}
@@ -91,17 +93,17 @@
 </p>
 
 <style>
-	/* A logbook: a row per task, a column per run, and a cover per task
-	   in each run, painted by state. (The pipes are in the graph view:
-	   they join different tasks, not one task's runs.) */
+	/* A heatmap: a row per task, a column per run, a tile per task in each
+	   run. A success is a plain tile shaded by how long it took; every
+	   other state is drawn on its tile. */
 	.scroll {
 		overflow-x: auto;
-		padding: 0.5rem 0.75rem 0.75rem;
+		padding: 0.75rem 1rem 1rem;
 	}
 	.grid {
 		width: auto;
 		border-collapse: separate;
-		border-spacing: 0;
+		border-spacing: 3px;
 	}
 	.grid tbody tr:hover {
 		background: none;
@@ -109,74 +111,86 @@
 	.grid th,
 	.grid td {
 		border: 0;
+		padding: 0;
 	}
+	.grid thead th {
+		vertical-align: bottom;
+		padding-bottom: 6px;
+	}
+	/* Names the row of run tiles beside it. */
+	.corner {
+		font-size: 0.82rem;
+		font-weight: 600;
+		color: var(--muted);
+		text-align: left;
+		padding-right: 0.9rem;
+		line-height: 24px;
+	}
+
 	.grid tbody th {
 		font-family: var(--font-mono);
 		font-size: 0.82rem;
 		font-weight: 500;
 		color: var(--text);
-		text-transform: none;
-		letter-spacing: 0;
-		padding: 0.35rem 1rem 0.35rem 0.25rem;
+		padding-right: 0.9rem;
 		white-space: nowrap;
-	}
-	.grid td,
-	.grid th.col {
-		text-align: center;
-		padding: 0.35rem 0.55rem;
-		position: relative;
 	}
 	.grid th.col a {
 		display: grid;
 		justify-items: center;
-		gap: 0.3rem;
+		gap: 0.35rem;
 		text-decoration: none;
 	}
-	/* The day over the time, shown only where a new day begins. */
+	.grid td a {
+		display: block;
+	}
+	/* Times read upwards, so a column is only a tile wide. */
 	.label {
-		display: grid;
+		writing-mode: vertical-rl;
+		transform: rotate(180deg);
 		white-space: nowrap;
 		font-family: var(--font-mono);
 		font-size: 0.72rem;
 		font-weight: 500;
-		line-height: 1.3;
+		line-height: 1;
 		color: var(--muted);
-		text-transform: none;
-		letter-spacing: 0;
 	}
 	.day {
-		min-height: 1.3em;
 		color: var(--text);
+		font-weight: 600;
 	}
 	/* A hairline where a new day begins (not before the first column). */
 	th.col.new-day:not(:nth-child(2)) {
-		box-shadow: inset 1px 0 0 var(--border);
+		box-shadow: -2px 0 0 var(--border);
 	}
 	a:hover .label {
 		color: var(--accent);
 	}
-	/* A manhole cover, with the state drawn on it. */
 	.cell {
-		display: inline-grid;
+		display: grid;
 		place-items: center;
-		width: 1.4rem;
-		height: 1.4rem;
-		border-radius: 50%;
+		width: 24px;
+		height: 24px;
+		border-radius: 4px;
 		background: var(--state-bg);
-		border: 2px solid var(--state-border);
-		font-size: 0.95rem;
-		vertical-align: middle;
-		transition: transform 0.15s cubic-bezier(0.2, 0.7, 0.3, 1);
+		box-shadow: inset 0 0 0 1.5px var(--state-border);
+		font-size: 0.9rem;
 	}
-	/* A success, shaded by how long it took: shallow water for its
-	   quickest runs, deep for its slowest. */
+	/* A success, shaded by how long it took: shallow for its quickest
+	   runs, deep for its slowest. No outline: the fill is the message. */
 	.cell.shaded,
 	.swatch.shaded {
 		background: color-mix(in oklab, var(--deep) calc(var(--depth) * 100%), var(--shallow));
-		border-color: color-mix(in oklab, var(--deep) calc(var(--depth) * 100%), var(--shallow-edge));
+		box-shadow: none;
 	}
 	.cell.deep {
 		--state-fg: var(--deep-ink);
+	}
+	td a:hover .cell,
+	th a:hover .cell,
+	a:focus-visible .cell {
+		outline: 2px solid var(--text);
+		outline-offset: 1px;
 	}
 	/* Still running: a slow, steady pulse. */
 	.cell.pulse {
@@ -184,11 +198,15 @@
 	}
 	@keyframes pulse {
 		0% {
-			box-shadow: 0 0 0 0 color-mix(in srgb, var(--state-border) 70%, transparent);
+			box-shadow:
+				inset 0 0 0 1.5px var(--state-border),
+				0 0 0 0 color-mix(in srgb, var(--state-border) 70%, transparent);
 		}
 		70%,
 		100% {
-			box-shadow: 0 0 0 7px transparent;
+			box-shadow:
+				inset 0 0 0 1.5px var(--state-border),
+				0 0 0 6px transparent;
 		}
 	}
 	.legend {
@@ -202,28 +220,13 @@
 		display: inline-block;
 		width: 0.9rem;
 		height: 0.9rem;
-		border-radius: 50%;
-		border: 2px solid;
+		border-radius: 3px;
 	}
 	.ramp {
 		display: inline-block;
 		width: 3.5rem;
-		height: 0.5rem;
+		height: 0.9rem;
 		border-radius: 3px;
 		background: linear-gradient(90deg, var(--shallow), var(--deep));
-	}
-	/* Room for a finger on phones, without spreading the grid on desks. */
-	@media (pointer: coarse) {
-		.grid td a,
-		.grid th.col a {
-			display: inline-grid;
-			min-width: 2.75rem;
-			min-height: 2.75rem;
-			place-items: center;
-		}
-	}
-	td a:hover .cell,
-	th a:hover .cell {
-		transform: scale(1.18);
 	}
 </style>

@@ -95,7 +95,7 @@
 }
 @media (prefers-color-scheme: dark) {
 	:root {
-		--shallow: #16302a;
+		--shallow: #1f4639;
 		--shallow-edge: #2e6b58;
 		--deep: #4fd1a0;
 		--deep-ink: #06251a;

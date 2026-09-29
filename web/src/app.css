@@ -85,6 +85,22 @@
 .state-queued { --state-bg: #e4e3dc; --state-fg: #454c47; --state-border: #9da49c; }
 .state-up_for_retry { --state-bg: #ecead0; --state-fg: #514c00; --state-border: #aaa23a; }
 .state-skipped { --state-bg: #ebe8e0; --state-fg: #5b625c; --state-border: #c4c0b4; }
+/* Successes shaded by duration: shallow to deep. Ink flips on the deep
+   end so the tick stays legible. */
+:root {
+	--shallow: #e1f3ea;
+	--shallow-edge: #7cc2a6;
+	--deep: #0f5c44;
+	--deep-ink: #ffffff;
+}
+@media (prefers-color-scheme: dark) {
+	:root {
+		--shallow: #16302a;
+		--shallow-edge: #2e6b58;
+		--deep: #4fd1a0;
+		--deep-ink: #06251a;
+	}
+}
 .state-pending,
 .state-none { --state-bg: var(--slab); --state-fg: var(--muted); --state-border: var(--border-strong); }
 @media (prefers-color-scheme: dark) {

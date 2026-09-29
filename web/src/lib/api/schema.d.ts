@@ -1104,6 +1104,14 @@ export interface components {
             tasks: string[];
         };
         GridCell: {
+            /** Format: date-time */
+            ended_at?: string | null;
+            /**
+             * Format: date-time
+             * @description When the latest attempt started and ended (the UI shades a cell by
+             *     how long it took).
+             */
+            started_at?: string | null;
             state: components["schemas"]["TaskState"];
             /** Format: int32 */
             try_number: number;

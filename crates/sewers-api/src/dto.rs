@@ -425,6 +425,10 @@ pub struct TaskRunList {
 pub struct GridCell {
     pub state: TaskState,
     pub try_number: u32,
+    /// When the latest attempt started and ended (the UI shades a cell by
+    /// how long it took).
+    pub started_at: Option<DateTime<Utc>>,
+    pub ended_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]

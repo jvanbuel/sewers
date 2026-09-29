@@ -91,3 +91,19 @@ export function columnLabels(
 		return label;
 	});
 }
+
+/**
+ * How deep to shade each of a task's durations: 0 for its quickest, 1 for
+ * its slowest, on a log scale (twice as slow is the same step at any
+ * size). The scale spans at least a factor of 4, so jitter between runs
+ * of about the same length stays light instead of looking like drift.
+ * Missing durations stay missing.
+ */
+export function durationDepths(ms: (number | null)[]): (number | null)[] {
+	const logs = ms.map((m) => (m === null ? null : Math.log(Math.max(1, m))));
+	const known = logs.filter((l): l is number => l !== null);
+	if (known.length === 0) return logs;
+	const lo = Math.min(...known);
+	const span = Math.max(Math.max(...known) - lo, Math.log(4));
+	return logs.map((l) => (l === null ? null : Math.round(((l - lo) / span) * 1000) / 1000));
+}

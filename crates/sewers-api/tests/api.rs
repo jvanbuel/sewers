@@ -526,6 +526,33 @@ async fn grid_shows_recent_runs_by_task() {
     assert_eq!(runs[1]["tasks"]["clean"]["try_number"], 1);
 }
 
+#[tokio::test]
+async fn grid_cells_say_when_their_task_ran() {
+    let api = Api::seeded().await;
+    let t0 = chrono::DateTime::parse_from_rfc3339("2026-09-29T12:00:00Z")
+        .unwrap()
+        .to_utc();
+    let mut clean = TaskInstance::new("clean");
+    clean.state = TaskState::Success;
+    clean.try_number = 1;
+    clean.started_at = Some(t0);
+    clean.ended_at = Some(t0 + chrono::TimeDelta::seconds(42));
+    api.store
+        .commit_batch("r3", vec![(TaskState::Pending, clean)])
+        .await
+        .unwrap();
+    let grid = api.get_ok("/api/v1/dags/etl/grid?limit=1").await;
+    let cell = &grid["runs"][0]["tasks"]["clean"];
+    assert_eq!(cell["started_at"], "2026-09-29T12:00:00Z");
+    assert_eq!(cell["ended_at"], "2026-09-29T12:00:42Z");
+    // Not started: neither.
+    let pending = &grid["runs"][0]["tasks"]["report"];
+    assert!(
+        pending.get("started_at").is_none_or(|v| v.is_null()),
+        "{pending}"
+    );
+}
+
 // --- OpenAPI ---
 
 #[tokio::test]

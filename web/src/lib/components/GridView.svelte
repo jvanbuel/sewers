@@ -1,11 +1,28 @@
 <script lang="ts">
 	import type { Grid } from '../api';
-	import { columnLabels, formatTime, stateLabel } from '../format';
+	import { columnLabels, duration, durationDepths, formatTime, stateLabel } from '../format';
 	import { prefs } from '../prefs.svelte';
 	import StateMark from './StateMark.svelte';
 
 	let { grid }: { grid: Grid } = $props();
 	const labels = $derived(columnLabels(grid.runs.map((r) => r.run), prefs.tz));
+
+	/** How long a finished attempt took, in ms. */
+	const took = (c: { started_at?: string | null; ended_at?: string | null }) =>
+		c.started_at && c.ended_at ? Date.parse(c.ended_at) - Date.parse(c.started_at) : null;
+	/** Per task, per run: how deep to shade its success, against the
+	 *  task's other successes in view. */
+	const depths = $derived(
+		Object.fromEntries(
+			grid.tasks.map((task) => {
+				const cells = grid.runs.map((r) => r.tasks[task]);
+				const ds = durationDepths(
+					cells.map((c) => (c?.state === 'success' ? took(c) : null))
+				);
+				return [task, ds];
+			})
+		)
+	);
 </script>
 
 <div class="scroll slab">
@@ -36,19 +53,26 @@
 			{#each grid.tasks as task (task)}
 				<tr>
 					<th scope="row">{task}</th>
-					{#each grid.runs as r (r.run.run_id)}
+					{#each grid.runs as r, i (r.run.run_id)}
 						{@const cell = r.tasks[task]}
 						<td>
 							{#if cell}
+								{@const depth = depths[task][i]}
 								{@const label = `${task} in ${r.run.run_id}: ${stateLabel(cell.state)}${
 									cell.try_number > 1 ? ` (attempt ${cell.try_number})` : ''
-								}`}
+								}${depth !== null ? `, took ${duration(cell.started_at ?? null, cell.ended_at ?? null)}` : ''}`}
 								<a
 									href="/runs/{encodeURIComponent(r.run.run_id)}?task={encodeURIComponent(task)}"
 									aria-label={label}
 								>
-									<span class="cell state-{cell.state}" title={label}
-										><StateMark state={cell.state} /></span
+									<span
+										class="cell state-{cell.state}"
+										class:shaded={depth !== null}
+										class:deep={depth !== null && depth > 0.55}
+										class:pulse={cell.state === 'running'}
+										data-depth={depth}
+										style:--depth={depth}
+										title={label}><StateMark state={cell.state} /></span
 									>
 								</a>
 							{/if}
@@ -59,6 +83,12 @@
 		</tbody>
 	</table>
 </div>
+<p class="legend small muted">
+	<span class="swatch shaded" style:--depth="0"></span> quick
+	<span class="ramp" aria-hidden="true"></span>
+	<span class="swatch shaded deep" style:--depth="1"></span> slow: how long each success took,
+	against the task's other runs here (log scale). Running tasks pulse.
+</p>
 
 <style>
 	/* A logbook: a row per task, a column per run, and a cover per task
@@ -137,6 +167,50 @@
 		font-size: 0.95rem;
 		vertical-align: middle;
 		transition: transform 0.15s cubic-bezier(0.2, 0.7, 0.3, 1);
+	}
+	/* A success, shaded by how long it took: shallow water for its
+	   quickest runs, deep for its slowest. */
+	.cell.shaded,
+	.swatch.shaded {
+		background: color-mix(in oklab, var(--deep) calc(var(--depth) * 100%), var(--shallow));
+		border-color: color-mix(in oklab, var(--deep) calc(var(--depth) * 100%), var(--shallow-edge));
+	}
+	.cell.deep {
+		--state-fg: var(--deep-ink);
+	}
+	/* Still running: a slow, steady pulse. */
+	.cell.pulse {
+		animation: pulse 1.8s ease-in-out infinite;
+	}
+	@keyframes pulse {
+		0% {
+			box-shadow: 0 0 0 0 color-mix(in srgb, var(--state-border) 70%, transparent);
+		}
+		70%,
+		100% {
+			box-shadow: 0 0 0 7px transparent;
+		}
+	}
+	.legend {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.35rem;
+		margin: 0.6rem 0 0;
+	}
+	.swatch {
+		display: inline-block;
+		width: 0.9rem;
+		height: 0.9rem;
+		border-radius: 50%;
+		border: 2px solid;
+	}
+	.ramp {
+		display: inline-block;
+		width: 3.5rem;
+		height: 0.5rem;
+		border-radius: 3px;
+		background: linear-gradient(90deg, var(--shallow), var(--deep));
 	}
 	/* Room for a finger on phones, without spreading the grid on desks. */
 	@media (pointer: coarse) {

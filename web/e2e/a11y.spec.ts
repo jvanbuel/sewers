@@ -31,14 +31,15 @@ async function audit(page: Page, where: string) {
 }
 
 /** WCAG 2.2.2: nothing moves on its own for more than five seconds,
- *  except the mark of a task that is running (a status indicator). */
+ *  except what shows a task is running (a live status indicator; reduced
+ *  motion stills it too). */
 async function stillAfterFiveSeconds(page: Page, where: string) {
 	const endless = await page.evaluate(() =>
 		document
 			.getAnimations()
 			.filter((a) => a.effect?.getComputedTiming().iterations === Infinity)
 			.map((a) => (a.effect as KeyframeEffect).target)
-			.filter((el) => !el?.closest('[data-mark="running"]'))
+			.filter((el) => !el?.closest('[data-mark="running"], .state-running'))
 			.map((el) => (el ? `${el.tagName.toLowerCase()}.${[...el.classList].join('.')}` : '?'))
 	);
 	expect(endless, where).toEqual([]);

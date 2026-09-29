@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { columnLabels, duration, formatTime, plural, shortKey, stateLabel } from './format';
+import { columnLabels, duration, durationDepths, formatTime, plural, shortKey, stateLabel } from './format';
 
 describe('duration', () => {
 	it('is compact and human', () => {
@@ -102,5 +102,21 @@ describe('columnLabels', () => {
 			{ day: null, time: '09-20' },
 			{ day: null, time: 'eu' }
 		]);
+	});
+});
+
+describe('durationDepths', () => {
+	it('shades a task\'s runs from its quickest to its slowest, on a log scale', () => {
+		expect(durationDepths([1000, 2000, 4000, null])).toEqual([0, 0.5, 1, null]);
+		expect(durationDepths([60_000, 120_000, 240_000, 480_000])).toEqual([0, 0.333, 0.667, 1]);
+	});
+
+	it('keeps jitter light: under 4x apart spans less than the whole range', () => {
+		const [a, b] = durationDepths([1000, 1100]) as number[];
+		expect(a).toBe(0);
+		expect(b).toBeGreaterThan(0.05);
+		expect(b).toBeLessThan(0.1);
+		expect(durationDepths([5000])).toEqual([0]);
+		expect(durationDepths([])).toEqual([]);
 	});
 });

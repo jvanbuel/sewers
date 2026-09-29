@@ -3669,6 +3669,21 @@
           "try_number"
         ],
         "properties": {
+          "ended_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "started_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the latest attempt started and ended (the UI shades a cell by\nhow long it took)."
+          },
           "state": {
             "$ref": "#/components/schemas/TaskState"
           },

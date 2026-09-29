@@ -134,6 +134,21 @@
 		stroke: var(--text);
 		stroke-width: 3;
 	}
+	/* A running task pulses. */
+	.node.state-running .cover {
+		animation: pulse 1.8s ease-in-out infinite;
+	}
+	@keyframes pulse {
+		0%,
+		100% {
+			stroke-width: 2.5;
+			stroke-opacity: 1;
+		}
+		50% {
+			stroke-width: 6;
+			stroke-opacity: 0.45;
+		}
+	}
 	/* Keyboard focus shows as a ring round the cover. */
 	.node:focus-visible .cover {
 		stroke: var(--accent);

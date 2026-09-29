@@ -242,6 +242,46 @@ describe("GridView", () => {
   });
 });
 
+describe("GridView durations", () => {
+  const at = (s: number) => new Date(Date.UTC(2026, 8, 29, 12, 0, s)).toISOString();
+  const took = (secs: number) => ({
+    state: "success" as const,
+    try_number: 1,
+    started_at: at(0),
+    ended_at: at(secs),
+  });
+  const grid: Grid = {
+    tasks: ["load"],
+    runs: [
+      { run: run("etl__4", "running"), tasks: { load: { state: "running", try_number: 1, started_at: at(0) } } },
+      { run: run("etl__3", "success"), tasks: { load: took(8) } },
+      { run: run("etl__2", "success"), tasks: { load: took(4) } },
+      { run: run("etl__1", "success"), tasks: { load: took(2) } },
+    ],
+  };
+
+  it("shades each success by how long it took, against the task's other runs", () => {
+    render(GridView, { grid });
+    const depth = (title: string) => screen.getByTitle(title).getAttribute("data-depth");
+    expect(depth("load in etl__1: success, took 2s")).toBe("0");
+    expect(depth("load in etl__2: success, took 4s")).toBe("0.5");
+    expect(depth("load in etl__3: success, took 8s")).toBe("1");
+    expect(screen.getByTitle("load in etl__3: success, took 8s")).toHaveClass("deep");
+  });
+
+  it("makes a running task pulse", () => {
+    render(GridView, { grid });
+    expect(screen.getByTitle("load in etl__4: running")).toHaveClass("pulse");
+    expect(screen.getByTitle("load in etl__1: success, took 2s")).not.toHaveClass("pulse");
+  });
+
+  it("says what the shades mean", () => {
+    render(GridView, { grid });
+    expect(screen.getByText(/quick/i)).toBeInTheDocument();
+    expect(screen.getByText(/slow/i)).toBeInTheDocument();
+  });
+});
+
 describe("StateBadge", () => {
   it("names the state and draws its mark", () => {
     const { container } = render(StateBadge, { state: "up_for_retry" });

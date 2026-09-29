@@ -442,6 +442,8 @@ pub(crate) async fn get_grid(
                     let cell = GridCell {
                         state: ti.state.into(),
                         try_number: ti.try_number,
+                        started_at: ti.started_at,
+                        ended_at: ti.ended_at,
                     };
                     (id, cell)
                 })

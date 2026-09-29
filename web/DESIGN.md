@@ -44,6 +44,17 @@ Rules that keep it passing:
   task is a focusable button.
 - Reduced motion stills everything.
 
+## Durations in the grid
+
+A success in the grid is shaded by how long it took, against the same
+task's other runs in view, on a log scale (`durationDepths` in
+`src/lib/format.ts`): shallow for its quickest, deep for its slowest, so
+drift shows as a row darkening run by run. The scale spans at least a
+factor of 4, so jitter stays light. Ink flips to light on the deep end.
+In dark mode "deep" is brighter and more saturated. A running task
+pulses (grid and graph); reduced motion stills it. The legend under the
+grid says so.
+
 ## Tokens (`src/app.css`)
 
 | Token | Role |
@@ -57,6 +68,7 @@ Rules that keep it passing:
 | `--enamel`, `--enamel-rim`, `--enamel-ink` | Plaques |
 | `--iron`, `--iron-2`, `--iron-text`, `--iron-muted`, `--grate` | The ceiling (dark in both lights) |
 | `.state-*` (`--state-bg/fg/border`) | Task and run states |
+| `--shallow`, `--shallow-edge`, `--deep`, `--deep-ink` | A success's shade, quick to slow |
 
 ## Type
 

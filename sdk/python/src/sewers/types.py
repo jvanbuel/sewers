@@ -129,6 +129,9 @@ class ProcessRun(TypedDict):
     cwd: NotRequired[str | None]
     #: Environment variables, next to the `SEWERS_*` ones.
     env: NotRequired[dict[str, str]]
+    #: On a timeout or cancellation, how long the task has between SIGTERM
+    #: and SIGKILL to clean up (default 10s).
+    kill_grace: NotRequired[int | str | None]
 
 
 class WasmRunPreopen(TypedDict):
@@ -550,6 +553,7 @@ def process(
     *,
     cwd: str | None = None,
     env: dict[str, str] | None = None,
+    kill_grace: int | str | None = None,
 ) -> ProcessRun:
     """Runs a program on the scheduler's host, in its own process group.
 
@@ -559,11 +563,14 @@ def process(
         command: Program followed by its arguments. Not interpreted by a shell.
         cwd: Working directory, relative to the DAG file.
         env: Environment variables, next to the `SEWERS_*` ones.
+        kill_grace: On a timeout or cancellation, how long the task has between SIGTERM
+            and SIGKILL to clean up (default 10s).
     """
     settings = {
         "command": command,
         "cwd": cwd,
         "env": env,
+        "kill_grace": kill_grace,
     }
     return cast(ProcessRun, _run("process", settings))
 

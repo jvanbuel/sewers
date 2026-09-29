@@ -459,6 +459,27 @@
               "description": "Environment variables, next to the `SEWERS_*` ones.",
               "type": "object"
             },
+            "kill_grace": {
+              "anyOf": [
+                {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "pattern": "^([0-9]+[dhms])+$",
+                      "type": "string"
+                    }
+                  ],
+                  "description": "Whole seconds (`90`), or amounts with units `d`, `h`, `m`, `s` (`\"5m\"`, `\"1h30m\"`)."
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "On a timeout or cancellation, how long the task has between SIGTERM\nand SIGKILL to clean up (default 10s)."
+            },
             "type": {
               "const": "process"
             }

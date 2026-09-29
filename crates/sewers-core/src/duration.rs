@@ -5,7 +5,7 @@
 use serde::{Deserialize, Deserializer};
 
 /// The schema of a duration, for [`crate::schema`].
-pub(crate) struct Schema;
+pub struct Schema;
 
 impl schemars::JsonSchema for Schema {
     fn schema_name() -> std::borrow::Cow<'static, str> {
@@ -61,7 +61,7 @@ pub fn parse(text: &str) -> Result<u64, String> {
 }
 
 /// For `#[serde(deserialize_with)]` on an `Option<u64>` of seconds.
-pub(crate) fn opt<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+pub fn opt<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Raw {

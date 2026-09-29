@@ -6,12 +6,15 @@
 //!   command: [sh, -c, "echo hi"]   # argv; no implicit shell
 //!   env: { REGION: eu }
 //!   cwd: work                      # relative to the DAG file
+//!   kill_grace: 30s                # SIGTERM to SIGKILL (default 10s)
 //! ```
 //!
-//! Each task leads its own process group, so a timeout or cancellation kills
-//! everything it spawned, not just the direct child. On Linux it also kills
-//! the processes that left the group (`setsid`, daemons) but still carry
-//! the attempt's `SEWERS_ATTEMPT_ID` in their environment.
+//! Each task leads its own process group, so a timeout or cancellation
+//! stops everything it spawned, not just the direct child: SIGTERM first,
+//! then SIGKILL once `kill_grace` has passed. On Linux it also stops the
+//! processes that left the group (`setsid`, daemons) but still carry the
+//! attempt's `SEWERS_ATTEMPT_ID` in their environment (signalled through
+//! pidfds, so never a process that reused a pid).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -36,6 +39,15 @@ pub struct ProcessConfig {
     /// Working directory, relative to the DAG file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<PathBuf>,
+    /// On a timeout or cancellation, how long the task has between SIGTERM
+    /// and SIGKILL to clean up (default 10s).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "sewers_core::duration::opt"
+    )]
+    #[schemars(with = "Option<sewers_core::duration::Schema>")]
+    pub kill_grace: Option<u64>,
 }
 
 /// The `process` runner.
@@ -105,7 +117,7 @@ async fn run_process(spec: &ProcessConfig, ctx: &TaskContext) -> TaskOutcome {
     #[cfg(unix)]
     cmd.process_group(0);
 
-    let mut child = match cmd.spawn() {
+    let child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
             // A missing or forbidden program won't appear by retrying.
@@ -119,30 +131,34 @@ async fn run_process(spec: &ProcessConfig, ctx: &TaskContext) -> TaskOutcome {
         }
     };
 
-    // Kills the group if this future is dropped (timeout or cancellation)
-    // before the child has been reaped.
-    let mut group = GroupKillGuard {
+    let grace = spec
+        .kill_grace
+        .map_or(DEFAULT_KILL_GRACE, std::time::Duration::from_secs);
+    // Stops the attempt's processes if this future is dropped
+    // (cancellation) before the child has been reaped.
+    let mut attempt = Attempt {
         pgid: child.id(),
+        child: Some(child),
         marker: format!("SEWERS_ATTEMPT_ID={}", ctx.attempt_id()),
+        grace,
     };
 
     let status = match ctx.timeout {
-        Some(limit) => match tokio::time::timeout(limit, child.wait()).await {
+        Some(limit) => match tokio::time::timeout(limit, attempt.wait()).await {
             Ok(status) => status,
             Err(_) => {
-                group.kill();
-                let _ = child.kill().await;
+                attempt.stop().await;
                 return TaskOutcome::failed_as(
                     FailureKind::Timeout,
                     format!("timed out after {}s", limit.as_secs_f64()),
                 );
             }
         },
-        None => child.wait().await,
+        None => attempt.wait().await,
     };
     // The leader is reaped: its pgid may be reused, and processes the task
-    // deliberately left running when it ended are not ours to kill.
-    group.disarm();
+    // deliberately left running when it ended are not ours to stop.
+    attempt.disarm();
 
     match status {
         Ok(s) if s.success() => TaskOutcome::Success,
@@ -156,44 +172,142 @@ async fn run_process(spec: &ProcessConfig, ctx: &TaskContext) -> TaskOutcome {
     }
 }
 
-/// Kills an attempt's processes: its process group, and (on Linux) those
-/// that left it but carry `marker` (`SEWERS_ATTEMPT_ID=…`) in their
-/// environment.
-struct GroupKillGuard {
+/// How long a task has to clean up between SIGTERM and SIGKILL, unless
+/// its `kill_grace` says otherwise.
+const DEFAULT_KILL_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// An attempt's processes: the child leading its process group, and (on
+/// Linux) those that left the group but carry `marker`
+/// (`SEWERS_ATTEMPT_ID=…`) in their environment. Stopping them sends
+/// SIGTERM, gives them `grace` to exit, then sends SIGKILL.
+struct Attempt {
+    child: Option<tokio::process::Child>,
     pgid: Option<u32>,
     marker: String,
+    grace: std::time::Duration,
 }
 
-impl GroupKillGuard {
-    fn kill(&mut self) {
-        let Some(pgid) = self.pgid.take() else {
+impl Attempt {
+    async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.child
+            .as_mut()
+            .expect("waited on before being stopped")
+            .wait()
+            .await
+    }
+
+    /// Stops the processes, taking up to the grace period.
+    async fn stop(&mut self) {
+        let Some(child) = self.child.take() else {
             return;
         };
-        #[cfg(unix)]
-        if let Ok(pgid) = libc::pid_t::try_from(pgid) {
-            // SAFETY: plain syscall; a negative pid targets the process group.
-            unsafe {
-                libc::kill(-pgid, libc::SIGKILL);
-            }
-        }
-        #[cfg(target_os = "linux")]
-        kill_marked(self.marker.as_bytes());
-        #[cfg(not(target_os = "linux"))]
-        let _ = (pgid, &self.marker);
+        let pgid = self.pgid.take();
+        stop(child, pgid, self.marker.clone(), self.grace).await;
     }
 
     fn disarm(&mut self) {
+        self.child = None;
         self.pgid = None;
     }
 }
 
-/// Kills every process whose environment has the entry `marker`, until a
-/// pass finds no new one (one may fork while we look). Processes that
-/// cleared their environment, or run as another user, are out of reach.
+impl Drop for Attempt {
+    fn drop(&mut self) {
+        let Some(child) = self.child.take() else {
+            return;
+        };
+        let pgid = self.pgid.take();
+        let marker = std::mem::take(&mut self.marker);
+        // Dropping can't wait out the grace: a task of its own does.
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(stop(child, pgid, marker, self.grace));
+            }
+            // No runtime (it is shutting down): no grace.
+            Err(_) => {
+                signal_all(pgid, marker.as_bytes(), Signal::Kill);
+                drop(child);
+            }
+        }
+    }
+}
+
+/// SIGTERM, up to `grace` for the child to exit, then SIGKILL, for the
+/// group and the marked processes. If this is itself dropped (the runtime
+/// shuts down during the grace), everything is killed at once.
+async fn stop(
+    mut child: tokio::process::Child,
+    pgid: Option<u32>,
+    marker: String,
+    grace: std::time::Duration,
+) {
+    struct KillOnDrop(Option<(Option<u32>, String)>);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            if let Some((pgid, marker)) = self.0.take() {
+                signal_all(pgid, marker.as_bytes(), Signal::Kill);
+            }
+        }
+    }
+    let mut hard = KillOnDrop(Some((pgid, marker.clone())));
+    signal_off_thread(pgid, marker.clone(), Signal::Term).await;
+    let _ = tokio::time::timeout(grace, child.wait()).await;
+    signal_off_thread(pgid, marker, Signal::Kill).await;
+    hard.0 = None;
+    // Reaps the leader (and kills it, if it outlived the group kill).
+    let _ = child.kill().await;
+}
+
+#[derive(Clone, Copy)]
+enum Signal {
+    Term,
+    Kill,
+}
+
+impl Signal {
+    #[cfg(unix)]
+    fn number(self) -> libc::c_int {
+        match self {
+            Signal::Term => libc::SIGTERM,
+            Signal::Kill => libc::SIGKILL,
+        }
+    }
+}
+
+/// [`signal_all`] on the blocking pool: the `/proc` sweep reads files.
+async fn signal_off_thread(pgid: Option<u32>, marker: String, signal: Signal) {
+    let swept = tokio::task::spawn_blocking(move || signal_all(pgid, marker.as_bytes(), signal));
+    let _ = swept.await;
+}
+
+/// Sends `signal` to the process group `pgid` and (on Linux) to the
+/// processes carrying `marker`.
+fn signal_all(pgid: Option<u32>, marker: &[u8], signal: Signal) {
+    #[cfg(unix)]
+    if let Some(pgid) = pgid.and_then(|p| libc::pid_t::try_from(p).ok()) {
+        // SAFETY: plain syscall; a negative pid targets the process group.
+        unsafe {
+            libc::kill(-pgid, signal.number());
+        }
+    }
+    #[cfg(target_os = "linux")]
+    signal_marked(marker, signal);
+    #[cfg(not(target_os = "linux"))]
+    let _ = (pgid, marker, signal);
+}
+
+/// Signals every process whose environment has the entry `marker`. A
+/// SIGKILL sweep repeats until a pass finds no new one (one may fork while
+/// we look). Processes that cleared their environment, or run as another
+/// user, are out of reach.
+///
+/// Each is signalled through a pidfd opened before its environment is
+/// read: if it exits and its pid is reused meanwhile, the signal goes
+/// nowhere rather than to the newcomer.
 #[cfg(target_os = "linux")]
-fn kill_marked(marker: &[u8]) {
+fn signal_marked(marker: &[u8], signal: Signal) {
     let me = std::process::id();
-    let mut killed = std::collections::HashSet::new();
+    let mut signalled = std::collections::HashSet::new();
     loop {
         let Ok(procs) = std::fs::read_dir("/proc") else {
             return;
@@ -207,30 +321,68 @@ fn kill_marked(marker: &[u8]) {
             else {
                 continue;
             };
-            if pid as u32 == me || killed.contains(&pid) {
+            if pid as u32 == me || signalled.contains(&pid) {
                 continue;
             }
+            let pidfd = PidFd::open(pid);
             let Ok(environ) = std::fs::read(format!("/proc/{pid}/environ")) else {
                 continue;
             };
             if environ.split(|b| *b == 0).any(|e| e == marker) {
-                // SAFETY: plain syscall on a pid that just carried the marker.
-                unsafe {
-                    libc::kill(pid, libc::SIGKILL);
+                match &pidfd {
+                    Some(fd) => fd.signal(signal.number()),
+                    // No pidfds (Linux before 5.3): by pid.
+                    // SAFETY: plain syscall on a pid that just carried the
+                    // marker (it may have been reused since: the pidfd
+                    // above rules that out where it can).
+                    None => unsafe {
+                        libc::kill(pid, signal.number());
+                    },
                 }
-                killed.insert(pid);
+                signalled.insert(pid);
                 found = true;
             }
         }
-        if !found {
+        if !found || matches!(signal, Signal::Term) {
             return;
         }
     }
 }
 
-impl Drop for GroupKillGuard {
+/// A process file descriptor: names one process, never a later one with
+/// the same pid.
+#[cfg(target_os = "linux")]
+struct PidFd(libc::c_int);
+
+#[cfg(target_os = "linux")]
+impl PidFd {
+    fn open(pid: libc::pid_t) -> Option<Self> {
+        // SAFETY: plain syscall; the result is a new fd we own, or -1.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        (fd >= 0).then(|| Self(fd as libc::c_int))
+    }
+
+    fn signal(&self, signal: libc::c_int) {
+        // SAFETY: plain syscall on an fd we own; no siginfo.
+        unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                self.0,
+                signal,
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for PidFd {
     fn drop(&mut self) {
-        self.kill();
+        // SAFETY: closes the fd this owns, once.
+        unsafe {
+            libc::close(self.0);
+        }
     }
 }
 
@@ -317,6 +469,7 @@ mod tests {
             command: vec!["sh".into(), "-c".into(), script.into()],
             env: [("GREETING".to_string(), "hi".to_string())].into(),
             cwd: None,
+            kill_grace: None,
         }
     }
 
@@ -363,6 +516,7 @@ mod tests {
             command: vec!["/no/such/program".into()],
             env: Default::default(),
             cwd: None,
+            kill_grace: None,
         };
         let out = run_process(&missing, &ctx(dir.path(), None)).await;
         assert!(
@@ -380,6 +534,7 @@ mod tests {
                 command: vec!["sleep".into(), "30".into()],
                 env: Default::default(),
                 cwd: None,
+                kill_grace: None,
             },
             &ctx(dir.path(), Some(Duration::from_millis(200))),
         )
@@ -388,6 +543,81 @@ mod tests {
             matches!(out, TaskOutcome::Failed(f) if f.reason.contains("timed out") && f.kind == FailureKind::Timeout)
         );
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    /// A shell that, on SIGTERM, writes `cleaned` and exits.
+    #[cfg(unix)]
+    fn cleans_up(dir: &std::path::Path, grace: u64) -> ProcessConfig {
+        ProcessConfig {
+            command: vec![
+                "sh".into(),
+                "-c".into(),
+                "trap 'echo done > cleaned; exit 1' TERM; sleep 30 & wait".into(),
+            ],
+            env: Default::default(),
+            cwd: Some(dir.to_owned()),
+            kill_grace: Some(grace),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_timed_out_task_may_clean_up_before_it_is_killed() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = Instant::now();
+        let out = run_process(
+            &cleans_up(dir.path(), 10),
+            &ctx(dir.path(), Some(Duration::from_millis(300))),
+        )
+        .await;
+        assert!(
+            matches!(out, TaskOutcome::Failed(ref f) if f.kind == FailureKind::Timeout),
+            "{out:?}"
+        );
+        assert!(dir.path().join("cleaned").exists(), "no SIGTERM first");
+        // Done as soon as it exited, not after the whole grace.
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_task_that_ignores_sigterm_is_killed_after_its_grace() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = ProcessConfig {
+            command: vec![
+                "sh".into(),
+                "-c".into(),
+                "trap '' TERM; while true; do sleep 0.1; done".into(),
+            ],
+            env: Default::default(),
+            cwd: None,
+            kill_grace: Some(1),
+        };
+        let start = Instant::now();
+        let out = run_process(&spec, &ctx(dir.path(), Some(Duration::from_millis(300)))).await;
+        assert!(matches!(out, TaskOutcome::Failed(ref f) if f.kind == FailureKind::Timeout));
+        let took = start.elapsed();
+        assert!(took >= Duration::from_secs(1), "no grace: {took:?}");
+        assert!(took < Duration::from_secs(5), "{took:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancelled_task_may_clean_up_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = cleans_up(dir.path(), 10);
+        let c = ctx(dir.path(), None);
+        let task = tokio::spawn(async move { run_process(&spec, &c).await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        task.abort();
+        let _ = task.await;
+        for _ in 0..100 {
+            if dir.path().join("cleaned").exists() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("no SIGTERM first");
     }
 
     /// True while `pid` exists and is not a zombie awaiting reaping.
@@ -437,6 +667,7 @@ mod tests {
             ],
             env: Default::default(),
             cwd: Some(dir.to_owned()),
+            kill_grace: None,
         }
     }
 
@@ -480,6 +711,7 @@ mod tests {
             ],
             env: Default::default(),
             cwd: Some(dir.to_owned()),
+            kill_grace: None,
         }
     }
 
@@ -542,6 +774,7 @@ mod tests {
             ],
             env: Default::default(),
             cwd: Some(dir.path().to_owned()),
+            kill_grace: None,
         };
         assert_eq!(
             run_process(&spec, &ctx(dir.path(), None)).await,

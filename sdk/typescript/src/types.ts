@@ -84,6 +84,11 @@ export interface ProcessRun {
   cwd?: string | null;
   /** Environment variables, next to the `SEWERS_*` ones. */
   env?: Record<string, string>;
+  /**
+   * On a timeout or cancellation, how long the task has between SIGTERM
+   * and SIGKILL to clean up (default 10s).
+   */
+  killGrace?: number | string | null;
 }
 
 export interface WasmRunPreopen {
@@ -383,7 +388,7 @@ const RECORDS: Record<string, RecordShape> = {
   EmptyRun: { fields: { type: ["type", null] }, tag: ["type", "empty"] },
   K8sRunResources: { fields: { limits: ["limits", null], requests: ["requests", null] } },
   K8sRun: { fields: { type: ["type", null], image: ["image", null], args: ["args", null], command: ["command", null], context: ["context", null], env: ["env", null], imagePullPolicy: ["image_pull_policy", null], labels: ["labels", null], namespace: ["namespace", null], nodeSelector: ["node_selector", null], pullTimeoutSecs: ["pull_timeout_secs", null], resources: ["resources", { union: ["K8sRunResources", null] }], serviceAccount: ["service_account", null], ttlSecs: ["ttl_secs", null] }, tag: ["type", "k8s"] },
-  ProcessRun: { fields: { type: ["type", null], command: ["command", null], cwd: ["cwd", null], env: ["env", null] }, tag: ["type", "process"] },
+  ProcessRun: { fields: { type: ["type", null], command: ["command", null], cwd: ["cwd", null], env: ["env", null], killGrace: ["kill_grace", null] }, tag: ["type", "process"] },
   WasmRunPreopen: { fields: { host: ["host", null], guest: ["guest", null], readOnly: ["read_only", null] } },
   WasmRun: { fields: { type: ["type", null], module: ["module", null], args: ["args", null], env: ["env", null], fuel: ["fuel", null], maxMemoryMb: ["max_memory_mb", null], preopens: ["preopens", { list: "WasmRunPreopen" }] }, tag: ["type", "wasm"] },
   Task: { fields: { id: ["id", null], run: ["run", "Run"], dependsOn: ["depends_on", null], maxRetryDelay: ["max_retry_delay", null], outputs: ["outputs", null], pool: ["pool", null], priority: ["priority", null], retries: ["retries", null], retryDelay: ["retry_delay", null], retryExponentialBackoff: ["retry_exponential_backoff", null], timeout: ["timeout", null], triggerRule: ["trigger_rule", null] } },

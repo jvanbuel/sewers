@@ -174,6 +174,7 @@ tasks:
       command: [sh, -c, "echo extracting"]   # argv, no implicit shell
       env: { REGION: eu }
       cwd: work                               # relative to the YAML file
+      kill_grace: 30s                         # on timeout/cancel: SIGTERM, then SIGKILL after this (default 10s)
 
   - id: transform
     depends_on: [extract]
@@ -847,10 +848,13 @@ So:
 
 ### No orphaned task processes
 
-On timeout or cancellation sewers kills the task's whole process group,
+On timeout or cancellation sewers stops the task's whole process group,
 and on Linux also every process that left it (`setsid`, a daemon forking
 twice) but still carries the attempt's `SEWERS_ATTEMPT_ID` in its
-environment: sewers looks for them in `/proc`. Only processes that cleared
+environment: sewers looks for them in `/proc`, and signals each through a
+pidfd, so never a process that reused a pid. They get SIGTERM first, to
+clean up, and SIGKILL once the task's `kill_grace` (default 10s) has
+passed (while `serve` shuts down, a second at most). Only processes that cleared
 their environment or run as another user escape that. A task that
 succeeds or fails on its own may leave processes running on purpose; they
 are left alone. If the scheduler itself is killed (`kill -9`, OOM), it can't; that is the job

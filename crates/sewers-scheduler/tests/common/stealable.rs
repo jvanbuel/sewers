@@ -28,6 +28,8 @@ pub struct Stealable {
     slow_commands: Arc<Mutex<Option<Duration>>>,
     /// Fail the next `get_dag`, as a store blip would.
     fail_get_dag: Arc<AtomicBool>,
+    /// Runs to create before creating one fails (`usize::MAX`: never).
+    runs_before_failing: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Stealable {
@@ -39,6 +41,7 @@ impl Stealable {
             as_run_ends: Arc::new(Mutex::new(None)),
             slow_commands: Arc::new(Mutex::new(None)),
             fail_get_dag: Arc::new(AtomicBool::new(false)),
+            runs_before_failing: Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX)),
         }
     }
 
@@ -57,6 +60,12 @@ impl Stealable {
         *self.as_run_ends.lock().unwrap() = Some((run_id.to_owned(), command));
     }
 
+    /// Lets `n` more runs be created, then fails the next with a backend
+    /// error (the database went away part-way).
+    pub fn fail_after_creating(&self, n: usize) {
+        self.runs_before_failing.store(n, Ordering::SeqCst);
+    }
+
     /// Makes the next `get_dag` fail with a backend error.
     pub fn fail_next_get_dag(&self) {
         self.fail_get_dag.store(true, Ordering::SeqCst);
@@ -71,6 +80,15 @@ impl Stealable {
 
 impl MetadataStore for Stealable {
     async fn create_run_with(&self, run: NewRun<'_>) -> Result<RunRecord, StoreError> {
+        let left = self.runs_before_failing.load(Ordering::SeqCst);
+        if left == 0 {
+            return Err(StoreError::backend(std::io::Error::other(
+                "connection lost (on cue)",
+            )));
+        }
+        if left != usize::MAX {
+            self.runs_before_failing.store(left - 1, Ordering::SeqCst);
+        }
         self.inner.create_run_with(run).await
     }
     async fn get_run(&self, run_id: &str) -> Result<Option<RunRecord>, StoreError> {

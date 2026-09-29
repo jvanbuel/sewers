@@ -180,6 +180,10 @@ pub async fn backfill<S: MetadataStore>(
         queued: Vec::new(),
         skipped: Vec::new(),
     };
+    // The plan first, then the record, then the runs: a failure part-way
+    // leaves runs that belong to a backfill on record (so they can be
+    // found and cancelled together), not orphans.
+    let mut planned = Vec::new();
     for p in range {
         if let Some(run_id) = active.get(&p.key) {
             backfill
@@ -192,6 +196,11 @@ pub async fn backfill<S: MetadataStore>(
             continue;
         }
         let run_id = format!("{}__{}__backfill-{id}", dag.name(), p.key);
+        backfill.queued.push(run_id.clone());
+        planned.push((run_id, p));
+    }
+    store.record_backfill(&backfill).await?;
+    for (run_id, p) in planned {
         store
             .create_run_with(
                 partition_run(&run_id, dag, &p)
@@ -200,9 +209,7 @@ pub async fn backfill<S: MetadataStore>(
                     .queued(),
             )
             .await?;
-        backfill.queued.push(run_id);
     }
-    store.record_backfill(&backfill).await?;
     Ok(backfill)
 }
 

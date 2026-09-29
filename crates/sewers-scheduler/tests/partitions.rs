@@ -278,3 +278,39 @@ async fn backfills_of_static_partitions_default_to_every_key() {
         Err(SchedulerError::Partition(_))
     ));
 }
+
+#[tokio::test]
+async fn a_backfill_that_fails_part_way_is_on_record() {
+    let env = Env::new();
+    let dag = env.daily("orders", "");
+    env.store().register_dag(dag.spec(), "test").await.unwrap();
+    let store = common::stealable::Stealable::new(env.store().clone());
+    let sched = sewers_scheduler::Scheduler::new(store.clone(), env.registry.clone(), "/logs");
+    // The database goes away after two of four runs.
+    store.fail_after_creating(2);
+    assert!(
+        sched
+            .backfill(&dag, &req(Some("2026-09-01"), Some("2026-09-04"), false))
+            .await
+            .is_err()
+    );
+    // The runs it made belong to a backfill on record: they can be found
+    // (and cancelled) together.
+    let backfills = env
+        .store()
+        .list_backfills(Some("orders"), 10)
+        .await
+        .unwrap();
+    assert_eq!(backfills.len(), 1, "{backfills:?}");
+    let made = env
+        .store()
+        .query_runs(sewers_core::RunQuery {
+            backfill: Some(backfills[0].id.clone()),
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .runs;
+    assert_eq!(made.len(), 2);
+}

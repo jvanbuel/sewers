@@ -282,7 +282,8 @@ pub struct BackfillRecord {
     /// Who asked: a user, or the tool (`cli`).
     pub by: String,
     pub created_at: DateTime<Utc>,
-    /// Ids of the runs it queued, in partition order.
+    /// Ids of the runs it queued, in partition order (recorded before
+    /// they are created: if that fails part-way, some are missing).
     pub queued: Vec<String>,
     /// Partitions it left alone, and why.
     pub skipped: Vec<(String, BackfillSkip)>,

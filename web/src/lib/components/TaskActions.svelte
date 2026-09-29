@@ -81,18 +81,13 @@
 
 <style>
 	.caption {
-		font-size: 0.7rem;
-		font-weight: 700;
-		text-transform: uppercase;
-		letter-spacing: 0.1em;
+		font-size: 0.88rem;
 		color: var(--muted);
 		margin-right: 0.25rem;
 	}
 	.caption code {
-		text-transform: none;
-		letter-spacing: 0;
 		color: var(--text);
-		font-size: 0.8rem;
+		font-size: 0.85rem;
 	}
 	.task-actions {
 		display: flex;

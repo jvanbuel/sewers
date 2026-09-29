@@ -50,6 +50,10 @@ test('a run shows its tasks and their logs, per attempt', async ({ page }) => {
 	await done.getByRole('link').first().click();
 
 	await expect(page.getByRole('heading', { name: 'Tasks' })).toBeVisible();
+	// The way back up: the DAG it is a run of.
+	await expect(
+		page.getByRole('navigation', { name: 'Breadcrumb' }).getByRole('link', { name: 'demo' })
+	).toHaveAttribute('href', '/dags/demo');
 	await page.getByRole('button', { name: 'greet', exact: true }).click();
 	await expect(page.getByTestId('log')).toContainText('hello e2e');
 	await expect(page.getByText('End of log.')).toBeVisible();
@@ -103,4 +107,10 @@ test('works at phone width', async ({ page }) => {
 		const logout = await page.getByRole('button', { name: 'Log out' }).boundingBox();
 		expect(logout && logout.x + logout.width, path).toBeLessThanOrEqual(390);
 	}
+	// A run's state is in view on a phone, not scrolled off to the side.
+	await page.goto('/runs?dag=demo');
+	const badge = page.locator('tbody tr .badge').first();
+	await expect(badge).toBeVisible({ timeout: 20_000 });
+	const box = await badge.boundingBox();
+	expect(box && box.x + box.width).toBeLessThanOrEqual(390);
 });

@@ -76,6 +76,13 @@ body {
 	-webkit-font-smoothing: antialiased;
 }
 a { color: var(--accent); text-decoration: none; }
+/* The parts the browser draws, in the drawing's colours. */
+::selection { background: color-mix(in srgb, var(--accent) 28%, transparent); color: inherit; }
+html {
+	accent-color: var(--accent);
+	caret-color: var(--accent);
+	scrollbar-color: var(--border-strong) transparent;
+}
 a:hover { text-decoration: underline; text-underline-offset: 2px; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 3px; }
 code, pre, .mono { font-family: var(--font-mono); font-size: 0.86em; }
@@ -90,23 +97,14 @@ h1 {
 	text-wrap: balance;
 	overflow-wrap: anywhere;
 }
+/* Section headings are words, not labels: sentence case, in the text
+   colour, a step above the body. */
 h2 {
-	font-size: 0.78rem;
-	font-weight: 700;
-	text-transform: uppercase;
-	letter-spacing: 0.1em;
-	color: var(--muted);
-	margin: 2rem 0 0.6rem;
-}
-/* The kind of thing a page is about, above its name. */
-.eyebrow {
-	display: block;
-	font-size: 0.72rem;
-	font-weight: 700;
-	text-transform: uppercase;
-	letter-spacing: 0.14em;
-	color: var(--accent);
-	margin-bottom: 0.35rem;
+	font-size: 1.05rem;
+	font-weight: 650;
+	line-height: 1.3;
+	color: var(--text);
+	margin: 2.25rem 0 0.75rem;
 }
 .page-head {
 	display: grid;
@@ -184,7 +182,25 @@ legend { font-size: 0.7rem; font-weight: 700; text-transform: uppercase; letter-
 .scroll { overflow-x: auto; }
 @media (max-width: 640px) {
 	h1 { font-size: 1.9rem; }
-	main table:not(.grid) { display: block; overflow-x: auto; }
+	main table:not(.grid, .stack) { display: block; overflow-x: auto; }
+	/* Lists of runs and tasks become stacked rows on phones: what it is
+	   and its state on top, the details below, labelled. */
+	table.stack thead { display: none; }
+	table.stack tbody tr {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.2rem 0.75rem;
+		padding: 0.65rem 0.25rem;
+		border-bottom: 1px solid var(--border);
+	}
+	table.stack td { display: block; padding: 0; border: 0; font-size: 0.85rem; color: var(--muted); }
+	table.stack td.lead { flex: 1 0 55%; min-width: 0; font-size: 0.95rem; color: var(--text); overflow-wrap: anywhere; }
+	table.stack td.end { margin-left: auto; }
+	table.stack td.wide { flex-basis: 100%; }
+	table.stack td[data-label]::before { content: attr(data-label) ' '; }
+	table.stack td:empty,
+	table.stack td:has(> code:empty) { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
 	* { transition: none !important; animation: none !important; }

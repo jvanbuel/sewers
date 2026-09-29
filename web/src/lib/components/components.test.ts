@@ -33,6 +33,7 @@ import RunActions from "./RunActions.svelte";
 import TaskActions from "./TaskActions.svelte";
 import TimeZoneToggle from "./TimeZoneToggle.svelte";
 import PoolTable from "./PoolTable.svelte";
+import StateBadge from "./StateBadge.svelte";
 import { prefs } from "../prefs.svelte";
 
 const run = (id: string, state: Run["state"]): Run => ({
@@ -228,6 +229,24 @@ describe("GridView", () => {
       screen.getByTitle("load in etl__1: upstream failed"),
     ).toBeInTheDocument();
   });
+
+  it("marks each state with its own shape, not colour alone", () => {
+    render(GridView, { grid });
+    const mark = (title: string) =>
+      screen.getByTitle(title).querySelector("[data-mark]")?.getAttribute("data-mark");
+    expect(mark("extract in etl__2: success")).toBe("success");
+    expect(mark("extract in etl__1: failed (attempt 3)")).toBe("failed");
+    expect(mark("load in etl__1: upstream failed")).toBe("upstream_failed");
+    expect(mark("load in etl__2: running (attempt 2)")).toBe("running");
+  });
+});
+
+describe("StateBadge", () => {
+  it("names the state and draws its mark", () => {
+    const { container } = render(StateBadge, { state: "up_for_retry" });
+    expect(container).toHaveTextContent("up for retry");
+    expect(container.querySelector('[data-mark="up_for_retry"]')).not.toBeNull();
+  });
 });
 
 describe("GraphView", () => {
@@ -257,6 +276,11 @@ describe("GraphView", () => {
     const a = container.querySelector('[data-task="a"]')!;
     expect(a.querySelector("circle.cover")).not.toBeNull();
     expect(a).toHaveTextContent("a");
+    // Its state is drawn on the cover too, not only coloured.
+    expect(a.querySelector('[data-mark="success"]')).not.toBeNull();
+    expect(
+      container.querySelector('[data-task="b"] [data-mark="running"]'),
+    ).not.toBeNull();
   });
 });
 

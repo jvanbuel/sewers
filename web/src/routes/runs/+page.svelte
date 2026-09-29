@@ -108,7 +108,7 @@
 </form>
 {#if error}<p class="error" role="alert">{error}</p>{/if}
 <div class="scroll">
-	<table>
+	<table class="stack">
 		<thead>
 			<tr
 				><th>Run</th><th>DAG</th><th>State</th><th>Partition</th><th>Logical time</th><th
@@ -119,11 +119,11 @@
 		<tbody>
 			{#each runs as run (run.run_id)}
 				<tr>
-					<td class="small"
+					<td class="small lead"
 						><a href="/runs/{encodeURIComponent(run.run_id)}" title={run.run_id}>{shortId(run)}</a></td
 					>
 					<td><a href="/dags/{encodeURIComponent(run.dag)}">{run.dag}</a></td>
-					<td><StateBadge state={run.state} /></td>
+					<td class="end"><StateBadge state={run.state} /></td>
 					<td><code>{run.partition ?? ''}</code></td>
 					<td class="small nowrap">{formatTime(run.logical_time, prefs.tz)}</td>
 					<td class="nowrap">{duration(run.started_at ?? null, run.ended_at ?? null)}</td>

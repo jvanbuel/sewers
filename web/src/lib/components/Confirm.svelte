@@ -7,7 +7,9 @@
 		onDone,
 		disabled = false,
 		danger = false,
-		primary = false
+		primary = false,
+		quiet = false,
+		text
 	}: {
 		label: string;
 		prompt: string;
@@ -17,6 +19,10 @@
 		danger?: boolean;
 		/** The page's main action. */
 		primary?: boolean;
+		/** A link-like button, for actions repeated down a table. */
+		quiet?: boolean;
+		/** What the button shows, when shorter than its `label`. */
+		text?: string;
 	} = $props();
 
 	let asking = $state(false);
@@ -49,11 +55,13 @@
 		<button
 			class:danger
 			class:primary
+			class:link={quiet}
+			aria-label={text ? label : undefined}
 			{disabled}
 			onclick={() => {
 				asking = true;
 				error = null;
-			}}>{label}</button
+			}}>{text ?? label}</button
 		>
 	{/if}
 	{#if error}<span class="error small" role="alert">{error}</span>{/if}
@@ -72,5 +80,9 @@
 	button.danger {
 		border-color: var(--danger);
 		color: var(--danger);
+	}
+	button.link.danger:hover:not(:disabled) {
+		text-decoration: underline;
+		text-underline-offset: 2px;
 	}
 </style>

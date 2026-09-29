@@ -1,5 +1,6 @@
 <script lang="ts">
-	import { formatTime } from '$lib/format';
+	import Breadcrumb from '$lib/components/Breadcrumb.svelte';
+	import { formatTime, plural } from '$lib/format';
 	import { prefs } from '$lib/prefs.svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
@@ -65,7 +66,7 @@
 	<p class="error" role="alert">{error}</p>
 {:else if dag}
 	<header class="page-head">
-		<span class="eyebrow">DAG</span>
+		<Breadcrumb trail={[{ href: '/', label: 'DAGs' }]} />
 		<h1>
 			{dag.name}
 			{#if dag.paused}<span class="tag">paused</span>{/if}
@@ -79,9 +80,7 @@
 		{#if dag.schedule}Schedule <code>{dag.schedule}</code> ({dag.timezone ?? 'UTC'}){#if dag.next_fire && !dag.paused},
 				next {formatTime(dag.next_fire, prefs.tz)}{/if}.
 		{:else}No schedule.{/if}
-		{dag.tasks.length} tasks, at most {dag.max_active_runs} active run{dag.max_active_runs === 1
-			? ''
-			: 's'}.
+		{plural(dag.tasks.length, 'task')}, at most {plural(dag.max_active_runs, 'active run')}.
 		{#if dag.partitions}Partitioned {dag.partitions}.{/if}
 		{#if dag.inputs.length}
 			Runs when

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { duration, formatTime, shortKey, stateLabel } from './format';
+import { columnLabels, duration, formatTime, plural, shortKey, stateLabel } from './format';
 
 describe('duration', () => {
 	it('is compact and human', () => {
@@ -62,5 +62,45 @@ describe('shortKey', () => {
 	it('leaves other keys alone', () => {
 		expect(shortKey('eu')).toBe('eu');
 		expect(shortKey('2026-09')).toBe('2026-09');
+	});
+});
+
+describe('plural', () => {
+	it('counts in words', () => {
+		expect(plural(1, 'task')).toBe('1 task');
+		expect(plural(3, 'task')).toBe('3 tasks');
+		expect(plural(0, 'run')).toBe('0 runs');
+	});
+});
+
+describe('columnLabels', () => {
+	const at = (iso: string, partition: string | null = null) => ({ logical_time: iso, partition });
+
+	it('names each day once, and a minute unless two runs share it', () => {
+		expect(
+			columnLabels(
+				[
+					at('2026-09-29T12:06:34Z'),
+					at('2026-09-29T12:06:32Z'),
+					at('2026-09-29T12:05:58Z'),
+					at('2026-09-28T23:59:00Z')
+				],
+				'utc'
+			)
+		).toEqual([
+			{ day: '09-29', time: '12:06:34' },
+			{ day: null, time: '12:06:32' },
+			{ day: null, time: '12:05' },
+			{ day: '09-28', time: '23:59' }
+		]);
+	});
+
+	it('labels partitioned runs by their partition', () => {
+		expect(
+			columnLabels([at('2026-09-29T12:00:00Z', '2026-09-20'), at('2026-09-29T12:00:00Z', 'eu')], 'utc')
+		).toEqual([
+			{ day: null, time: '09-20' },
+			{ day: null, time: 'eu' }
+		]);
 	});
 });

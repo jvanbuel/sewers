@@ -19,18 +19,20 @@
 	};
 </script>
 
-<table>
+<table class="stack">
 	<thead>
 		<tr><th>Task</th><th>State</th><th>Attempts</th><th>Duration</th><th>Error</th></tr>
 	</thead>
 	<tbody>
 		{#each tasks as t (t.task_id)}
 			<tr class:selected={t.task_id === selected}>
-				<td><button class="link" onclick={() => onSelect(t.task_id)}>{t.task_id}</button></td>
-				<td><StateBadge state={t.state} /></td>
-				<td>{t.try_number}</td>
+				<td class="lead"
+					><button class="link" onclick={() => onSelect(t.task_id)}>{t.task_id}</button></td
+				>
+				<td class="end"><StateBadge state={t.state} /></td>
+				<td data-label="attempt">{t.try_number}</td>
 				<td>{duration(t.started_at ?? null, t.ended_at ?? null)}</td>
-				<td class="error small">
+				<td class="error small wide">
 					{#if t.failure && kinds[t.failure]}<span class="kind">{kinds[t.failure]}</span>{/if}
 					{t.last_error ?? ''}
 					{#if t.state === 'up_for_retry' && t.retry_at}

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import Breadcrumb from '$lib/components/Breadcrumb.svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { api, live } from '$lib/app.svelte';
@@ -65,7 +66,12 @@
 	<p class="error" role="alert">{error}</p>
 {:else if run}
 	<header class="page-head">
-		<span class="eyebrow">Run of <a href="/dags/{encodeURIComponent(run.dag)}">{run.dag}</a></span>
+		<Breadcrumb
+			trail={[
+				{ href: '/', label: 'DAGs' },
+				{ href: `/dags/${encodeURIComponent(run.dag)}`, label: run.dag }
+			]}
+		/>
 		<h1 class="run-id">{run.run_id} <span class="run-state"><StateBadge state={run.state} /></span></h1>
 		<p class="small muted">
 			for {formatTime(run.logical_time, prefs.tz)} · {run.trigger}
@@ -119,10 +125,5 @@
 		flex-wrap: wrap;
 		align-items: center;
 		gap: 0.6rem;
-	}
-	.eyebrow a {
-		color: inherit;
-		text-decoration: underline;
-		text-underline-offset: 2px;
 	}
 </style>

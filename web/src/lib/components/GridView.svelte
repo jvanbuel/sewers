@@ -1,9 +1,11 @@
 <script lang="ts">
 	import type { Grid } from '../api';
-	import { formatTime, shortKey, stateLabel } from '../format';
+	import { columnLabels, formatTime, stateLabel } from '../format';
 	import { prefs } from '../prefs.svelte';
+	import StateMark from './StateMark.svelte';
 
 	let { grid }: { grid: Grid } = $props();
+	const labels = $derived(columnLabels(grid.runs.map((r) => r.run), prefs.tz));
 </script>
 
 <div class="scroll">
@@ -11,19 +13,19 @@
 		<thead>
 			<tr>
 				<th>Task</th>
-				{#each grid.runs as { run } (run.run_id)}
-					<th class="col">
+				{#each grid.runs as { run }, i (run.run_id)}
+					{@const label = labels[i]}
+					<th class="col" class:new-day={label.day !== null}>
 						<a
 							href="/runs/{encodeURIComponent(run.run_id)}"
 							title={run.partition
 								? `${run.run_id} (partition ${run.partition})`
 								: `${run.run_id} (${formatTime(run.logical_time, prefs.tz)})`}
 						>
-							<span class="cell state-{run.state}"></span>
-							<span class="small label"
-								>{run.partition
-									? shortKey(run.partition)
-									: formatTime(run.logical_time, prefs.tz, 'short')}</span
+							<span class="cell state-{run.state}"><StateMark state={run.state} /></span>
+							<span class="label"
+								><span class="day">{label.day ?? ''}</span>
+								<span class="time">{label.time}</span></span
 							>
 						</a>
 					</th>
@@ -45,7 +47,9 @@
 									href="/runs/{encodeURIComponent(r.run.run_id)}?task={encodeURIComponent(task)}"
 									aria-label={label}
 								>
-									<span class="cell state-{cell.state}" title={label}></span>
+									<span class="cell state-{cell.state}" title={label}
+										><StateMark state={cell.state} /></span
+									>
 								</a>
 							{/if}
 						</td>
@@ -101,30 +105,51 @@
 		gap: 0.3rem;
 		text-decoration: none;
 	}
+	/* The day over the time, shown only where a new day begins. */
 	.label {
+		display: grid;
 		white-space: nowrap;
 		font-family: var(--font-mono);
 		font-size: 0.72rem;
 		font-weight: 500;
+		line-height: 1.3;
 		color: var(--muted);
 		text-transform: none;
 		letter-spacing: 0;
 	}
+	.day {
+		min-height: 1.3em;
+		color: var(--text);
+	}
+	/* A hairline where a new day begins (not before the first column). */
+	th.col.new-day:not(:nth-child(2)) {
+		box-shadow: inset 1px 0 0 var(--border);
+	}
 	a:hover .label {
 		color: var(--accent);
 	}
+	/* A manhole cover, with the state drawn on it. */
 	.cell {
-		position: relative;
-		display: inline-block;
-		width: 1.25rem;
-		height: 1.25rem;
+		display: inline-grid;
+		place-items: center;
+		width: 1.4rem;
+		height: 1.4rem;
 		border-radius: 50%;
 		background: var(--state-bg);
 		border: 2px solid var(--state-border);
-		/* The cover's inner ring. */
-		box-shadow: inset 0 0 0 2px var(--state-bg), inset 0 0 0 3px var(--state-border);
+		font-size: 0.95rem;
 		vertical-align: middle;
-		transition: transform 0.12s;
+		transition: transform 0.15s cubic-bezier(0.2, 0.7, 0.3, 1);
+	}
+	/* Room for a finger on phones, without spreading the grid on desks. */
+	@media (pointer: coarse) {
+		.grid td a,
+		.grid th.col a {
+			display: inline-grid;
+			min-width: 2.75rem;
+			min-height: 2.75rem;
+			place-items: center;
+		}
 	}
 	td a:hover .cell,
 	th a:hover .cell {

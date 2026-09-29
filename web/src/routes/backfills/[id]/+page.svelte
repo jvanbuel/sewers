@@ -1,4 +1,5 @@
 <script lang="ts">
+	import Breadcrumb from '$lib/components/Breadcrumb.svelte';
 	import { page } from '$app/state';
 	import { api, live } from '$lib/app.svelte';
 	import type { BackfillDetail } from '$lib/api';
@@ -51,10 +52,13 @@
 	<p class="error" role="alert">{error}</p>
 {:else if backfill && detail}
 	<header class="page-head">
-		<span class="eyebrow"
-			>Backfill of <a href="/dags/{encodeURIComponent(backfill.dag)}">{backfill.dag}</a></span
-		>
-		<h1><code>{backfill.id}</code></h1>
+		<Breadcrumb
+			trail={[
+				{ href: '/', label: 'DAGs' },
+				{ href: `/dags/${encodeURIComponent(backfill.dag)}`, label: backfill.dag }
+			]}
+		/>
+		<h1>Backfill <code>{backfill.id}</code></h1>
 		<p class="small muted">
 			{backfill.from && backfill.to
 				? `Partitions ${backfill.from} to ${backfill.to}`

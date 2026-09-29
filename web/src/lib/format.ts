@@ -54,3 +54,40 @@ export function shortKey(key: string): string {
 	if (!m) return key;
 	return m[2] ? `${m[1]} ${m[2]}` : m[1];
 }
+
+/** `1 task`, `3 tasks`. */
+export function plural(n: number, noun: string): string {
+	return `${n} ${noun}${n === 1 ? '' : 's'}`;
+}
+
+/** A grid column's label: the day where one begins, and the time. */
+export type ColumnLabel = { day: string | null; time: string };
+
+/**
+ * Labels for a row of runs (newest first): partitioned runs by their
+ * partition; others by the minute they are for, with seconds where two
+ * runs share a minute, and the day only where it changes.
+ */
+export function columnLabels(
+	runs: { logical_time: string; partition?: string | null }[],
+	tz: TimeZone
+): ColumnLabel[] {
+	const times = runs.map((r) => {
+		const [day, clock] = formatTime(r.logical_time, tz, 'full').split(' ');
+		return { day: day.slice(5), clock };
+	});
+	const minute = (i: number) => `${times[i].day} ${times[i].clock.slice(0, 5)}`;
+	const counts = new Map<string, number>();
+	runs.forEach((r, i) => {
+		if (!r.partition) counts.set(minute(i), (counts.get(minute(i)) ?? 0) + 1);
+	});
+	let lastDay: string | null = null;
+	return runs.map((r, i) => {
+		if (r.partition) return { day: null, time: shortKey(r.partition) };
+		const { day, clock } = times[i];
+		const shared = (counts.get(minute(i)) ?? 0) > 1;
+		const label = { day: day === lastDay ? null : day, time: shared ? clock : clock.slice(0, 5) };
+		lastDay = day;
+		return label;
+	});
+}

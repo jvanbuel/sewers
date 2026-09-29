@@ -1,6 +1,7 @@
 <script lang="ts">
 	import type { Graph, TaskState } from '../api';
 	import { COVER_Y, LAYER_STEP, layout } from '../graph';
+	import StateGlyph from './StateGlyph.svelte';
 
 	let {
 		graph,
@@ -44,14 +45,16 @@
 				transform="translate({n.x} {n.y})"
 				role="button"
 				tabindex="0"
-				aria-label="{n.id}: {state}"
+				aria-label="{n.id}: {state.replaceAll('_', ' ')}"
 				onclick={() => onSelect?.(n.id)}
 				onkeydown={(e) => e.key === 'Enter' && onSelect?.(n.id)}
 			>
 				<title>{n.id} ({n.runner})</title>
 				<rect class="hit" width={n.width} height={n.height} />
 				<circle class="cover" cx={n.width / 2} cy={COVER_Y} r="13" />
-				<circle class="ring" cx={n.width / 2} cy={COVER_Y} r="8.5" />
+				<g transform="translate({n.width / 2 - 9} {COVER_Y - 9}) scale(0.75)">
+					<StateGlyph {state} />
+				</g>
 				<text class="name" x={n.width / 2} y={COVER_Y + 30} text-anchor="middle">{short(n.id)}</text>
 				<text class="runner" x={n.width / 2} y={COVER_Y + 42} text-anchor="middle">{n.runner}</text>
 			</g>
@@ -92,11 +95,6 @@
 		stroke: var(--state-border);
 		stroke-width: 2.5;
 		transition: stroke-width 0.12s;
-	}
-	.ring {
-		fill: none;
-		stroke: var(--state-border);
-		stroke-width: 1.2;
 	}
 	.node:hover .cover,
 	.node:focus-visible .cover {

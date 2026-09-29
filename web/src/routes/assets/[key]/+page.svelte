@@ -1,4 +1,5 @@
 <script lang="ts">
+	import Breadcrumb from '$lib/components/Breadcrumb.svelte';
 	import { page } from '$app/state';
 	import { api, live } from '$lib/app.svelte';
 	import type { AssetDetail, Materialization, PartitionStatus } from '$lib/api';
@@ -56,7 +57,7 @@
 {#if error}<p class="error" role="alert">{error}</p>{/if}
 {#if asset}
 	<header class="page-head">
-		<span class="eyebrow">Asset</span>
+		<Breadcrumb trail={[{ href: '/assets', label: 'Assets' }]} />
 		<h1>{asset.key}</h1>
 		{#if asset.description}<p>{asset.description}</p>{/if}
 		<p class="small muted">

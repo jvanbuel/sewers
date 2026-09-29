@@ -71,7 +71,8 @@
 			<thead>
 				<tr
 					><th>Pool</th><th>In use</th><th>Waiting</th><th>Breaker</th><th>Description</th>{#if admin}<th
-						></th>{/if}</tr
+							>Size</th
+						>{/if}</tr
 				>
 			</thead>
 			<tbody>
@@ -118,8 +119,10 @@
 								>
 								<Confirm
 									label="Delete {p.name}"
+									text="Delete"
 									prompt="Delete {p.name}? Waiting tasks will fail."
 									danger
+									quiet
 									action={() => actions.deletePool(p.name)}
 									onDone={() => onChange?.()}
 								/>
@@ -184,6 +187,10 @@
 	}
 	.edit input {
 		width: 5rem;
+	}
+	/* Deleting is rare: out of the way at the end of the row. */
+	.edit :global(.confirm) {
+		margin-left: 0.6rem;
 	}
 	.create {
 		display: flex;

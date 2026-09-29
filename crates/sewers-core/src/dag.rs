@@ -49,13 +49,18 @@ pub struct DagSpec {
     /// Shown in the UI and `sewers status`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// When `sewers serve` creates runs: a cron expression (UTC; 5 fields,
-    /// or 6 with seconds), `partitions` for a run per time partition,
+    /// When `sewers serve` creates runs: a cron expression (5 fields, or 6
+    /// with seconds; in `timezone`), `partitions` for a run per time partition,
     /// created when its window closes, or `{ assets: [...] }` for a run
     /// when its input assets have new materializations. With static
     /// partitions, each cron tick creates a run per partition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule: Option<ScheduleSpec>,
+    /// The time zone of a cron `schedule` (IANA, e.g. `Europe/Brussels`;
+    /// default UTC), so `0 9 * * *` stays 9:00 local time across daylight
+    /// saving changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
     /// Splits the DAG's runs, and the assets its tasks write, into
     /// partitions; each run is for one of them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -371,6 +376,10 @@ pub enum DagError {
     EmptyName,
     #[error("DAG `{0}` has no tasks")]
     NoTasks(String),
+    #[error("unknown time zone `{0}` (use an IANA name like `Europe/Brussels`)")]
+    InvalidTimezone(String),
+    #[error("`timezone` only applies to cron schedules")]
+    TimezoneWithoutCron,
     #[error("max_active_tasks must be at least 1")]
     ZeroConcurrency,
     #[error("max_active_runs must be at least 1")]
@@ -465,7 +474,8 @@ pub struct Dag {
 #[derive(Debug, Clone)]
 enum Schedule {
     None,
-    Cron(Box<Cron>),
+    /// A cron expression, read in a time zone.
+    Cron(Box<Cron>, chrono_tz::Tz),
     /// A run per time partition, when its window closes.
     Partitions,
     /// Runs when input assets are materialized.
@@ -572,17 +582,27 @@ impl Dag {
                         reason: "time-partitioned DAGs use `schedule: partitions`".into(),
                     });
                 }
-                Schedule::Cron(Box::new(expr.parse::<Cron>().map_err(|e| {
-                    DagError::InvalidSchedule {
+                let cron = expr
+                    .parse::<Cron>()
+                    .map_err(|e| DagError::InvalidSchedule {
                         schedule: expr.to_owned(),
                         reason: e.to_string(),
-                    }
-                })?))
+                    })?;
+                let tz = match &spec.timezone {
+                    None => chrono_tz::UTC,
+                    Some(name) => name
+                        .parse::<chrono_tz::Tz>()
+                        .map_err(|_| DagError::InvalidTimezone(name.clone()))?,
+                };
+                Schedule::Cron(Box::new(cron), tz)
             }
         };
+        if spec.timezone.is_some() && !matches!(schedule, Schedule::Cron(..)) {
+            return Err(DagError::TimezoneWithoutCron);
+        }
         let catches_up = match schedule {
             Schedule::Partitions => true,
-            Schedule::Cron(_) => partitions.is_none(),
+            Schedule::Cron(..) => partitions.is_none(),
             Schedule::None | Schedule::Assets(_) => false,
         };
         if spec.catchup && !catches_up {
@@ -699,6 +719,15 @@ impl Dag {
         }
     }
 
+    /// The time zone a cron schedule is read in (`UTC` unless the DAG sets
+    /// `timezone`); `None` without a cron schedule.
+    pub fn timezone(&self) -> Option<&'static str> {
+        match &self.schedule {
+            Schedule::Cron(_, tz) => Some(tz.name()),
+            _ => None,
+        }
+    }
+
     /// Whether runs are created as time partitions close (`schedule:
     /// partitions`).
     pub fn schedules_partitions(&self) -> bool {
@@ -710,7 +739,10 @@ impl Dag {
     pub fn next_fire_after(&self, t: DateTime<Utc>) -> Option<DateTime<Utc>> {
         match &self.schedule {
             Schedule::None | Schedule::Assets(_) => None,
-            Schedule::Cron(cron) => cron.find_next_occurrence(&t, false).ok(),
+            Schedule::Cron(cron, tz) => cron
+                .find_next_occurrence(&t.with_timezone(tz), false)
+                .ok()
+                .map(|t| t.with_timezone(&Utc)),
             Schedule::Partitions => self
                 .partitions
                 .as_ref()?
@@ -724,14 +756,17 @@ impl Dag {
     /// nothing for DAGs without a cron schedule.
     pub fn fires_up_to(&self, until: DateTime<Utc>) -> impl Iterator<Item = DateTime<Utc>> + '_ {
         let cron = match &self.schedule {
-            Schedule::Cron(cron) => Some(cron),
+            Schedule::Cron(cron, tz) => Some((cron, *tz)),
             _ => None,
         };
-        let mut next = cron.and_then(|c| c.find_previous_occurrence(&until, true).ok());
+        let mut next = cron.and_then(|(c, tz)| {
+            c.find_previous_occurrence(&until.with_timezone(&tz), true)
+                .ok()
+        });
         std::iter::from_fn(move || {
             let tick = next?;
-            next = cron.and_then(|c| c.find_previous_occurrence(&tick, false).ok());
-            Some(tick)
+            next = cron.and_then(|(c, _)| c.find_previous_occurrence(&tick, false).ok());
+            Some(tick.with_timezone(&Utc))
         })
     }
 
@@ -1627,5 +1662,97 @@ tasks:
         .unwrap_err()
         .to_string();
         assert!(err.contains("5 minutes"), "{err}");
+    }
+
+    fn in_brussels(schedule: &str) -> Result<Dag, DagError> {
+        Dag::from_yaml_str(
+            &format!(
+                "name: d\nschedule: \"{schedule}\"\ntimezone: Europe/Brussels\ntasks:\n  - {{ id: t, run: {{ type: empty }} }}\n"
+            ),
+            Path::new("."),
+            &registry(),
+        )
+    }
+
+    #[test]
+    fn cron_schedules_follow_their_time_zone_across_daylight_saving() {
+        let dag = in_brussels("0 9 * * *").unwrap();
+        // 9:00 is 08:00 UTC in winter, 07:00 in summer.
+        assert_eq!(
+            dag.next_fire_after(utc("2026-01-10T00:00:00Z")),
+            Some(utc("2026-01-10T08:00:00Z"))
+        );
+        assert_eq!(
+            dag.next_fire_after(utc("2026-07-10T00:00:00Z")),
+            Some(utc("2026-07-10T07:00:00Z"))
+        );
+        // Clocks go forward on 2026-03-29.
+        let ticks: Vec<_> = dag
+            .fires_up_to(utc("2026-03-30T00:00:00Z"))
+            .take(3)
+            .collect();
+        assert_eq!(
+            ticks,
+            [
+                utc("2026-03-29T07:00:00Z"),
+                utc("2026-03-28T08:00:00Z"),
+                utc("2026-03-27T08:00:00Z"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_local_time_that_happens_twice_fires_once() {
+        // 02:30 happens twice on 2026-10-25, when clocks go back.
+        let dag = in_brussels("30 2 * * *").unwrap();
+        let on_the_day = dag
+            .fires_up_to(utc("2026-10-26T00:00:00Z"))
+            .take_while(|t| *t >= utc("2026-10-24T22:00:00Z"))
+            .count();
+        assert_eq!(on_the_day, 1);
+        // And one that doesn't happen (2026-03-29) makes no second run.
+        let on_the_day = dag
+            .fires_up_to(utc("2026-03-30T00:00:00Z"))
+            .take_while(|t| *t >= utc("2026-03-28T23:00:00Z"))
+            .count();
+        assert!(on_the_day <= 1);
+    }
+
+    #[test]
+    fn time_zones_are_checked() {
+        let err = Dag::from_yaml_str(
+            "name: d\nschedule: \"0 9 * * *\"\ntimezone: Mars/Olympus\ntasks:\n  - { id: t, run: { type: empty } }\n",
+            Path::new("."),
+            &registry(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("Mars/Olympus"), "{err}");
+        // Only cron schedules have one.
+        let err = Dag::from_yaml_str(
+            "name: d\npartitions: { daily: { start: 2026-01-01 } }\nschedule: partitions\ntimezone: Europe/Brussels\ntasks:\n  - { id: t, run: { type: empty } }\n",
+            Path::new("."),
+            &registry(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("timezone"), "{err}");
+        // UTC by default; left out of the definition when unset.
+        let dag = Dag::from_yaml_str(
+            "name: d\nschedule: \"0 9 * * *\"\ntasks:\n  - { id: t, run: { type: empty } }\n",
+            Path::new("."),
+            &registry(),
+        )
+        .unwrap();
+        assert_eq!(
+            dag.next_fire_after(utc("2026-07-10T00:00:00Z")),
+            Some(utc("2026-07-10T09:00:00Z"))
+        );
+        assert!(
+            serde_json::to_value(dag.spec())
+                .unwrap()
+                .get("timezone")
+                .is_none()
+        );
     }
 }

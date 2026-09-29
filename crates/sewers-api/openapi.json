@@ -2783,6 +2783,13 @@
               "$ref": "#/components/schemas/TaskDef"
             },
             "description": "In execution order."
+          },
+          "timezone": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The time zone of a cron schedule (IANA, `UTC` by default)."
           }
         }
       },
@@ -2938,11 +2945,18 @@
               "string",
               "null"
             ],
-            "description": "Cron expression (UTC)."
+            "description": "Cron expression, in `timezone`."
           },
           "task_count": {
             "type": "integer",
             "minimum": 0
+          },
+          "timezone": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The time zone of a cron schedule (IANA, `UTC` by default)."
           }
         }
       },

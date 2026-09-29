@@ -334,6 +334,7 @@ async fn lists_dags_with_their_latest_run() {
     let etl = &dags[1];
     assert_eq!(etl["description"], "Nightly load");
     assert_eq!(etl["schedule"], "0 3 * * *");
+    assert_eq!(etl["timezone"], "UTC");
     assert_eq!(etl["paused"], false);
     assert_eq!(etl["max_active_runs"], 2);
     assert_eq!(etl["task_count"], 4);
@@ -343,6 +344,7 @@ async fn lists_dags_with_their_latest_run() {
     assert_eq!(etl["latest_run"]["state"], "running");
     assert!(dags[0]["latest_run"].is_null());
     assert!(dags[0]["schedule"].is_null());
+    assert!(dags[0]["timezone"].is_null());
 }
 
 #[tokio::test]

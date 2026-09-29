@@ -113,6 +113,17 @@ describe("DagList", () => {
     expect(screen.getByText("paused")).toBeInTheDocument();
   });
 
+  it("names a schedule's time zone unless it is UTC", () => {
+    render(DagList, {
+      dags: [
+        { ...dags[0], timezone: "UTC" },
+        { ...dags[0], name: "local", schedule: "0 9 * * *", timezone: "Europe/Brussels" },
+      ],
+    });
+    expect(screen.getByText("Europe/Brussels")).toBeInTheDocument();
+    expect(screen.queryByText("UTC")).not.toBeInTheDocument();
+  });
+
   it("says when there is nothing yet", () => {
     render(DagList, { dags: [] });
     expect(screen.getByText(/no dags/i)).toBeInTheDocument();

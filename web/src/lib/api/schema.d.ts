@@ -810,6 +810,8 @@ export interface components {
             schedule?: string | null;
             /** @description In execution order. */
             tasks: components["schemas"]["TaskDef"][];
+            /** @description The time zone of a cron schedule (IANA, `UTC` by default). */
+            timezone?: string | null;
         };
         /** @description What a version changed, from `from` (null: nothing before it) to `to`. */
         DagDiff: {
@@ -857,9 +859,11 @@ export interface components {
              *     with DAG files) or a tool.
              */
             registered_by: string;
-            /** @description Cron expression (UTC). */
+            /** @description Cron expression, in `timezone`. */
             schedule?: string | null;
             task_count: number;
+            /** @description The time zone of a cron schedule (IANA, `UTC` by default). */
+            timezone?: string | null;
         };
         /** @description One definition a DAG had. */
         DagVersion: {

@@ -354,12 +354,16 @@ class Dag(TypedDict):
     #: Which tasks get a pool slot first when several wait for one:
     #: higher goes first (default 0). Tasks can override it.
     priority: NotRequired[int]
-    #: When `sewers serve` creates runs: a cron expression (UTC; 5 fields,
-    #: or 6 with seconds), `partitions` for a run per time partition,
+    #: When `sewers serve` creates runs: a cron expression (5 fields, or 6
+    #: with seconds; in `timezone`), `partitions` for a run per time partition,
     #: created when its window closes, or `{ assets: [...] }` for a run
     #: when its input assets have new materializations. With static
     #: partitions, each cron tick creates a run per partition.
     schedule: NotRequired[Schedule | None]
+    #: The time zone of a cron `schedule` (IANA, e.g. `Europe/Brussels`;
+    #: default UTC), so `0 9 * * *` stays 9:00 local time across daylight
+    #: saving changes.
+    timezone: NotRequired[str | None]
 
 
 class DagOptions(TypedDict):
@@ -387,12 +391,16 @@ class DagOptions(TypedDict):
     #: Which tasks get a pool slot first when several wait for one:
     #: higher goes first (default 0). Tasks can override it.
     priority: NotRequired[int]
-    #: When `sewers serve` creates runs: a cron expression (UTC; 5 fields,
-    #: or 6 with seconds), `partitions` for a run per time partition,
+    #: When `sewers serve` creates runs: a cron expression (5 fields, or 6
+    #: with seconds; in `timezone`), `partitions` for a run per time partition,
     #: created when its window closes, or `{ assets: [...] }` for a run
     #: when its input assets have new materializations. With static
     #: partitions, each cron tick creates a run per partition.
     schedule: NotRequired[Schedule | None]
+    #: The time zone of a cron `schedule` (IANA, e.g. `Europe/Brussels`;
+    #: default UTC), so `0 9 * * *` stays 9:00 local time across daylight
+    #: saving changes.
+    timezone: NotRequired[str | None]
 
 
 def _run(kind: str, settings: dict[str, Any]) -> dict[str, Any]:

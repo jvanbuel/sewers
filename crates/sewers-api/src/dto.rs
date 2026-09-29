@@ -195,8 +195,10 @@ pub struct RunList {
 pub struct DagSummary {
     pub name: String,
     pub description: Option<String>,
-    /// Cron expression (UTC).
+    /// Cron expression, in `timezone`.
     pub schedule: Option<String>,
+    /// The time zone of a cron schedule (IANA, `UTC` by default).
+    pub timezone: Option<String>,
     pub paused: bool,
     /// Out of service: not served, and left out of lists by default.
     pub archived: bool,
@@ -219,6 +221,7 @@ impl DagSummary {
         Self {
             description: spec.description.clone(),
             schedule: spec.schedule.as_ref().map(ToString::to_string),
+            timezone: dag.timezone().map(str::to_owned),
             task_count: dag.len(),
             next_fire: dag.next_fire_after(Utc::now()),
             latest_run,
@@ -259,6 +262,8 @@ pub struct DagDetail {
     pub name: String,
     pub description: Option<String>,
     pub schedule: Option<String>,
+    /// The time zone of a cron schedule (IANA, `UTC` by default).
+    pub timezone: Option<String>,
     pub paused: bool,
     /// Out of service: not served, and left out of lists by default.
     pub archived: bool,
@@ -300,6 +305,7 @@ impl DagDetail {
         Self {
             description: spec.description.clone(),
             schedule: spec.schedule.as_ref().map(ToString::to_string),
+            timezone: dag.timezone().map(str::to_owned),
             max_active_tasks: spec.max_active_tasks,
             next_fire: dag.next_fire_after(Utc::now()),
             partitions: spec.partitions.as_ref().map(ToString::to_string),

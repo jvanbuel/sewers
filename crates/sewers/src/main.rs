@@ -401,9 +401,11 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     };
                     println!("schedule: a run per partition as its window closes{catchup}");
                 } else if dag.spec().catchup {
-                    println!("schedule: {schedule} (UTC), catching up on missed ticks");
+                    let tz = dag.timezone().unwrap_or("UTC");
+                    println!("schedule: {schedule} ({tz}), catching up on missed ticks");
                 } else {
-                    println!("schedule: {schedule} (UTC)");
+                    let tz = dag.timezone().unwrap_or("UTC");
+                    println!("schedule: {schedule} ({tz})");
                 }
                 if let Some(next) = dag.next_fire_after(chrono::Utc::now()) {
                     println!("next run: {next}");

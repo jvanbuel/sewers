@@ -152,7 +152,9 @@ runner that isn't compiled in is rejected when it is loaded.
 
 ```yaml
 name: etl
-schedule: "0 3 * * *"        # cron, UTC; 6 fields to include seconds (optional)
+schedule: "0 3 * * *"        # cron; 6 fields to include seconds (optional)
+timezone: Europe/Brussels    # the cron's time zone (IANA; default UTC), so 3:00 stays
+                             #   local across daylight saving changes
 catchup: true                # give every tick a run, even missed ones (default false)
 max_active_tasks: 4          # per-run concurrency limit (default 16)
 max_active_runs: 1           # runs of this DAG executing at once (default 1)
@@ -499,7 +501,10 @@ missed while down are queued at start (while paused, at the first tick
 after unpausing), oldest first, back to the latest tick that has its run.
 A DAG that never had a scheduled run starts at its next tick rather than
 replaying history, and one catch-up queues at most the newest 1000 ticks
-(older ones are logged and dropped). Partition windows work the same way;
+(older ones are logged and dropped). Cron times are read in the DAG's
+`timezone`: `0 9 * * *` in `Europe/Brussels` fires at 9:00 local time in
+winter and summer; a local time skipped by the spring change doesn't fire
+that day, and one that happens twice in autumn fires once. Partition windows work the same way;
 see [Partitions and assets](#partitions-and-assets). On start it resumes every unfinished run in the database. On Ctrl-C, in-flight runs stop
 where they are (process tasks' process groups are killed) and are resumed by
 the next `serve` or `resume`.

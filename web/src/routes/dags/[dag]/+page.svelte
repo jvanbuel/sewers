@@ -63,7 +63,7 @@
 			<p class="small">Archived: no scheduler serves it. Its runs and versions are kept.</p>
 		{/if}
 		<p class="small muted">
-		{#if dag.schedule}Schedule <code>{dag.schedule}</code> (UTC){#if dag.next_fire && !dag.paused},
+		{#if dag.schedule}Schedule <code>{dag.schedule}</code> ({dag.timezone ?? 'UTC'}){#if dag.next_fire && !dag.paused},
 				next {formatTime(dag.next_fire, prefs.tz)}{/if}.
 		{:else}No schedule.{/if}
 		{dag.tasks.length} tasks, at most {dag.max_active_runs} active run{dag.max_active_runs === 1

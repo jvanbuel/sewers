@@ -25,7 +25,10 @@
 						{#if dag.archived}<span class="tag">archived</span>{/if}
 						{#if dag.description}<div class="muted small">{dag.description}</div>{/if}
 					</td>
-					<td><code>{dag.schedule ?? '—'}</code></td>
+					<td>
+						<code>{dag.schedule ?? '—'}</code>
+						{#if dag.timezone && dag.timezone !== 'UTC'}<div class="muted small">{dag.timezone}</div>{/if}
+					</td>
 					<td>
 						{#if dag.latest_run}
 							<a href="/runs/{encodeURIComponent(dag.latest_run.run_id)}">

@@ -287,13 +287,19 @@ export interface Dag {
    */
   priority?: number;
   /**
-   * When `sewers serve` creates runs: a cron expression (UTC; 5 fields,
-   * or 6 with seconds), `partitions` for a run per time partition,
+   * When `sewers serve` creates runs: a cron expression (5 fields, or 6
+   * with seconds; in `timezone`), `partitions` for a run per time partition,
    * created when its window closes, or `{ assets: [...] }` for a run
    * when its input assets have new materializations. With static
    * partitions, each cron tick creates a run per partition.
    */
   schedule?: Schedule | null;
+  /**
+   * The time zone of a cron `schedule` (IANA, e.g. `Europe/Brussels`;
+   * default UTC), so `0 9 * * *` stays 9:00 local time across daylight
+   * saving changes.
+   */
+  timezone?: string | null;
 }
 
 /** The optional fields of a `Dag`. */
@@ -368,7 +374,7 @@ const RECORDS: Record<string, RecordShape> = {
   CronPartitions: { fields: { cron: ["cron", "Cron"] } },
   StaticPartitions: { fields: { static: ["static", null] } },
   AssetSchedule: { fields: { assets: ["assets", null], mapping: ["mapping", null] } },
-  Dag: { fields: { name: ["name", null], tasks: ["tasks", { list: "Task" }], catchup: ["catchup", null], defaults: ["defaults", "TaskDefaults"], description: ["description", null], maxActiveRuns: ["max_active_runs", null], maxActiveTasks: ["max_active_tasks", null], partitions: ["partitions", { union: ["Partitions", null] }], priority: ["priority", null], schedule: ["schedule", { union: ["Schedule", null] }] } },
+  Dag: { fields: { name: ["name", null], tasks: ["tasks", { list: "Task" }], catchup: ["catchup", null], defaults: ["defaults", "TaskDefaults"], description: ["description", null], maxActiveRuns: ["max_active_runs", null], maxActiveTasks: ["max_active_tasks", null], partitions: ["partitions", { union: ["Partitions", null] }], priority: ["priority", null], schedule: ["schedule", { union: ["Schedule", null] }], timezone: ["timezone", null] } },
 };
 const ALIASES: Record<string, Shape> = {
   Run: { union: ["DockerRun", "EmptyRun", "K8sRun", "ProcessRun", "WasmRun"] },

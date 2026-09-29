@@ -24,6 +24,7 @@ utoipa-scalar = { version = "0.4.0", features = ["axum"] }
 chrono = { version = "0.4.45", features = ["serde"] }
 clap = { version = "4.6.7", features = ["derive", "env"] }
 croner = "4.0.0"
+chrono-tz = "0.10"
 libc = "0.2.189"
 object_store = { version = "0.14.2", default-features = false, features = ["fs"] }
 petgraph = "0.8.3"

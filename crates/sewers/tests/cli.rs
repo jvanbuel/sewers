@@ -103,6 +103,21 @@ fn validate_reports_schedule() {
         text.contains("schedule: 0 3 * * * (UTC), catching up on missed ticks"),
         "{text}"
     );
+
+    std::fs::write(
+        dir.path().join("z.yaml"),
+        "name: z\nschedule: \"0 9 * * *\"\ntimezone: Europe/Brussels\ntasks:\n  - { id: t, run: { type: empty } }\n",
+    )
+    .unwrap();
+    let out = sewers(dir.path())
+        .args(["validate", "z.yaml"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("schedule: 0 9 * * * (Europe/Brussels)"),
+        "{text}"
+    );
 }
 
 #[cfg(feature = "wasm")]

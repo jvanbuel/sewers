@@ -778,13 +778,20 @@
           "type": "null"
         }
       ],
-      "description": "When `sewers serve` creates runs: a cron expression (UTC; 5 fields,\nor 6 with seconds), `partitions` for a run per time partition,\ncreated when its window closes, or `{ assets: [...] }` for a run\nwhen its input assets have new materializations. With static\npartitions, each cron tick creates a run per partition."
+      "description": "When `sewers serve` creates runs: a cron expression (5 fields, or 6\nwith seconds; in `timezone`), `partitions` for a run per time partition,\ncreated when its window closes, or `{ assets: [...] }` for a run\nwhen its input assets have new materializations. With static\npartitions, each cron tick creates a run per partition."
     },
     "tasks": {
       "items": {
         "$ref": "#/$defs/Task"
       },
       "type": "array"
+    },
+    "timezone": {
+      "description": "The time zone of a cron `schedule` (IANA, e.g. `Europe/Brussels`;\ndefault UTC), so `0 9 * * *` stays 9:00 local time across daylight\nsaving changes.",
+      "type": [
+        "string",
+        "null"
+      ]
     }
   },
   "required": [

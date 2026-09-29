@@ -41,7 +41,10 @@ Rules that keep it passing:
 - Targets are at least 24px (the partition strip's cells).
 - The graph is Svelte Flow (`@xyflow/svelte`) laid out by dagre
   (`src/lib/flow.ts` only maps tasks and states to nodes and edges);
-  each task is a tile like the grid's, and a focusable button.
+  each task is a tile like the grid's, and a focusable button. Its box is
+  sized from the layout (`graphBox`): full size if it fits, shrunk to fit
+  down to 0.8, and past that wider than the page, scrolling sideways
+  (natively, so a phone still scrolls the page up and down).
 - Reduced motion stills everything.
 
 ## Durations in the grid

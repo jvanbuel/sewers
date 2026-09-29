@@ -2,7 +2,7 @@
 	import { SvelteFlow } from '@xyflow/svelte';
 	import '@xyflow/svelte/dist/style.css';
 	import type { Graph, TaskState } from '../api';
-	import { NODE_H, toFlow } from '../flow';
+	import { graphBox, toFlow } from '../flow';
 	import TaskNode from './TaskNode.svelte';
 
 	let {
@@ -23,36 +23,44 @@
 		nodes = flow.nodes.map((n) => ({ ...n, data: { ...n.data, onSelect } }));
 		edges = flow.edges;
 	});
-	// Tall enough for the drawing at full size, and no taller.
-	const height = $derived(
-		Math.max(...flow.nodes.map((n) => n.position.y + NODE_H), NODE_H) + 48
-	);
+	// Sized from the layout: shrunk to fit the page's width down to a
+	// legible size, and past that wider than the page, scrolling sideways.
+	let avail = $state(0);
+	const box = $derived(graphBox(flow.nodes, avail));
+	let viewport = $state({ x: 0, y: 0, zoom: 1 });
+	$effect(() => {
+		viewport = box.viewport;
+	});
 </script>
 
-<div class="graph slab" style:height="{height}px" aria-label="Task graph" role="group">
-	<SvelteFlow
-		bind:nodes
-		bind:edges
-		{nodeTypes}
-		colorMode="system"
-		fitView
-		fitViewOptions={{ maxZoom: 1, padding: 0.1 }}
-		minZoom={0.3}
-		maxZoom={1.5}
-		nodesDraggable={false}
-		nodesConnectable={false}
-		elementsSelectable={false}
-		nodesFocusable={false}
-		edgesFocusable={false}
-		zoomOnScroll={false}
-		preventScrolling={false}
-		zoomOnDoubleClick={false}
-	/>
+<div class="graph slab" bind:clientWidth={avail} aria-label="Task graph" role="group">
+	<div class="box" style:width="{box.width}px" style:height="{box.height}px">
+		<SvelteFlow
+			bind:nodes
+			bind:edges
+			bind:viewport
+			{nodeTypes}
+			colorMode="system"
+			minZoom={0.1}
+			maxZoom={1}
+			nodesDraggable={false}
+			nodesConnectable={false}
+			elementsSelectable={false}
+			nodesFocusable={false}
+			edgesFocusable={false}
+			panOnDrag={false}
+			zoomOnScroll={false}
+			zoomOnPinch={false}
+			preventScrolling={false}
+			zoomOnDoubleClick={false}
+		/>
+	</div>
 </div>
 
 <style>
 	.graph {
-		overflow: hidden;
+		overflow-x: auto;
+		overflow-y: hidden;
 	}
 	/* The library's canvas takes the page's colours. */
 	.graph :global(.svelte-flow) {
@@ -71,6 +79,14 @@
 	.graph :global(.svelte-flow__attribution a) {
 		color: var(--muted);
 		font-size: 0.72rem;
+	}
+	/* The library leaves its edge and marker svgs unsized (300 x 150 by
+	   default); they draw with overflow visible, so a pixel is enough, and
+	   their boxes then stay off what follows the graph. */
+	.graph :global(svg.svelte-flow__edge-wrapper),
+	.graph :global(svg.svelte-flow__marker) {
+		width: 1px;
+		height: 1px;
 	}
 	.graph :global(.svelte-flow__handle) {
 		opacity: 0;

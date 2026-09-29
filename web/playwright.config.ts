@@ -9,7 +9,7 @@ const bin = process.env.SEWERS_BIN ?? resolve('../target/debug/sewers');
 const port = Number(process.env.E2E_PORT ?? 18090);
 const data = mkdtempSync(join(tmpdir(), 'sewers-e2e-'));
 export const TOKEN = 'e2e-token';
-const dags = ['demo', 'fixable', 'slow', 'orders', 'revenue']
+const dags = ['demo', 'fixable', 'slow', 'orders', 'revenue', 'report']
 	.map((d) => `e2e/dags/${d}.yaml`)
 	.join(' ');
 

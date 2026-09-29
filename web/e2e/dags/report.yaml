@@ -1,0 +1,9 @@
+name: report
+description: Takes params.
+params:
+  days: { default: 7, description: How far back }
+  mode: { default: incremental, allowed: [incremental, full] }
+  table: { description: Which table }
+tasks:
+  - id: build
+    run: { type: process, command: [sh, -c, 'echo "report $SEWERS_PARAM_TABLE $SEWERS_PARAM_MODE $SEWERS_PARAM_DAYS"'] }

@@ -159,6 +159,8 @@ pub struct Run {
     /// What created it: `manual` or `schedule`.
     pub trigger: String,
     pub partition: Option<String>,
+    /// Its params: the values it was given, and the defaults of the rest.
+    pub params: BTreeMap<String, String>,
     /// The point in time the run is for (its schedule tick, or creation).
     pub logical_time: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
@@ -175,6 +177,7 @@ impl From<RunRecord> for Run {
             dag_hash: r.dag_hash,
             state: r.state.into(),
             partition: r.partition,
+            params: r.params,
             logical_time: r.logical_time,
             created_at: r.created_at,
             started_at: r.started_at,
@@ -276,6 +279,8 @@ pub struct DagDetail {
     pub partitions: Option<String>,
     /// Assets whose materializations trigger it (`schedule: { assets }`).
     pub inputs: Vec<String>,
+    /// What a run can be given, by name.
+    pub params: Vec<ParamDef>,
     /// In execution order.
     pub tasks: Vec<TaskDef>,
     /// What the caller may do to this DAG (`read`, `trigger`, `pause`, …),
@@ -313,6 +318,16 @@ impl DagDetail {
                 .asset_schedule()
                 .map(|a| a.assets.clone())
                 .unwrap_or_default(),
+            params: spec
+                .params
+                .iter()
+                .map(|(name, p)| ParamDef {
+                    name: name.clone(),
+                    default: p.default.clone(),
+                    description: p.description.clone(),
+                    allowed: p.allowed.clone(),
+                })
+                .collect(),
             tasks,
             allowed,
             name: record.name,
@@ -616,6 +631,20 @@ pub struct NewRun {
     /// Required for partitioned DAGs.
     #[serde(default)]
     pub partition: Option<String>,
+    /// Values of the DAG's params; the others get their defaults.
+    #[serde(default)]
+    pub params: BTreeMap<String, String>,
+}
+
+/// A param a run can be given.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct ParamDef {
+    pub name: String,
+    /// The value of runs that aren't given one; without it, runs need one.
+    pub default: Option<String>,
+    pub description: Option<String>,
+    /// The only values allowed (any, when empty).
+    pub allowed: Vec<String>,
 }
 
 /// `POST /dags/{dag}/backfills`: a run per partition from `from` to `to`
@@ -630,6 +659,9 @@ pub struct NewBackfill {
     /// Skip partitions every output of the DAG has been materialized for.
     #[serde(default)]
     pub missing_only: bool,
+    /// Params of every run, as for [`NewRun`].
+    #[serde(default)]
+    pub params: BTreeMap<String, String>,
 }
 
 /// What a backfill queued, and what it skipped.

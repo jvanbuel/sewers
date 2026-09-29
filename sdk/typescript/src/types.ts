@@ -188,6 +188,22 @@ export interface TaskDefaults {
   timeout?: Duration | null;
 }
 
+/** A string, number or boolean; tasks see it as text. */
+export type ParamValue = string | number | boolean;
+
+/** A parameter a run can be given. */
+export interface Param {
+  /** The only values a run may be given (any value when empty). */
+  allowed?: ParamValue[];
+  /**
+   * The value of runs that aren't given one. Scheduled runs always get
+   * it, so a scheduled DAG needs one for every param.
+   */
+  default?: ParamValue | null;
+  /** Shown where a run is triggered. */
+  description?: string | null;
+}
+
 export interface Daily {
   /** The first partition's start, e.g. `2026-01-01` (UTC). */
   start: string;
@@ -276,6 +292,12 @@ export interface Dag {
   maxActiveRuns?: number;
   /** Upper bound on the number of tasks of a single run executing at once. */
   maxActiveTasks?: number;
+  /**
+   * Values a run can be given (`sewers run --param days=30`, the API,
+   * the UI), by name: lowercase letters, digits and `_`. Tasks see each
+   * as `SEWERS_PARAM_<NAME>` (`days` as `SEWERS_PARAM_DAYS`).
+   */
+  params?: Record<string, Param>;
   /**
    * Splits the DAG's runs, and the assets its tasks write, into
    * partitions; each run is for one of them.
@@ -366,6 +388,7 @@ const RECORDS: Record<string, RecordShape> = {
   WasmRun: { fields: { type: ["type", null], module: ["module", null], args: ["args", null], env: ["env", null], fuel: ["fuel", null], maxMemoryMb: ["max_memory_mb", null], preopens: ["preopens", { list: "WasmRunPreopen" }] }, tag: ["type", "wasm"] },
   Task: { fields: { id: ["id", null], run: ["run", "Run"], dependsOn: ["depends_on", null], maxRetryDelay: ["max_retry_delay", null], outputs: ["outputs", null], pool: ["pool", null], priority: ["priority", null], retries: ["retries", null], retryDelay: ["retry_delay", null], retryExponentialBackoff: ["retry_exponential_backoff", null], timeout: ["timeout", null], triggerRule: ["trigger_rule", null] } },
   TaskDefaults: { fields: { maxRetryDelay: ["max_retry_delay", null], pool: ["pool", null], retries: ["retries", null], retryDelay: ["retry_delay", null], retryExponentialBackoff: ["retry_exponential_backoff", null], timeout: ["timeout", null] } },
+  Param: { fields: { allowed: ["allowed", null], default: ["default", null], description: ["description", null] } },
   Daily: { fields: { start: ["start", null] } },
   DailyPartitions: { fields: { daily: ["daily", "Daily"] } },
   Hourly: { fields: { start: ["start", null] } },
@@ -374,7 +397,7 @@ const RECORDS: Record<string, RecordShape> = {
   CronPartitions: { fields: { cron: ["cron", "Cron"] } },
   StaticPartitions: { fields: { static: ["static", null] } },
   AssetSchedule: { fields: { assets: ["assets", null], mapping: ["mapping", null] } },
-  Dag: { fields: { name: ["name", null], tasks: ["tasks", { list: "Task" }], catchup: ["catchup", null], defaults: ["defaults", "TaskDefaults"], description: ["description", null], maxActiveRuns: ["max_active_runs", null], maxActiveTasks: ["max_active_tasks", null], partitions: ["partitions", { union: ["Partitions", null] }], priority: ["priority", null], schedule: ["schedule", { union: ["Schedule", null] }], timezone: ["timezone", null] } },
+  Dag: { fields: { name: ["name", null], tasks: ["tasks", { list: "Task" }], catchup: ["catchup", null], defaults: ["defaults", "TaskDefaults"], description: ["description", null], maxActiveRuns: ["max_active_runs", null], maxActiveTasks: ["max_active_tasks", null], params: ["params", { map: "Param" }], partitions: ["partitions", { union: ["Partitions", null] }], priority: ["priority", null], schedule: ["schedule", { union: ["Schedule", null] }], timezone: ["timezone", null] } },
 };
 const ALIASES: Record<string, Shape> = {
   Run: { union: ["DockerRun", "EmptyRun", "K8sRun", "ProcessRun", "WasmRun"] },
@@ -383,7 +406,7 @@ const ALIASES: Record<string, Shape> = {
 };
 
 /** The types `toWire` knows. */
-export type TypeName = "DockerRun" | "EmptyRun" | "K8sRunResources" | "K8sRun" | "ProcessRun" | "WasmRunPreopen" | "WasmRun" | "Task" | "TaskDefaults" | "Daily" | "DailyPartitions" | "Hourly" | "HourlyPartitions" | "Cron" | "CronPartitions" | "StaticPartitions" | "AssetSchedule" | "Dag" | "Run" | "Partitions" | "Schedule";
+export type TypeName = "DockerRun" | "EmptyRun" | "K8sRunResources" | "K8sRun" | "ProcessRun" | "WasmRunPreopen" | "WasmRun" | "Task" | "TaskDefaults" | "Param" | "Daily" | "DailyPartitions" | "Hourly" | "HourlyPartitions" | "Cron" | "CronPartitions" | "StaticPartitions" | "AssetSchedule" | "Dag" | "Run" | "Partitions" | "Schedule";
 
 const isObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);

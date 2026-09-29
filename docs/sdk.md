@@ -38,8 +38,9 @@ extracts >> load  # or load.after(*extracts)
 That's the whole file: sewers runs it and takes the DAG it defines at
 module level (one per file).
 
-- `dag(name, **options)` takes the DAG's fields (`schedule`, `partitions`,
-  `defaults`, `max_active_runs`, ...) as keyword arguments.
+- `dag(name, **options)` takes the DAG's fields (`schedule`, `timezone`,
+  `partitions`, `params`, `defaults`, `max_active_runs`, ...) as keyword
+  arguments, e.g. `params={"days": {"default": 7}}`.
 - `.task(task_id, run, after=[...], **options)` adds a task and returns a
   handle; `a >> b` (or `b.after(a)`) makes `b` wait for `a`, and
   `[a, b] >> c` waits for both.

@@ -256,6 +256,10 @@ describe("api", () => {
       expect(JSON.parse(calls[0].body!)).toEqual({ partition: "2026-09-23" });
       await a.trigger("orders");
       expect(JSON.parse(calls[1].body!)).toEqual({});
+      await a.trigger("orders", undefined, { mode: "full" });
+      expect(JSON.parse(calls[2].body!)).toEqual({ params: { mode: "full" } });
+      await a.trigger("orders", undefined, {});
+      expect(JSON.parse(calls[3].body!)).toEqual({});
     });
 
     it("backfills", async () => {
@@ -267,12 +271,14 @@ describe("api", () => {
         from: "2026-09-01",
         to: "2026-09-02",
         missingOnly: true,
+        params: { mode: "full" },
       });
       expect(b.queued).toEqual(["r1"]);
       expect(JSON.parse(calls[0].body!)).toEqual({
         from: "2026-09-01",
         to: "2026-09-02",
         missing_only: true,
+        params: { mode: "full" },
       });
     });
 

@@ -79,6 +79,7 @@ pub(crate) trait DynStore: Send + Sync + 'static {
         &'a self,
         dag: &'a Dag,
         partition: Option<&'a str>,
+        params: &'a BTreeMap<String, String>,
     ) -> OpsFuture<'a, RunRecord>;
     fn backfill<'a>(
         &'a self,
@@ -86,6 +87,7 @@ pub(crate) trait DynStore: Send + Sync + 'static {
         from: Option<&'a str>,
         to: Option<&'a str>,
         missing_only: bool,
+        params: &'a BTreeMap<String, String>,
     ) -> OpsFuture<'a, Backfill>;
     fn create_user<'a>(&'a self, user: &'a User) -> StoreFuture<'a, ()>;
     fn delete_user<'a>(&'a self, name: &'a str) -> StoreFuture<'a, bool>;
@@ -205,8 +207,11 @@ impl<S: MetadataStore> DynStore for S {
         &'a self,
         dag: &'a Dag,
         partition: Option<&'a str>,
+        params: &'a BTreeMap<String, String>,
     ) -> OpsFuture<'a, RunRecord> {
-        Box::pin(sewers_core::ops::queue_manual_run(self, dag, partition))
+        Box::pin(sewers_core::ops::queue_manual_run(
+            self, dag, partition, params,
+        ))
     }
     fn backfill<'a>(
         &'a self,
@@ -214,6 +219,7 @@ impl<S: MetadataStore> DynStore for S {
         from: Option<&'a str>,
         to: Option<&'a str>,
         missing_only: bool,
+        params: &'a BTreeMap<String, String>,
     ) -> OpsFuture<'a, Backfill> {
         Box::pin(sewers_core::ops::backfill(
             self,
@@ -221,6 +227,7 @@ impl<S: MetadataStore> DynStore for S {
             from,
             to,
             missing_only,
+            params,
         ))
     }
     fn create_user<'a>(&'a self, user: &'a User) -> StoreFuture<'a, ()> {

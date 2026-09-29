@@ -136,7 +136,13 @@ async fn backfills_queue_a_run_per_partition() {
     env.store().register_dag(dag.spec(), "test").await.unwrap();
     let bf = env
         .sched
-        .backfill(&dag, Some("2026-09-01"), Some("2026-09-04"), false)
+        .backfill(
+            &dag,
+            Some("2026-09-01"),
+            Some("2026-09-04"),
+            false,
+            &Default::default(),
+        )
         .await
         .unwrap();
     assert!(bf.skipped.is_empty());
@@ -180,7 +186,13 @@ async fn backfills_skip_partitions_with_active_runs() {
         .unwrap();
     let bf = env
         .sched
-        .backfill(&dag, Some("2026-09-01"), Some("2026-09-03"), false)
+        .backfill(
+            &dag,
+            Some("2026-09-01"),
+            Some("2026-09-03"),
+            false,
+            &Default::default(),
+        )
         .await
         .unwrap();
     assert_eq!(bf.queued.len(), 2);
@@ -201,7 +213,13 @@ async fn backfills_can_skip_materialised_partitions() {
         .unwrap();
     let bf = env
         .sched
-        .backfill(&dag, Some("2026-09-01"), Some("2026-09-03"), true)
+        .backfill(
+            &dag,
+            Some("2026-09-01"),
+            Some("2026-09-03"),
+            true,
+            &Default::default(),
+        )
         .await
         .unwrap();
     assert_eq!(bf.queued.len(), 2);
@@ -215,7 +233,9 @@ async fn backfills_can_skip_materialised_partitions() {
         task("t", &[], "")
     ));
     assert!(matches!(
-        env.sched.backfill(&plain, None, None, true).await,
+        env.sched
+            .backfill(&plain, None, None, true, &Default::default())
+            .await,
         Err(SchedulerError::NoOutputs(_))
     ));
 }
@@ -227,7 +247,11 @@ async fn backfills_of_static_partitions_default_to_every_key() {
         "name: regions\npartitions: {{ static: [eu, us, apac] }}\ntasks:\n{}",
         task("t", &[], "")
     ));
-    let bf = env.sched.backfill(&dag, None, None, false).await.unwrap();
+    let bf = env
+        .sched
+        .backfill(&dag, None, None, false, &Default::default())
+        .await
+        .unwrap();
     let mut keys = Vec::new();
     for id in &bf.queued {
         keys.push(
@@ -245,7 +269,7 @@ async fn backfills_of_static_partitions_default_to_every_key() {
     let daily = env.daily("orders", "");
     assert!(matches!(
         env.sched
-            .backfill(&daily, None, Some("2026-09-01"), false)
+            .backfill(&daily, None, Some("2026-09-01"), false, &Default::default())
             .await,
         Err(SchedulerError::Partition(_))
     ));

@@ -126,11 +126,7 @@ impl Attempt {
                 logical_time: ctx.logical_time,
                 started_at: ctx.started_at,
                 timeout_secs: ctx.timeout.map(|t| t.as_secs()),
-                env: ctx
-                    .env()
-                    .into_iter()
-                    .map(|(k, v)| (k.to_owned(), v))
-                    .collect(),
+                env: ctx.env().into_iter().collect(),
             },
         }
     }

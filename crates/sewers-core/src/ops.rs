@@ -1,11 +1,12 @@
 //! Operations over any [`MetadataStore`] that the scheduler, the API and the
 //! CLI share: queuing runs by hand, backfills, and partition status.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 
 use crate::dag::Dag;
+use crate::params::ParamError;
 use crate::partition::{Partition, PartitionError};
 use crate::store::{
     Materialization, MaterializationQuery, MetadataStore, NewRun, RunRecord, RunTrigger,
@@ -18,6 +19,8 @@ pub enum OpsError {
     Store(#[from] StoreError),
     #[error(transparent)]
     Partition(#[from] PartitionError),
+    #[error(transparent)]
+    Params(#[from] ParamError),
     #[error("DAG `{0}` is not partitioned")]
     NotPartitioned(String),
     #[error("DAG `{0}` is partitioned: its runs need a partition")]
@@ -65,12 +68,15 @@ pub fn partition_run<'a>(run_id: &'a str, dag: &'a Dag, p: &Partition) -> NewRun
 }
 
 /// Queues a manual run of `dag` (for `partition`, which partitioned DAGs
-/// need), for a scheduler to start as `max_active_runs` allows.
+/// need) with `params` (see [`Dag::resolve_params`]), for a scheduler to
+/// start as `max_active_runs` allows.
 pub async fn queue_manual_run<S: MetadataStore>(
     store: &S,
     dag: &Dag,
     partition: Option<&str>,
+    params: &BTreeMap<String, String>,
 ) -> Result<RunRecord, OpsError> {
+    let params = dag.resolve_params(params)?;
     let run_id = manual_run_id(dag, partition, Utc::now());
     let new = match partition {
         Some(key) => partition_run(&run_id, dag, &partition_of(dag, key)?),
@@ -79,7 +85,7 @@ pub async fn queue_manual_run<S: MetadataStore>(
             NewRun::new(&run_id, dag.spec())
         }
     };
-    Ok(store.create_run_with(new.queued()).await?)
+    Ok(store.create_run_with(new.params(params).queued()).await?)
 }
 
 /// What [`backfill`] did.
@@ -106,15 +112,17 @@ pub enum BackfillSkip {
 /// Queues a run for each partition from `from` to `to` (both included;
 /// all static partitions when both are `None`), except partitions that
 /// have a queued or running run already and, with `missing_only`,
-/// partitions every output of the DAG has been materialised for. A
-/// scheduler starts them as `max_active_runs` allows.
+/// partitions every output of the DAG has been materialised for. Every run
+/// gets `params`. A scheduler starts them as `max_active_runs` allows.
 pub async fn backfill<S: MetadataStore>(
     store: &S,
     dag: &Dag,
     from: Option<&str>,
     to: Option<&str>,
     missing_only: bool,
+    params: &BTreeMap<String, String>,
 ) -> Result<Backfill, OpsError> {
+    let params = dag.resolve_params(params)?;
     let partitions = dag
         .partitions()
         .ok_or_else(|| OpsError::NotPartitioned(dag.name().to_owned()))?;
@@ -175,6 +183,7 @@ pub async fn backfill<S: MetadataStore>(
         store
             .create_run_with(
                 partition_run(&run_id, dag, &p)
+                    .params(params.clone())
                     .trigger(RunTrigger::Backfill { id: id.clone() })
                     .queued(),
             )

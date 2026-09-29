@@ -392,6 +392,7 @@ mod tests {
             timeout: None,
             log_path: dir.path().join("t.log"),
             partition: None,
+            params: Default::default(),
         };
         let config = RunConfig::new();
         let slow = runner.backend();

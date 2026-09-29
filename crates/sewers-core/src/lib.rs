@@ -20,6 +20,7 @@ pub mod environment;
 pub mod logs;
 mod memory;
 pub mod ops;
+pub mod params;
 pub mod partition;
 pub mod runner;
 pub mod schema;

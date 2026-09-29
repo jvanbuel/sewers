@@ -859,7 +859,7 @@ pub(crate) async fn trigger_run(
     let (_, dag) = state.dag(&name).await?;
     let run = state
         .store
-        .queue_manual_run(&dag, body.partition.as_deref())
+        .queue_manual_run(&dag, body.partition.as_deref(), &body.params)
         .await?;
     Ok((StatusCode::ACCEPTED, Json(run.into())))
 }
@@ -889,6 +889,7 @@ pub(crate) async fn create_backfill(
             body.from.as_deref(),
             body.to.as_deref(),
             body.missing_only,
+            &body.params,
         )
         .await?;
     Ok((StatusCode::ACCEPTED, Json(backfill.into())))

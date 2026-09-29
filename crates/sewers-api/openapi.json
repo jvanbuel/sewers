@@ -2711,6 +2711,7 @@
           "max_active_tasks",
           "dag_hash",
           "inputs",
+          "params",
           "tasks",
           "allowed"
         ],
@@ -2760,6 +2761,13 @@
               "null"
             ],
             "format": "date-time"
+          },
+          "params": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ParamDef"
+            },
+            "description": "What a run can be given, by name."
           },
           "partitions": {
             "type": [
@@ -3338,6 +3346,16 @@
             "type": "boolean",
             "description": "Skip partitions every output of the DAG has been materialized for."
           },
+          "params": {
+            "type": "object",
+            "description": "Params of every run, as for [`NewRun`].",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
           "to": {
             "type": [
               "string",
@@ -3372,6 +3390,16 @@
         "type": "object",
         "description": "`POST /dags/{dag}/runs`.",
         "properties": {
+          "params": {
+            "type": "object",
+            "description": "Values of the DAG's params; the others get their defaults.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
           "partition": {
             "type": [
               "string",
@@ -3398,6 +3426,39 @@
               "type": "string"
             },
             "description": "Roles to grant, e.g. `[\"viewer\"]`."
+          }
+        }
+      },
+      "ParamDef": {
+        "type": "object",
+        "description": "A param a run can be given.",
+        "required": [
+          "name",
+          "allowed"
+        ],
+        "properties": {
+          "allowed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The only values allowed (any, when empty)."
+          },
+          "default": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The value of runs that aren't given one; without it, runs need one."
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
           }
         }
       },
@@ -3633,6 +3694,7 @@
           "dag_hash",
           "state",
           "trigger",
+          "params",
           "logical_time",
           "created_at"
         ],
@@ -3659,6 +3721,16 @@
             "type": "string",
             "format": "date-time",
             "description": "The point in time the run is for (its schedule tick, or creation)."
+          },
+          "params": {
+            "type": "object",
+            "description": "Its params: the values it was given, and the defaults of the rest.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
           },
           "partition": {
             "type": [

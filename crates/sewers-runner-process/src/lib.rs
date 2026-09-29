@@ -247,6 +247,7 @@ mod tests {
             timeout,
             log_path: dir.join("t.log"),
             partition: None,
+            params: Default::default(),
         }
     }
 

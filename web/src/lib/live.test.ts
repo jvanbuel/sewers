@@ -76,6 +76,7 @@ const grid = (): Grid => ({
 				dag_hash: 'h',
 				state: 'running',
 				trigger: 'manual',
+				params: {},
 				logical_time: '2026-09-25T00:00:00Z',
 				created_at: '2026-09-25T00:00:00Z'
 			},

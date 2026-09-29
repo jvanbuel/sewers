@@ -107,6 +107,21 @@ class DagTest(unittest.TestCase):
         d = dag("d", schedule="partitions", partitions=daily("2026-01-01"), catchup=True)
         self.assertEqual(d.to_dict().get("partitions"), {"daily": {"start": "2026-01-01"}})
 
+    def test_time_zones_and_params(self) -> None:
+        d = dag(
+            "report",
+            schedule="0 9 * * 1",
+            timezone="Europe/Brussels",
+            params={
+                "days": {"default": 7, "description": "How far back"},
+                "mode": {"default": "incremental", "allowed": ["incremental", "full"]},
+            },
+        )
+        d.task("t", empty())
+        out = d.to_dict()
+        self.assertEqual(out.get("timezone"), "Europe/Brussels")
+        self.assertEqual(out.get("params", {})["days"], {"default": 7, "description": "How far back"})
+
     def test_emit_prints_the_dag_as_json(self) -> None:
         d = dag("d", description="for sewers")
         d.task("t", empty())

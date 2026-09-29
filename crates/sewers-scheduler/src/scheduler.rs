@@ -191,10 +191,8 @@ impl<S: MetadataStore> Scheduler<S> {
     /// Records a new run of `dag` (all tasks `pending`) and returns its id.
     /// Partitioned DAGs need [`Scheduler::create_partition_run`].
     pub async fn create_run(&self, dag: &Dag) -> Result<String, SchedulerError> {
-        unpartitioned(dag)?;
-        let run_id = format!("{}__{}", dag.name(), stamp(Utc::now()));
-        self.store.create_run(&run_id, dag.spec()).await?;
-        Ok(run_id)
+        self.create_run_with_params(dag, None, &BTreeMap::new())
+            .await
     }
 
     /// Records a manual, `running` run of partition `key` of `dag` and
@@ -204,11 +202,36 @@ impl<S: MetadataStore> Scheduler<S> {
         dag: &Dag,
         key: &str,
     ) -> Result<String, SchedulerError> {
-        let p = partition_of(dag, key)?;
-        let run_id = format!("{}__{}__{}", dag.name(), p.key, stamp(Utc::now()));
-        self.store
-            .create_run_with(partition_run(&run_id, dag, &p))
-            .await?;
+        self.create_run_with_params(dag, Some(key), &BTreeMap::new())
+            .await
+    }
+
+    /// Records a manual, `running` run of `dag` (of `partition`, which
+    /// partitioned DAGs need) with `params` (see [`Dag::resolve_params`])
+    /// and returns its id.
+    pub async fn create_run_with_params(
+        &self,
+        dag: &Dag,
+        partition: Option<&str>,
+        params: &BTreeMap<String, String>,
+    ) -> Result<String, SchedulerError> {
+        let params = dag.resolve_params(params)?;
+        let (run_id, new) = match partition {
+            Some(key) => {
+                let p = partition_of(dag, key)?;
+                let run_id = format!("{}__{}__{}", dag.name(), p.key, stamp(Utc::now()));
+                (run_id, Some(p))
+            }
+            None => {
+                unpartitioned(dag)?;
+                (format!("{}__{}", dag.name(), stamp(Utc::now())), None)
+            }
+        };
+        let run = match &new {
+            Some(p) => partition_run(&run_id, dag, p),
+            None => NewRun::new(&run_id, dag.spec()),
+        };
+        self.store.create_run_with(run.params(params)).await?;
         Ok(run_id)
     }
 
@@ -292,8 +315,9 @@ impl<S: MetadataStore> Scheduler<S> {
         from: Option<&str>,
         to: Option<&str>,
         missing_only: bool,
+        params: &BTreeMap<String, String>,
     ) -> Result<Backfill, SchedulerError> {
-        Ok(sewers_core::ops::backfill(&self.store, dag, from, to, missing_only).await?)
+        Ok(sewers_core::ops::backfill(&self.store, dag, from, to, missing_only, params).await?)
     }
 
     /// Creates a run and drives it to completion.
@@ -472,6 +496,7 @@ struct RunDriver<S> {
     run_id: String,
     logical_time: chrono::DateTime<Utc>,
     partition: Option<Partition>,
+    params: std::collections::BTreeMap<String, String>,
     /// Outputs of tasks that succeeded since the last commit.
     materialized: Vec<NewMaterialization>,
     /// Every write carries it, so none lands once the run changed hands.
@@ -555,6 +580,7 @@ impl<S: MetadataStore> RunDriver<S> {
             run_id,
             logical_time: record.logical_time,
             partition,
+            params: record.params.clone(),
             materialized: Vec::new(),
             fence,
             dag,
@@ -1065,6 +1091,7 @@ impl<S: MetadataStore> RunDriver<S> {
                 .join(&spec.id)
                 .join(format!("attempt-{try_number}.log")),
             partition: self.partition.clone(),
+            params: self.params.clone(),
         }
     }
 

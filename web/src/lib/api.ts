@@ -31,7 +31,13 @@ export interface BackfillRequest {
   from?: string;
   to?: string;
   missingOnly?: boolean;
+  /** Params of every run; the others get their defaults. */
+  params?: Record<string, string>;
 }
+
+/** `params` if it has any, for request bodies. */
+const someParams = (params?: Record<string, string>) =>
+  params && Object.keys(params).length ? { params } : {};
 
 /** A failed request, with the server's problem `detail` as its message. */
 export class ApiError extends Error {
@@ -210,11 +216,12 @@ export function createApi(opts: ApiOptions = {}) {
           body: { archived: false },
         }),
       ),
-    trigger: (dag: string, partition?: string) =>
+    /** Queues a run (of `partition`, for partitioned DAGs) with `params`. */
+    trigger: (dag: string, partition?: string, params?: Record<string, string>) =>
       ok(
         client.POST("/api/v1/dags/{dag}/runs", {
           params: { path: { dag } },
-          body: partition ? { partition } : {},
+          body: { ...(partition ? { partition } : {}), ...someParams(params) },
         }),
       ),
     backfill: (dag: string, b: BackfillRequest) =>
@@ -225,6 +232,7 @@ export function createApi(opts: ApiOptions = {}) {
             from: b.from,
             to: b.to,
             missing_only: b.missingOnly ?? false,
+            ...someParams(b.params),
           },
         }),
       ),

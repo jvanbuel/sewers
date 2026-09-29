@@ -42,6 +42,8 @@ pub struct TaskContext {
     pub log_path: PathBuf,
     /// The run's partition, for partitioned DAGs.
     pub partition: Option<crate::partition::Partition>,
+    /// The run's params (see `RunRecord::params`).
+    pub params: std::collections::BTreeMap<String, String>,
 }
 
 impl TaskContext {
@@ -67,8 +69,9 @@ impl TaskContext {
     /// increases with every attempt of a task, whichever scheduler starts it,
     /// so it can fence writes to external systems. Partitioned runs add
     /// `SEWERS_PARTITION`, and for time partitions `SEWERS_PARTITION_START`
-    /// and `SEWERS_PARTITION_END` (the window `[start, end)`).
-    pub fn env(&self) -> Vec<(&'static str, String)> {
+    /// and `SEWERS_PARTITION_END` (the window `[start, end)`). Each of the
+    /// run's params is `SEWERS_PARAM_<NAME>`.
+    pub fn env(&self) -> Vec<(String, String)> {
         let time = |t: &chrono::DateTime<chrono::Utc>| {
             t.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
         };
@@ -85,6 +88,13 @@ impl TaskContext {
                 env.push(("SEWERS_PARTITION_END", time(&w.end)));
             }
         }
+        let mut env: Vec<(String, String)> =
+            env.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
+        env.extend(
+            self.params
+                .iter()
+                .map(|(name, value)| (crate::params::env_var(name), value.clone())),
+        );
         env
     }
 
@@ -478,7 +488,20 @@ mod tests {
             timeout: None,
             log_path: PathBuf::from("/nonexistent/t.log"),
             partition: None,
+            params: Default::default(),
         }
+    }
+
+    #[test]
+    fn tasks_see_the_runs_params() {
+        let mut ctx = ctx();
+        ctx.params = [("days", "7"), ("dry_run", "false")]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+        let env: std::collections::HashMap<_, _> = ctx.env().into_iter().collect();
+        assert_eq!(env["SEWERS_PARAM_DAYS"], "7");
+        assert_eq!(env["SEWERS_PARAM_DRY_RUN"], "false");
     }
 
     #[test]

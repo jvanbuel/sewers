@@ -39,6 +39,7 @@ const run = (id: string, state: Run["state"]): Run => ({
   dag_hash: "h",
   state,
   trigger: "schedule",
+  params: {},
   logical_time: "2026-09-25T03:00:00Z",
   created_at: "2026-09-25T03:00:00Z",
   started_at: "2026-09-25T03:00:01Z",
@@ -476,6 +477,7 @@ const detail = (over: Partial<DagDetail> = {}): DagDetail => ({
   next_fire: null,
   partitions: null,
   inputs: [],
+  params: [],
   tasks: [],
   allowed: ALL,
   ...over,
@@ -576,12 +578,58 @@ describe("DagActions", () => {
     expect(screen.queryByLabelText(/partition/i)).not.toBeInTheDocument();
     await confirm("Trigger run");
     await waitFor(() =>
-      expect(a.trigger).toHaveBeenCalledWith("orders", undefined),
+      expect(a.trigger).toHaveBeenCalledWith("orders", undefined, {}),
     );
     expect(await screen.findByText(/queued run r9/i)).toBeInTheDocument();
     expect(
       screen.queryByRole("group", { name: /backfill/i }),
     ).not.toBeInTheDocument();
+  });
+
+  it("asks for params, offering their defaults and allowed values", async () => {
+    const a = actions();
+    render(DagActions, {
+      dag: detail({
+        partitions: "daily from 2026-01-01",
+        params: [
+          { name: "days", default: "7", description: "How far back", allowed: [] },
+          { name: "mode", default: "incremental", description: null, allowed: ["incremental", "full"] },
+          { name: "table", default: null, description: null, allowed: [] },
+        ],
+      }),
+      actions: a,
+    });
+    expect(screen.getByLabelText(/days/)).toHaveAttribute("placeholder", "7");
+    expect(screen.getByText("How far back")).toBeInTheDocument();
+    expect(screen.getByLabelText(/mode/)).toHaveValue("incremental");
+    await fireEvent.input(screen.getByLabelText("Partition"), {
+      target: { value: "2026-09-23" },
+    });
+    // `table` has no default: runs need a value.
+    expect(screen.getByRole("button", { name: "Trigger run" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Backfill" })).toBeDisabled();
+    await fireEvent.input(screen.getByLabelText(/table/), {
+      target: { value: "orders" },
+    });
+    await fireEvent.change(screen.getByLabelText(/mode/), {
+      target: { value: "full" },
+    });
+    await confirm("Trigger run");
+    await waitFor(() =>
+      expect(a.trigger).toHaveBeenCalledWith("orders", "2026-09-23", {
+        mode: "full",
+        table: "orders",
+      }),
+    );
+    await confirm("Backfill");
+    await waitFor(() =>
+      expect(a.backfill).toHaveBeenCalledWith("orders", {
+        from: undefined,
+        to: undefined,
+        missingOnly: false,
+        params: { mode: "full", table: "orders" },
+      }),
+    );
   });
 
   it("asks partitioned DAGs for a partition, and backfills them", async () => {
@@ -597,7 +645,7 @@ describe("DagActions", () => {
     });
     await confirm("Trigger run");
     await waitFor(() =>
-      expect(a.trigger).toHaveBeenCalledWith("orders", "2026-09-23"),
+      expect(a.trigger).toHaveBeenCalledWith("orders", "2026-09-23", {}),
     );
 
     const backfill = screen.getByRole("group", { name: /backfill/i });
@@ -614,6 +662,7 @@ describe("DagActions", () => {
         from: "2026-09-01",
         to: "2026-09-03",
         missingOnly: true,
+        params: {},
       }),
     );
     expect(await screen.findByText(/queued 2 runs/i)).toHaveTextContent(

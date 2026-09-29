@@ -53,6 +53,7 @@ impl Cluster {
             timeout,
             log_path: self.dir.path().join("logs/attempt-1.log"),
             partition: None,
+            params: Default::default(),
         }
     }
 

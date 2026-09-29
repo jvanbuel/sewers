@@ -501,6 +501,7 @@ mod tests {
                 timeout,
                 log_path: self.dir.path().join("logs/t.log"),
                 partition: None,
+                params: Default::default(),
             }
         }
     }

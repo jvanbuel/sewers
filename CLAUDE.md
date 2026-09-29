@@ -151,5 +151,11 @@ Tests:
   `crates/sewers-core/src/environment.rs`, and the CLI's
   `serve_posts_failed_runs_to_webhooks`. Metrics: `crates/sewers-api/tests/metrics.rs`.
   See `docs/design/alerts.md`.
+- Run params (`sewers_core::params`; declared, resolved, `SEWERS_PARAM_*`):
+  `crates/sewers-core/src/dag.rs` and `runner.rs` tests, the conformance
+  suite's `records_run_params`, `crates/sewers-scheduler/tests/params.rs`,
+  the API's `runs_are_triggered_with_params`, the CLI's
+  `runs_are_given_params`, and the UI's trigger form (unit and e2e).
+  Time zones of cron schedules: `crates/sewers-core/src/dag.rs` tests.
 - Real processes, Wasm and redb together: `crates/sewers/tests/end_to_end.rs`;
   the CLI binary: `crates/sewers/tests/cli.rs`.

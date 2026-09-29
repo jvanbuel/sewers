@@ -21,6 +21,8 @@ __all__ = [
     "Task",
     "TaskOptions",
     "TaskDefaults",
+    "ParamValue",
+    "Param",
     "Daily",
     "DailyPartitions",
     "Hourly",
@@ -259,6 +261,22 @@ class TaskDefaults(TypedDict):
     timeout: NotRequired[Duration | None]
 
 
+ParamValue: TypeAlias = str | float | bool
+"""A string, number or boolean; tasks see it as text."""
+
+
+class Param(TypedDict):
+    """A parameter a run can be given."""
+
+    #: The only values a run may be given (any value when empty).
+    allowed: NotRequired[list[ParamValue]]
+    #: The value of runs that aren't given one. Scheduled runs always get
+    #: it, so a scheduled DAG needs one for every param.
+    default: NotRequired[ParamValue | None]
+    #: Shown where a run is triggered.
+    description: NotRequired[str | None]
+
+
 class Daily(TypedDict):
     #: The first partition's start, e.g. `2026-01-01` (UTC).
     start: str
@@ -348,6 +366,10 @@ class Dag(TypedDict):
     max_active_runs: NotRequired[int]
     #: Upper bound on the number of tasks of a single run executing at once.
     max_active_tasks: NotRequired[int]
+    #: Values a run can be given (`sewers run --param days=30`, the API,
+    #: the UI), by name: lowercase letters, digits and `_`. Tasks see each
+    #: as `SEWERS_PARAM_<NAME>` (`days` as `SEWERS_PARAM_DAYS`).
+    params: NotRequired[dict[str, Param]]
     #: Splits the DAG's runs, and the assets its tasks write, into
     #: partitions; each run is for one of them.
     partitions: NotRequired[Partitions | None]
@@ -385,6 +407,10 @@ class DagOptions(TypedDict):
     max_active_runs: NotRequired[int]
     #: Upper bound on the number of tasks of a single run executing at once.
     max_active_tasks: NotRequired[int]
+    #: Values a run can be given (`sewers run --param days=30`, the API,
+    #: the UI), by name: lowercase letters, digits and `_`. Tasks see each
+    #: as `SEWERS_PARAM_<NAME>` (`days` as `SEWERS_PARAM_DAYS`).
+    params: NotRequired[dict[str, Param]]
     #: Splits the DAG's runs, and the assets its tasks write, into
     #: partitions; each run is for one of them.
     partitions: NotRequired[Partitions | None]

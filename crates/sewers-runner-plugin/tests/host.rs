@@ -73,6 +73,7 @@ fn ctx(dir: &Path, timeout: Option<Duration>) -> TaskContext {
         timeout,
         log_path: dir.join("logs/attempt-1.log"),
         partition: None,
+        params: Default::default(),
     }
 }
 

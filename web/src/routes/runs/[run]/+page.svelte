@@ -72,6 +72,13 @@
 			{#if run.partition}· partition <code>{run.partition}</code>{/if}
 			{#if run.started_at}· took {duration(run.started_at, run.ended_at ?? null)}{/if}
 		</p>
+		{#if Object.keys(run.params ?? {}).length}
+			<p class="small" aria-label="Params">
+				{#each Object.entries(run.params) as [name, value] (name)}
+					<code>{name}={value}</code>{' '}
+				{/each}
+			</p>
+		{/if}
 	</header>
 	<RunActions {run} {allowed} cancel={api.cancel} onChange={() => load(runId)} />
 	{#if graph}<GraphView {graph} {states} onSelect={select} />{/if}

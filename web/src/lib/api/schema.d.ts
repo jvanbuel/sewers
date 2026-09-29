@@ -801,6 +801,8 @@ export interface components {
             name: string;
             /** Format: date-time */
             next_fire?: string | null;
+            /** @description What a run can be given, by name. */
+            params: components["schemas"]["ParamDef"][];
             /**
              * @description How runs are partitioned, e.g. `daily from 2026-01-01`; a run needs
              *     one of its partitions.
@@ -1004,6 +1006,10 @@ export interface components {
             from?: string | null;
             /** @description Skip partitions every output of the DAG has been materialized for. */
             missing_only?: boolean;
+            /** @description Params of every run, as for [`NewRun`]. */
+            params?: {
+                [key: string]: string;
+            };
             to?: string | null;
         };
         /** @description An external system reports that it wrote (a partition of) an asset. */
@@ -1015,6 +1021,10 @@ export interface components {
         };
         /** @description `POST /dags/{dag}/runs`. */
         NewRun: {
+            /** @description Values of the DAG's params; the others get their defaults. */
+            params?: {
+                [key: string]: string;
+            };
             /** @description Required for partitioned DAGs. */
             partition?: string | null;
         };
@@ -1023,6 +1033,15 @@ export interface components {
             name: string;
             /** @description Roles to grant, e.g. `["viewer"]`. */
             roles?: string[];
+        };
+        /** @description A param a run can be given. */
+        ParamDef: {
+            /** @description The only values allowed (any, when empty). */
+            allowed: string[];
+            /** @description The value of runs that aren't given one; without it, runs need one. */
+            default?: string | null;
+            description?: string | null;
+            name: string;
         };
         PartitionStatus: {
             /** @description For stale partitions: the inputs written again since. */
@@ -1116,6 +1135,10 @@ export interface components {
              * @description The point in time the run is for (its schedule tick, or creation).
              */
             logical_time: string;
+            /** @description Its params: the values it was given, and the defaults of the rest. */
+            params: {
+                [key: string]: string;
+            };
             partition?: string | null;
             run_id: string;
             /** Format: date-time */

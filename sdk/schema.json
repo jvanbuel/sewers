@@ -48,6 +48,52 @@
         }
       ]
     },
+    "Param": {
+      "additionalProperties": false,
+      "description": "A parameter a run can be given.",
+      "properties": {
+        "allowed": {
+          "description": "The only values a run may be given (any value when empty).",
+          "items": {
+            "$ref": "#/$defs/ParamValue"
+          },
+          "type": "array"
+        },
+        "default": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ParamValue"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The value of runs that aren't given one. Scheduled runs always get\nit, so a scheduled DAG needs one for every param."
+        },
+        "description": {
+          "description": "Shown where a run is triggered.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ParamValue": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "number"
+        },
+        {
+          "type": "boolean"
+        }
+      ],
+      "description": "A string, number or boolean; tasks see it as text."
+    },
     "Partitions": {
       "description": "How a DAG's runs (and the assets its tasks write) are split into partitions.",
       "oneOf": [
@@ -752,6 +798,13 @@
     "name": {
       "description": "The DAG's name, unique among the DAGs a scheduler runs.",
       "type": "string"
+    },
+    "params": {
+      "additionalProperties": {
+        "$ref": "#/$defs/Param"
+      },
+      "description": "Values a run can be given (`sewers run --param days=30`, the API,\nthe UI), by name: lowercase letters, digits and `_`. Tasks see each\nas `SEWERS_PARAM_<NAME>` (`days` as `SEWERS_PARAM_DAYS`).",
+      "type": "object"
     },
     "partitions": {
       "anyOf": [

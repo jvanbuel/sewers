@@ -16,6 +16,7 @@ pub mod assets;
 pub mod logs;
 pub mod pools;
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -55,6 +56,7 @@ where
     keeps_a_history_of_versions(fresh().await).await;
     pausing_survives_reregistration(fresh().await).await;
     records_how_runs_were_created(fresh().await).await;
+    records_run_params(fresh().await).await;
     queued_runs_are_active_but_not_started(fresh().await).await;
     starts_queued_runs_up_to_max_active_runs(fresh().await).await;
     manual_runs_count_toward_max_active_runs(fresh().await).await;
@@ -703,6 +705,47 @@ async fn records_how_runs_were_created(store: impl MetadataStore) {
     assert_eq!(listed.iter().find(|r| r.run_id == "s"), Some(&sched));
     let active = store.active_runs().await.unwrap();
     assert_eq!(active.iter().find(|r| r.run_id == "s"), Some(&sched));
+}
+
+async fn records_run_params(store: impl MetadataStore) {
+    let yaml = "name: p\nparams:\n  days: { default: 7 }\n  mode: { default: a, allowed: [a, b] }\ntasks:\n  - { id: a, run: { type: empty } }\n";
+    let dag = Dag::from_yaml_str(yaml, Path::new("/"), &RunnerRegistry::new())
+        .expect("valid DAG")
+        .spec()
+        .clone();
+    let given = BTreeMap::from([("mode".to_owned(), "b".to_owned())]);
+    let run = store
+        .create_run_with(NewRun::new("p1", &dag).params(given).queued())
+        .await
+        .unwrap();
+    // Given values, and the defaults of the rest, as they were at creation.
+    let expected = BTreeMap::from([
+        ("days".to_owned(), "7".to_owned()),
+        ("mode".to_owned(), "b".to_owned()),
+    ]);
+    assert_eq!(run.params, expected);
+    assert_eq!(store.get_run("p1").await.unwrap().as_ref(), Some(&run));
+    let listed = store.list_runs().await.unwrap();
+    assert_eq!(listed.iter().find(|r| r.run_id == "p1"), Some(&run));
+    let active = store.active_runs().await.unwrap();
+    assert_eq!(active.iter().find(|r| r.run_id == "p1"), Some(&run));
+    let failed = store.set_run_state("p1", RunState::Failed).await.unwrap();
+    assert_eq!(failed.params, expected);
+
+    let plain = store
+        .create_run("p2", &two_task_dag("plain"))
+        .await
+        .unwrap();
+    assert!(plain.params.is_empty());
+    assert!(
+        store
+            .get_run("p2")
+            .await
+            .unwrap()
+            .unwrap()
+            .params
+            .is_empty()
+    );
 }
 
 async fn queued_runs_are_active_but_not_started(store: impl MetadataStore) {

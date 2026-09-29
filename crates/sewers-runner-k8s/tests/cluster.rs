@@ -48,6 +48,7 @@ fn ctx(dir: &std::path::Path, task: &str, timeout: Option<Duration>) -> TaskCont
         timeout,
         log_path: dir.join(format!("{task}.log")),
         partition: None,
+        params: Default::default(),
     }
 }
 

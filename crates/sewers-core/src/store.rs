@@ -35,6 +35,10 @@ pub struct RunRecord {
     /// The materializations of its input assets it was created for
     /// (asset-triggered runs; empty otherwise).
     pub inputs: Vec<ConsumedInput>,
+    /// Its params (see [`crate::params`]): the values it was given, and the
+    /// defaults of the rest when it was created.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, String>,
     /// The point in time this run is *for*: its schedule tick, or its
     /// creation time for manual runs. Stable across retries and takeovers,
     /// so tasks can use it to process the same data slice every time.
@@ -76,6 +80,8 @@ struct StoredRunRecord {
     #[serde(default)]
     inputs: Vec<ConsumedInput>,
     #[serde(default)]
+    params: BTreeMap<String, String>,
+    #[serde(default)]
     logical_time: Option<DateTime<Utc>>,
     created_at: DateTime<Utc>,
     /// Absent (outer `None`) before queueing existed, when every run
@@ -106,6 +112,7 @@ impl From<StoredRunRecord> for RunRecord {
             trigger: r.trigger,
             partition: r.partition,
             inputs: r.inputs,
+            params: r.params,
             created_at: r.created_at,
             ended_at: r.ended_at,
         }
@@ -125,6 +132,9 @@ pub struct NewRun<'a> {
     pub trigger: RunTrigger,
     /// See [`RunRecord::inputs`].
     pub inputs: Vec<ConsumedInput>,
+    /// Values of the DAG's params; [`RunRecord::new`] adds the defaults of
+    /// the rest. Check them first with [`crate::dag::Dag::resolve_params`].
+    pub params: BTreeMap<String, String>,
     /// Created `queued` (waiting for [`MetadataStore::start_queued_runs`])
     /// rather than `running`.
     pub queued: bool,
@@ -139,8 +149,14 @@ impl<'a> NewRun<'a> {
             partition: None,
             trigger: RunTrigger::Manual,
             inputs: Vec::new(),
+            params: BTreeMap::new(),
             queued: false,
         }
+    }
+
+    pub fn params(mut self, params: BTreeMap<String, String>) -> Self {
+        self.params = params;
+        self
     }
 
     pub fn at(mut self, logical_time: DateTime<Utc>) -> Self {
@@ -184,6 +200,11 @@ impl RunRecord {
             trigger: new.trigger.clone(),
             partition: new.partition.clone(),
             inputs: new.inputs.clone(),
+            params: {
+                let mut params = crate::params::defaults(&new.dag.params);
+                params.extend(new.params.clone());
+                params
+            },
             logical_time: new.logical_time.unwrap_or(now),
             created_at: now,
             started_at: (!new.queued).then_some(now),
@@ -1382,6 +1403,7 @@ mod tests {
         assert_eq!(run.started_at, Some(run.created_at));
         assert_eq!(run.trigger, RunTrigger::Manual);
         assert_eq!(run.partition, None);
+        assert!(run.params.is_empty());
         // A queued run keeps its unset `started_at` through a round trip.
         let queued: RunRecord = serde_json::from_str(
             r#"{"run_id":"r2","dag_name":"d","dag_hash":"h","state":"queued",

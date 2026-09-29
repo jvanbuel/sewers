@@ -74,6 +74,10 @@ enum Command {
         /// The partition to run, for partitioned DAGs (e.g. `2026-09-23`).
         #[arg(long)]
         partition: Option<String>,
+        /// A value of one of the DAG's params (repeatable); the others get
+        /// their defaults.
+        #[arg(long = "param", value_name = "NAME=VALUE", value_parser = parse_param)]
+        params: Vec<(String, String)>,
     },
     /// Queue a run for each partition of a DAG in a range, for `sewers
     /// serve` to start (`max_active_runs` at a time).
@@ -90,6 +94,9 @@ enum Command {
         /// materialized for.
         #[arg(long)]
         missing_only: bool,
+        /// A param of every run (repeatable), as for `run`.
+        #[arg(long = "param", value_name = "NAME=VALUE", value_parser = parse_param)]
+        params: Vec<(String, String)>,
     },
     /// Serve every DAG registered in the database until Ctrl-C: fire runs
     /// on their `schedule`, switch to new versions as they are pushed, and
@@ -321,6 +328,13 @@ impl ApiArgs {
     }
 }
 
+/// `name=value`, for `--param`.
+fn parse_param(arg: &str) -> Result<(String, String), String> {
+    arg.split_once('=')
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .ok_or_else(|| format!("`{arg}`: expected name=value"))
+}
+
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -413,6 +427,24 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             }
             if let Some(partitions) = &dag.spec().partitions {
                 println!("partitions: {partitions}");
+            }
+            if !dag.spec().params.is_empty() {
+                let params: Vec<String> = dag
+                    .spec()
+                    .params
+                    .iter()
+                    .map(|(name, p)| {
+                        let mut about = vec![match &p.default {
+                            Some(d) => format!("default {d}"),
+                            None => "required".to_owned(),
+                        }];
+                        if !p.allowed.is_empty() {
+                            about.push(p.allowed.join(", "));
+                        }
+                        format!("{name} ({})", about.join("; "))
+                    })
+                    .collect();
+                println!("params: {}", params.join(", "));
             }
             for (i, task) in dag.topological_order().enumerate() {
                 let mut line = format!("{:>3}. {task}", i + 1);
@@ -534,16 +566,22 @@ async fn with_store<S: MetadataStore>(
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Run { dag, partition } => {
+        Command::Run {
+            dag,
+            partition,
+            params,
+        } => {
             let dag = Dag::from_yaml_file(dag, sched.runners())?;
-            let run_id = match partition {
-                Some(key) => sched.create_partition_run(&dag, key).await?,
-                None if dag.partitions().is_some() => anyhow::bail!(
+            if partition.is_none() && dag.partitions().is_some() {
+                anyhow::bail!(
                     "DAG `{}` is partitioned: choose one with --partition",
                     dag.name()
-                ),
-                None => sched.create_run(&dag).await?,
-            };
+                );
+            }
+            let params = params.iter().cloned().collect();
+            let run_id = sched
+                .create_run_with_params(&dag, partition.as_deref(), &params)
+                .await?;
             println!("run {run_id}");
             drive(&sched, &run_id).await
         }
@@ -552,6 +590,7 @@ async fn with_store<S: MetadataStore>(
             from,
             to,
             missing_only,
+            params,
         } => {
             let dag = Dag::from_yaml_file(dag, sched.runners())?;
             // Queued runs only start for registered DAGs.
@@ -560,7 +599,13 @@ async fn with_store<S: MetadataStore>(
                 .register_dag(dag.spec(), "sewers backfill")
                 .await?;
             let backfill = sched
-                .backfill(&dag, from.as_deref(), to.as_deref(), *missing_only)
+                .backfill(
+                    &dag,
+                    from.as_deref(),
+                    to.as_deref(),
+                    *missing_only,
+                    &params.iter().cloned().collect(),
+                )
                 .await?;
             let n = backfill.queued.len();
             println!(

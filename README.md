@@ -311,6 +311,28 @@ upstream failed) or `skipped`.
 A run fails if any task is `failed` or `upstream_failed`; `skipped` tasks
 don't fail it.
 
+### Run parameters
+
+`params` declares values a run can be given, each with an optional
+`default`, a `description` and the values `allowed`:
+
+```yaml
+params:
+  days: { default: 7, description: How far back }
+  mode: { default: incremental, allowed: [incremental, full] }
+  table: { description: Which table }     # no default: runs must give one
+```
+
+Give them with `sewers run dag.yaml --param table=orders --param mode=full`
+(also `backfill`), in the API's `params` when triggering or backfilling, or
+in the UI's trigger form. A run records every param, the defaults filled in
+when it was created, and its tasks see each as `SEWERS_PARAM_<NAME>`
+(`SEWERS_PARAM_TABLE=orders`). Unknown names, values not `allowed` and
+missing values are refused before a run is created. Scheduled runs (cron,
+partitions, assets) get the defaults, so a scheduled DAG needs one for
+every param. Names are lowercase letters, digits and `_`; values are text
+(`7` and `true` in the file are `"7"` and `"true"`).
+
 Every task also sees `SEWERS_RUN_ID`, `SEWERS_TASK_ID`, `SEWERS_TRY_NUMBER`
 and `SEWERS_LOGICAL_TIME` (see [Deployment and task
 semantics](#deployment-and-task-semantics)). Combined stdout/stderr of each attempt goes to
@@ -409,6 +431,7 @@ cargo run -p sewers -- validate examples/etl/etl.yaml   # check + print executio
 cargo run -p sewers -- graph examples/etl/etl.yaml | dot -Tsvg > etl.svg
 cargo run -p sewers -- run examples/etl/etl.yaml        # create a run and execute it
 cargo run -p sewers -- run examples/partitions/orders.yaml --partition 2026-09-23
+cargo run -p sewers -- run report.yaml --param days=30  # see "Run parameters"
 cargo run -p sewers -- backfill examples/partitions/orders.yaml --from 2026-09-01 --to 2026-09-07
 cargo run -p sewers -- serve examples/partitions/*.yaml   # revenue runs as orders and rates arrive
 cargo run -p sewers -- asset marts/revenue --from 2026-09-01 --to 2026-09-07
@@ -765,6 +788,7 @@ business. Two variables make that easy:
 | `SEWERS_TRY_NUMBER` | Increases with every attempt of a task, whichever scheduler starts it. A scheduler that lost the run can no longer start attempts. |
 | `SEWERS_RUN_ID`, `SEWERS_TASK_ID` | Which run and task this attempt belongs to. |
 | `SEWERS_PARTITION`, `SEWERS_PARTITION_START`, `SEWERS_PARTITION_END` | For partitioned runs: the partition key, and for time partitions its window. |
+| `SEWERS_PARAM_<NAME>` | Each of the run's [params](#run-parameters), defaults filled in. |
 
 So:
 

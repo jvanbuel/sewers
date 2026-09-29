@@ -525,6 +525,42 @@ fn runs_a_partition_with_its_window_in_the_environment() {
 
 #[cfg(all(unix, feature = "process"))]
 #[test]
+fn runs_are_given_params() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("report.yaml"),
+        "name: report\nparams:\n  days: { default: 7 }\n  mode: { default: incremental, allowed: [incremental, full] }\ntasks:\n  - { id: t, run: { type: process, cwd: ., command: [sh, -c, 'echo \"$SEWERS_PARAM_DAYS $SEWERS_PARAM_MODE\" > out'] } }\n",
+    )
+    .unwrap();
+    ok(dir.path(), &["run", "report.yaml", "--param", "mode=full"]);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("out")).unwrap(),
+        "7 full\n"
+    );
+    // `validate` lists them.
+    let text = ok(dir.path(), &["validate", "report.yaml"]);
+    assert!(
+        text.contains("params: days (default 7), mode (default incremental; incremental, full)"),
+        "{text}"
+    );
+
+    for (args, says) in [
+        (
+            &["run", "report.yaml", "--param", "mode=partial"][..],
+            "partial",
+        ),
+        (&["run", "report.yaml", "--param", "dayz=1"], "dayz"),
+        (&["run", "report.yaml", "--param", "days"], "name=value"),
+    ] {
+        let out = sewers(dir.path()).args(args).output().unwrap();
+        assert!(!out.status.success(), "{args:?} succeeded");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(says), "{args:?}: {err}");
+    }
+}
+
+#[cfg(all(unix, feature = "process"))]
+#[test]
 fn backfills_queue_runs_for_serve_to_start() {
     let dir = tempfile::tempdir().unwrap();
     write_partitioned_dag(dir.path());

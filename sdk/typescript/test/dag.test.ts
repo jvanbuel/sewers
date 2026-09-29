@@ -74,6 +74,25 @@ test("partitions and asset schedules", () => {
   });
 });
 
+test("time zones and params", () => {
+  const d = dag("report", {
+    schedule: "0 9 * * 1",
+    timezone: "Europe/Brussels",
+    params: {
+      days: { default: 7, description: "How far back" },
+      dry_run: { default: false },
+    },
+  });
+  d.task("t", empty());
+  const json = JSON.parse(JSON.stringify(d));
+  assert.equal(json.timezone, "Europe/Brussels");
+  // Param names are kept as they are.
+  assert.deepEqual(json.params, {
+    days: { default: 7, description: "How far back" },
+    dry_run: { default: false },
+  });
+});
+
 test("emit prints the DAG as JSON", () => {
   const d = dag("d", { description: "for sewers" });
   d.task("t", empty());

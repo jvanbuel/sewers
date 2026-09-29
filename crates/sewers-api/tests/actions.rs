@@ -45,6 +45,13 @@ fn revenue() -> DagSpec {
     )
 }
 
+/// `report`: takes params.
+fn report() -> DagSpec {
+    dag(
+        "name: report\nparams:\n  days: { default: 7, description: How far back }\n  mode: { default: incremental, allowed: [incremental, full] }\n  table: {}\ntasks:\n  - { id: a, run: { type: empty } }\n",
+    )
+}
+
 struct Api {
     app: Router,
     store: MemoryStore,
@@ -53,7 +60,7 @@ struct Api {
 impl Api {
     async fn new() -> Self {
         let store = MemoryStore::new();
-        for spec in [etl(), orders(), revenue()] {
+        for spec in [etl(), orders(), revenue(), report()] {
             store.register_dag(&spec, "sched").await.unwrap();
         }
         Self {
@@ -162,6 +169,59 @@ async fn dag_details_describe_partitions_and_assets() {
     let body = api.get("/api/v1/dags/etl").await;
     assert_eq!(body["partitions"], Value::Null);
     assert_eq!(body["inputs"], json!([]));
+}
+
+#[tokio::test]
+async fn runs_are_triggered_with_params() {
+    let api = Api::new().await;
+    let detail = api.get("/api/v1/dags/report").await;
+    assert_eq!(
+        detail["params"],
+        json!([
+            { "name": "days", "default": "7", "description": "How far back", "allowed": [] },
+            { "name": "mode", "default": "incremental", "description": null, "allowed": ["incremental", "full"] },
+            { "name": "table", "default": null, "description": null, "allowed": [] },
+        ])
+    );
+
+    let (status, body) = api
+        .post(
+            "/api/v1/dags/report/runs",
+            json!({ "params": { "table": "orders", "mode": "full" } }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let want = json!({ "days": "7", "mode": "full", "table": "orders" });
+    assert_eq!(body["params"], want);
+    let run = api
+        .get(&format!(
+            "/api/v1/runs/{}",
+            body["run_id"].as_str().unwrap()
+        ))
+        .await;
+    assert_eq!(run["params"], want, "{run}");
+
+    for params in [
+        json!({}),
+        json!({ "table": "t", "mode": "partial" }),
+        json!({ "table": "t", "dayz": "1" }),
+    ] {
+        let (status, problem) = api
+            .post("/api/v1/dags/report/runs", json!({ "params": params }))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{params}: {problem}");
+    }
+    let (status, problem) = api
+        .post(
+            "/api/v1/dags/orders/backfills",
+            json!({ "from": "2026-09-01", "to": "2026-09-02", "params": { "x": "1" } }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
+    assert!(
+        problem["detail"].as_str().unwrap().contains("`x`"),
+        "{problem}"
+    );
 }
 
 #[tokio::test]

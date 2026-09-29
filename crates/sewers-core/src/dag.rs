@@ -8,7 +8,7 @@
 //! a [`RunSpec`] (`type` plus that runner's own config), checked by the
 //! [`RunnerRegistry`] when the DAG is loaded.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -19,6 +19,7 @@ use petgraph::dot::{Config, Dot};
 use petgraph::graph::{DiGraph, NodeIndex};
 use serde::{Deserialize, Serialize};
 
+use crate::params::{ParamError, ParamSpec};
 use crate::partition::{PartitionError, Partitions, PartitionsDef};
 use crate::runner::{RunConfig, RunnerRegistry};
 use crate::trigger::TriggerRule;
@@ -86,6 +87,11 @@ pub struct DagSpec {
     /// higher goes first (default 0). Tasks can override it.
     #[serde(default, skip_serializing_if = "is_default")]
     pub priority: i32,
+    /// Values a run can be given (`sewers run --param days=30`, the API,
+    /// the UI), by name: lowercase letters, digits and `_`. Tasks see each
+    /// as `SEWERS_PARAM_<NAME>` (`days` as `SEWERS_PARAM_DAYS`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, ParamSpec>,
     /// Values inherited by every task that does not override them.
     #[serde(default)]
     pub defaults: TaskDefaults,
@@ -378,6 +384,8 @@ pub enum DagError {
     NoTasks(String),
     #[error("unknown time zone `{0}` (use an IANA name like `Europe/Brussels`)")]
     InvalidTimezone(String),
+    #[error("invalid param `{name}`: {reason}")]
+    InvalidParam { name: String, reason: String },
     #[error("`timezone` only applies to cron schedules")]
     TimezoneWithoutCron,
     #[error("max_active_tasks must be at least 1")]
@@ -600,6 +608,15 @@ impl Dag {
         if spec.timezone.is_some() && !matches!(schedule, Schedule::Cron(..)) {
             return Err(DagError::TimezoneWithoutCron);
         }
+        let scheduled = !matches!(schedule, Schedule::None);
+        for (name, param) in &spec.params {
+            crate::params::check(name, param, scheduled).map_err(|reason| {
+                DagError::InvalidParam {
+                    name: name.clone(),
+                    reason,
+                }
+            })?;
+        }
         let catches_up = match schedule {
             Schedule::Partitions => true,
             Schedule::Cron(..) => partitions.is_none(),
@@ -717,6 +734,15 @@ impl Dag {
             Schedule::Assets(a) => Some(a),
             _ => None,
         }
+    }
+
+    /// Every param of a run given `given`: those values, checked, and the
+    /// defaults of the rest.
+    pub fn resolve_params(
+        &self,
+        given: &BTreeMap<String, String>,
+    ) -> Result<BTreeMap<String, String>, ParamError> {
+        crate::params::resolve(&self.spec.params, given)
     }
 
     /// The time zone a cron schedule is read in (`UTC` unless the DAG sets
@@ -1752,6 +1778,97 @@ tasks:
             serde_json::to_value(dag.spec())
                 .unwrap()
                 .get("timezone")
+                .is_none()
+        );
+    }
+
+    fn with_params(extra: &str, params: &str) -> Result<Dag, DagError> {
+        Dag::from_yaml_str(
+            &format!(
+                "name: d\n{extra}params:\n{params}tasks:\n  - {{ id: t, run: {{ type: empty }} }}\n"
+            ),
+            Path::new("."),
+            &registry(),
+        )
+    }
+
+    fn given(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn runs_get_their_params_or_the_defaults() {
+        let dag = with_params(
+            "",
+            "  days: { default: 7, description: How far back }\n  mode: { default: incremental, allowed: [incremental, full] }\n  dry_run: { default: false }\n",
+        )
+        .unwrap();
+        let p = &dag.spec().params;
+        assert_eq!(p["days"].default.as_deref(), Some("7"));
+        assert_eq!(p["days"].description.as_deref(), Some("How far back"));
+        assert_eq!(p["dry_run"].default.as_deref(), Some("false"));
+        assert_eq!(p["mode"].allowed, ["incremental", "full"]);
+
+        assert_eq!(
+            dag.resolve_params(&given(&[])).unwrap(),
+            given(&[("days", "7"), ("dry_run", "false"), ("mode", "incremental")])
+        );
+        assert_eq!(
+            dag.resolve_params(&given(&[("days", "30"), ("mode", "full")]))
+                .unwrap(),
+            given(&[("days", "30"), ("dry_run", "false"), ("mode", "full")])
+        );
+
+        let err = dag.resolve_params(&given(&[("dayz", "1")])).unwrap_err();
+        assert_eq!(err, ParamError::Unknown("dayz".into()));
+        assert!(err.to_string().contains("dayz"), "{err}");
+        let err = dag
+            .resolve_params(&given(&[("mode", "partial")]))
+            .unwrap_err();
+        assert!(matches!(err, ParamError::NotAllowed { .. }), "{err:?}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("partial") && msg.contains("incremental, full"),
+            "{msg}"
+        );
+
+        let dag = with_params("", "  table: { description: Which one }\n").unwrap();
+        let err = dag.resolve_params(&given(&[])).unwrap_err();
+        assert_eq!(err, ParamError::Missing("table".into()));
+        assert_eq!(
+            dag.resolve_params(&given(&[("table", "orders")])).unwrap(),
+            given(&[("table", "orders")])
+        );
+    }
+
+    #[test]
+    fn params_are_checked() {
+        let msg = |r: Result<Dag, DagError>| match r {
+            Ok(_) => panic!("accepted"),
+            Err(e) => e.to_string(),
+        };
+        let err = msg(with_params("", "  Days: { default: 1 }\n"));
+        assert!(err.contains("Days"), "{err}");
+        let err = msg(with_params("", "  mode: { default: x, allowed: [a, b] }\n"));
+        assert!(err.contains("mode") && err.contains('x'), "{err}");
+        // Scheduled runs have no one to ask: every param needs a default.
+        let err = msg(with_params("schedule: \"0 3 * * *\"\n", "  table: {}\n"));
+        assert!(err.contains("table") && err.contains("default"), "{err}");
+        with_params("schedule: \"0 3 * * *\"\n", "  table: { default: t }\n").unwrap();
+        // Absent from the definition when there are none, keeping hashes.
+        let dag = Dag::from_yaml_str(
+            "name: d\ntasks:\n  - { id: t, run: { type: empty } }\n",
+            Path::new("."),
+            &registry(),
+        )
+        .unwrap();
+        assert!(
+            serde_json::to_value(dag.spec())
+                .unwrap()
+                .get("params")
                 .is_none()
         );
     }

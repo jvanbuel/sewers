@@ -45,6 +45,29 @@ test("triggers a run, then clears its failed task", async ({ page }) => {
   await expect(page.getByRole("row", { name: /^fix/ })).toContainText("2");
 });
 
+test("triggers a run with params, which its tasks see", async ({ page }) => {
+  await logIn(page);
+  await page.goto("/dags/report");
+  const run = page.getByRole("button", { name: "Trigger run", exact: true });
+  // `table` has no default.
+  await expect(run).toBeDisabled();
+  await page.getByLabel(/table/).fill("orders");
+  await page.getByLabel(/mode/).selectOption("full");
+  await confirm(page, "Trigger run");
+  const status = page.getByRole("status");
+  await expect(status).toContainText("Queued run");
+  const runId = (await status.textContent())!.match(/Queued run (\S+)\./)![1];
+
+  await page.goto(`/runs/${encodeURIComponent(runId)}`);
+  await expect(page.getByLabel("Params")).toContainText("days=7");
+  await expect(page.getByLabel("Params")).toContainText("mode=full");
+  await expect(page.locator(".run-state")).toHaveText("success", {
+    timeout: 15_000,
+  });
+  await page.getByRole("button", { name: "build", exact: true }).click();
+  await expect(page.getByTestId("log")).toContainText("report orders full 7");
+});
+
 test("cancels a running run", async ({ page }) => {
   await logIn(page);
   const runId = await trigger(page, "slow");

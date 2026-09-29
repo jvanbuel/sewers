@@ -33,7 +33,7 @@ const DAG_COLUMNS: &str =
     "name, dag_hash, paused, archived, max_active_runs, registered_by, registered_at, last_seen_at";
 
 const RUN_COLUMNS: &str = "run_id, dag_name, dag_hash, state, trigger, partition_key, \
-     inputs, logical_time, created_at, started_at, ended_at";
+     inputs, params, logical_time, created_at, started_at, ended_at";
 
 fn backend(e: impl std::error::Error + Send + Sync + 'static) -> StoreError {
     StoreError::backend(e)
@@ -71,6 +71,10 @@ fn run_from_row(row: PgRow) -> Result<RunRecord, StoreError> {
         partition: row.try_get("partition_key").map_err(backend)?,
         inputs: row
             .try_get::<Json<Vec<ConsumedInput>>, _>("inputs")
+            .map_err(backend)?
+            .0,
+        params: row
+            .try_get::<Json<BTreeMap<String, String>>, _>("params")
             .map_err(backend)?
             .0,
         created_at: row.try_get("created_at").map_err(backend)?,
@@ -647,8 +651,8 @@ impl MetadataStore for PgStore {
         let mut tx = self.pool.begin().await.map_err(backend)?;
         let inserted = sqlx::query(
             "INSERT INTO runs (run_id, dag_name, dag_hash, state, trigger, partition_key,
-                               logical_time, created_at, started_at, inputs)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT (run_id) DO NOTHING",
+                               logical_time, created_at, started_at, inputs, params)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT (run_id) DO NOTHING",
         )
         .bind(&run.run_id)
         .bind(&run.dag_name)
@@ -660,6 +664,7 @@ impl MetadataStore for PgStore {
         .bind(run.created_at)
         .bind(run.started_at)
         .bind(Json(&run.inputs))
+        .bind(Json(&run.params))
         .execute(&mut *tx)
         .await
         .map_err(backend)?;

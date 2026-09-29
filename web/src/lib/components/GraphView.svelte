@@ -80,6 +80,12 @@
 		color: var(--muted);
 		font-size: 0.72rem;
 	}
+	/* The library turns off touch scrolling on its pane, for dragging the
+	   view; ours is fixed, so a finger scrolls the box sideways and the
+	   page up and down. */
+	.graph :global(.svelte-flow__pane) {
+		touch-action: pan-x pan-y;
+	}
 	/* The library leaves its edge and marker svgs unsized (300 x 150 by
 	   default); they draw with overflow visible, so a pixel is enough, and
 	   their boxes then stay off what follows the graph. */

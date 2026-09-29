@@ -114,3 +114,48 @@ test('works at phone width', async ({ page }) => {
 	const box = await badge.boundingBox();
 	expect(box && box.x + box.width).toBeLessThanOrEqual(390);
 });
+
+test('the graph scrolls under a finger on a phone, sideways and down the page', async ({
+	browser,
+	request
+}) => {
+	const res = await request.post('/api/v1/dags/demo/runs', {
+		headers: { Authorization: `Bearer ${TOKEN}` },
+		data: {}
+	});
+	const { run_id } = await res.json();
+	const context = await browser.newContext({
+		viewport: { width: 390, height: 480 },
+		hasTouch: true,
+		isMobile: true
+	});
+	const page = await context.newPage();
+	await logIn(page);
+	await page.goto(`/runs/${encodeURIComponent(run_id)}`);
+	const graph = page.locator('.graph');
+	await expect(graph.locator('[data-task="report"]')).toBeVisible();
+	expect(await graph.evaluate((g) => g.scrollWidth > g.clientWidth)).toBe(true);
+	expect(await page.evaluate(() => document.documentElement.scrollHeight > innerHeight)).toBe(true);
+
+	const cdp = await context.newCDPSession(page);
+	const r = (await graph.boundingBox())!;
+	const swipe = async (dx: number, dy: number) => {
+		const x = r.x + r.width / 2;
+		const y = r.y + r.height / 2;
+		await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] });
+		for (let i = 1; i <= 10; i++) {
+			await cdp.send('Input.dispatchTouchEvent', {
+				type: 'touchMove',
+				touchPoints: [{ x: x + (dx * i) / 10, y: y + (dy * i) / 10 }]
+			});
+			// A frame between moves, as a finger gives, so it reads as a scroll.
+			await page.waitForTimeout(16);
+		}
+		await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+	};
+	await swipe(-120, 0);
+	await expect.poll(() => graph.evaluate((g) => g.scrollLeft)).toBeGreaterThan(0);
+	await swipe(0, -120);
+	await expect.poll(() => page.evaluate(() => scrollY)).toBeGreaterThan(0);
+	await context.close();
+});

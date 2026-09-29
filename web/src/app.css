@@ -1,6 +1,6 @@
-/* sewers — a gallery of a brick sewer, seen from inside, drawn with
-   restraint. The brick vault shows in the margins, dark and wet; what you
-   read stands on a stone ledge down the middle. Enamel blue names the
+/* sewers — a sewer gallery, seen from inside, drawn with restraint. Wet
+   concrete shows in the margins; what you read stands on a stone ledge
+   down the middle. Enamel blue names the
    gallery you are in (as the plaques do under Paris); moss green marks
    what you can act on. In light mode it is the same gallery under the
    crew's floodlights. Every text colour here is measured against the
@@ -16,9 +16,9 @@
 	--channel-h: 1.75rem;
 
 	/* Floodlit. */
-	--vault: #c9c2b4;
-	--brick: url('/textures/brick-light.svg');
-	--wall-wash: rgb(214 208 196 / 0.72);
+	--vault: #cdc8bd;
+	--wall: url('/textures/wall-light.svg');
+	--damp: rgb(92 100 78 / 0.18);
 	--ledge: #f5f2ea;
 	--ledge-edge: #d7d0c2;
 	--slab: #fbfaf6;
@@ -54,9 +54,9 @@
 @media (prefers-color-scheme: dark) {
 	:root {
 		/* Unlit. */
-		--vault: #070908;
-		--brick: url('/textures/brick-dark.svg');
-		--wall-wash: rgb(7 9 8 / 0.62);
+		--vault: #0b0e0d;
+		--wall: url('/textures/wall-dark.svg');
+		--damp: rgb(40 56 40 / 0.35);
 		--ledge: #121716;
 		--ledge-edge: #232a28;
 		--slab: #171d1c;
@@ -117,10 +117,10 @@ body {
 	color: var(--text);
 	font: 16px/1.55 var(--font-body);
 	-webkit-font-smoothing: antialiased;
-	/* The wall: brick, washed dark (or pale) so it stays in the margins. */
+	/* The wall: wet concrete, darker towards the water. */
 	background:
-		linear-gradient(var(--wall-wash), var(--wall-wash)),
-		var(--brick) center top / 640px 384px,
+		linear-gradient(0deg, var(--damp), transparent 35vh),
+		var(--wall) center top / 512px 512px,
 		var(--vault);
 	background-attachment: fixed;
 }

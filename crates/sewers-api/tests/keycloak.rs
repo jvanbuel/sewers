@@ -1,4 +1,4 @@
-//! Signing in through a real Keycloak, with the realm in
+//! Signing in (and out) through a real Keycloak, with the realm in
 //! `fixtures/keycloak-realm.json`. Skipped unless `SEWERS_TEST_KEYCLOAK`
 //! is its URL (`scripts/keycloak-test.sh` starts one in Docker and runs
 //! this).
@@ -23,8 +23,24 @@ fn form_action(html: &str) -> String {
     form[start..end].replace("&amp;", "&")
 }
 
+async fn request(
+    app: &axum::Router,
+    method: Method,
+    uri: String,
+    cookie: Option<String>,
+) -> axum::response::Response {
+    let mut req = Request::builder().method(method).uri(uri);
+    if let Some(c) = cookie {
+        req = req.header(header::COOKIE, c);
+    }
+    app.clone()
+        .oneshot(req.body(Body::empty()).unwrap())
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
-async fn people_sign_in_through_keycloak_with_their_groups() {
+async fn people_sign_in_and_out_through_keycloak_with_their_groups() {
     let Ok(keycloak) = std::env::var("SEWERS_TEST_KEYCLOAK") else {
         eprintln!("skipped: set SEWERS_TEST_KEYCLOAK (see scripts/keycloak-test.sh)");
         return;
@@ -38,22 +54,13 @@ async fn people_sign_in_through_keycloak_with_their_groups() {
         .await
         .unwrap();
     let yaml = format!(
-        "public_url: {PUBLIC}\nproviders:\n  - id: kc\n    type: oidc\n    issuer: {keycloak}/realms/sewers\n    client_id: sewers\n    client_secret: sewers-secret\n    username_claim: preferred_username\n"
+        "public_url: {PUBLIC}\nproviders:\n  - id: kc\n    type: oidc\n    issuer: {keycloak}/realms/sewers\n    client_id: sewers\n    client_secret: sewers-secret\n    username_claim: preferred_username\n    sign_out_at_provider: true\n"
     );
     let config = ApiConfig::new(Auth::Token("root".into()))
         .with_sso(SsoConfig::from_yaml(&yaml).unwrap())
         .unwrap();
     let app = sewers_api::router(store, config);
-    let call = |uri: String, cookie: Option<String>| {
-        let app = app.clone();
-        async move {
-            let mut req = Request::builder().method(Method::GET).uri(uri);
-            if let Some(c) = cookie {
-                req = req.header(header::COOKIE, c);
-            }
-            app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap()
-        }
-    };
+    let call = |uri: String, cookie: Option<String>| request(&app, Method::GET, uri, cookie);
 
     // sewers sends the browser to Keycloak...
     let res = call("/api/v1/auth/sso/kc/login?next=/runs".into(), None).await;
@@ -107,14 +114,23 @@ async fn people_sign_in_through_keycloak_with_their_groups() {
     .await;
     assert_eq!(res.status(), StatusCode::SEE_OTHER);
     assert_eq!(res.headers()[header::LOCATION], "/runs");
-    let session = res
+    let cookies: Vec<String> = res
         .headers()
         .get_all(header::SET_COOKIE)
         .iter()
         .map(|c| c.to_str().unwrap().split(';').next().unwrap().to_owned())
+        .collect();
+    let session = cookies
+        .iter()
         .find(|c| c.starts_with("sewers_session=") && c.len() > 16)
-        .expect("a session");
-    let res = call("/api/v1/me".into(), Some(session)).await;
+        .expect("a session")
+        .clone();
+    let id_token = cookies
+        .iter()
+        .find(|c| c.starts_with("sewers_id_token=") && c.len() > 17)
+        .expect("the ID token, to sign out with")
+        .clone();
+    let res = call("/api/v1/me".into(), Some(session.clone())).await;
     let me: Value =
         serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(
@@ -125,4 +141,34 @@ async fn people_sign_in_through_keycloak_with_their_groups() {
             "admin": false, "roles": ["operator"],
         })
     );
+
+    // Signing out ends the session at Keycloak too...
+    let res = request(
+        &app,
+        Method::DELETE,
+        "/api/v1/auth/session".into(),
+        Some(format!("{session}; {id_token}")),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let out: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let at_keycloak = out["redirect"].as_str().expect("a redirect to Keycloak");
+    let back = browser.get(at_keycloak).send().await.unwrap();
+    let location = back
+        .headers()
+        .get(header::LOCATION)
+        .map(|l| l.to_str().unwrap().to_owned());
+    assert_eq!(
+        location.as_deref(),
+        Some(format!("{PUBLIC}/").as_str()),
+        "{}",
+        back.text().await.unwrap()
+    );
+    // ...so signing in again asks for the password.
+    let res = call("/api/v1/auth/sso/kc/login".into(), None).await;
+    let to_keycloak = res.headers()[header::LOCATION].to_str().unwrap().to_owned();
+    let page = browser.get(&to_keycloak).send().await.unwrap();
+    assert!(page.status().is_success(), "{}", page.status());
+    assert!(page.text().await.unwrap().contains("kc-form-login"));
 }

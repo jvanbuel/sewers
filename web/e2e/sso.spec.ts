@@ -23,6 +23,13 @@ test('a person signs in through the identity provider, and their group grants ac
 	// A viewer: no actions.
 	await page.goto('/dags/demo');
 	await expect(page.getByRole('button', { name: 'Trigger run' })).toHaveCount(0);
+
+	// Signing out goes through the provider, and back to the sign-in page.
+	const atProvider = page.waitForRequest((r) => new URL(r.url()).pathname === '/logout');
+	await page.getByRole('button', { name: 'Log out' }).click();
+	expect(new URL((await atProvider).url()).searchParams.get('id_token_hint')).toBeTruthy();
+	await expect(page.getByRole('link', { name: 'Sign in with Test IdP' })).toBeVisible();
+	expect(new URL(page.url()).pathname).toBe('/');
 });
 
 test('a failed sign-in says why', async ({ page }) => {

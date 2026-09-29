@@ -104,13 +104,13 @@ describe("api", () => {
     const onUnauthorized = vi.fn();
     const { fetch, calls } = fakeFetch({
       "POST /api/v1/auth/session": () => new Response(null, { status: 204 }),
-      "DELETE /api/v1/auth/session": () => new Response(null, { status: 204 }),
+      "DELETE /api/v1/auth/session": () => json({ redirect: null }),
     });
     const api = createApi({ fetch, baseUrl: BASE, onUnauthorized });
     await api.login("s3cret");
     expect(calls[0]).toMatchObject({ method: "POST" });
     expect(JSON.parse(calls[0].body!)).toEqual({ token: "s3cret" });
-    await api.logout();
+    expect(await api.logout()).toEqual({ redirect: null });
     expect(calls[1].method).toBe("DELETE");
   });
 

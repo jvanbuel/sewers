@@ -30,7 +30,8 @@ fn rule(ptype: &str, values: &[&str]) -> PolicyRule {
     }
 }
 
-/// The API with one provider, `kc`, configured with `extra` YAML.
+/// The API with one provider, `kc`, configured with `extra` YAML (in
+/// which `GRAPH` is the fake Microsoft Graph's URL).
 async fn api(extra: &str) -> Api {
     let idp = FakeIdp::start().await;
     let store = MemoryStore::new();
@@ -52,8 +53,9 @@ async fn api(extra: &str) -> Api {
         .await
         .unwrap();
     let yaml = format!(
-        "public_url: {PUBLIC}\nproviders:\n  - id: kc\n    name: Keycloak\n    type: oidc\n    issuer: {}\n    client_id: {CLIENT_ID}\n    client_secret: {CLIENT_SECRET}\n{extra}",
-        idp.issuer
+        "public_url: {PUBLIC}\nproviders:\n  - id: kc\n    name: Keycloak\n    type: oidc\n    issuer: {}\n    client_id: {CLIENT_ID}\n    client_secret: {CLIENT_SECRET}\n{}",
+        idp.issuer,
+        extra.replace("GRAPH", &format!("{}/graph", idp.issuer)),
     );
     let sso: SsoConfig = SsoConfig::from_yaml(&yaml).unwrap();
     let config = ApiConfig::new(Auth::Token("root".into()))
@@ -347,4 +349,132 @@ async fn sign_in_only_returns_to_pages_of_this_server() {
         let done = api.sign_in(next).await;
         assert_eq!(done.location.as_deref(), Some("/"), "{next}");
     }
+}
+
+#[tokio::test]
+async fn entras_group_overage_is_followed_through_graph() {
+    let api = api("    username_claim: preferred_username\n    graph_url: GRAPH\n").await;
+    // Too many groups for the token: Graph has them.
+    api.idp.sign_in_as(alice());
+    api.idp.quirks(Quirks {
+        overage: true,
+        ..Quirks::default()
+    });
+    let done = api.sign_in("/").await;
+    let session = cookie_pair(&done.cookies, "sewers_session").expect("signed in");
+    let me = api.call(Method::GET, "/api/v1/me", Some(&session)).await;
+    assert_eq!(me.body["groups"], json!(["group:kc/data-eng"]));
+    assert_eq!(me.body["roles"], json!(["operator"]));
+    assert_eq!(api.idp.graph_calls(), 1);
+
+    // Graph refuses: signed in, without the groups.
+    api.idp.sign_in_as(alice());
+    api.idp.quirks(Quirks {
+        overage: true,
+        graph_refuses: true,
+        ..Quirks::default()
+    });
+    let done = api.sign_in("/").await;
+    let session = cookie_pair(&done.cookies, "sewers_session").expect("signed in");
+    let me = api.call(Method::GET, "/api/v1/me", Some(&session)).await;
+    assert_eq!(me.body["user"], "kc:alice");
+    assert_eq!(me.body["groups"], json!([]));
+}
+
+#[tokio::test]
+async fn only_microsofts_overage_goes_to_graph() {
+    // Neither a Microsoft issuer nor a `graph_url`: the access token stays
+    // here.
+    let api = api("    username_claim: preferred_username\n").await;
+    api.idp.sign_in_as(alice());
+    api.idp.quirks(Quirks {
+        overage: true,
+        ..Quirks::default()
+    });
+    let done = api.sign_in("/").await;
+    let session = cookie_pair(&done.cookies, "sewers_session").expect("signed in");
+    let me = api.call(Method::GET, "/api/v1/me", Some(&session)).await;
+    assert_eq!(me.body["groups"], json!([]));
+    assert_eq!(api.idp.graph_calls(), 0);
+}
+
+/// All `name=value` pairs of `Set-Cookie` headers, joined for a `Cookie`.
+fn cookie_header(cookies: &[String]) -> String {
+    cookies
+        .iter()
+        .map(|c| c.split(';').next().unwrap())
+        .filter(|c| !c.ends_with('='))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+#[tokio::test]
+async fn signing_out_ends_the_session_at_the_provider_too() {
+    let api = api("    sign_out_at_provider: true\n").await;
+    api.idp.sign_in_as(alice());
+    let done = api.sign_in("/").await;
+    let cookies = cookie_header(&done.cookies);
+    assert!(cookies.contains("sewers_id_token="), "{cookies}");
+
+    let out = api
+        .call(Method::DELETE, "/api/v1/auth/session", Some(&cookies))
+        .await;
+    assert_eq!(out.status, StatusCode::OK, "{:?}", out.body);
+    // Both cookies are dropped here...
+    for name in ["sewers_session", "sewers_id_token"] {
+        let c = out
+            .cookies
+            .iter()
+            .find(|c| c.starts_with(&format!("{name}=;")))
+            .unwrap_or_else(|| panic!("{name} cleared: {:?}", out.cookies));
+        assert!(c.contains("Max-Age=0"), "{c}");
+    }
+    // ...and the browser goes on to the provider, which sends it back.
+    let at_idp = out.body["redirect"].as_str().expect("a redirect");
+    assert!(at_idp.starts_with(&format!("{}/logout?", api.idp.issuer)));
+    let back = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
+        .get(at_idp)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(back.headers()[header::LOCATION], format!("{PUBLIC}/"));
+    assert_eq!(api.idp.signed_out(), ["f3a1"]);
+}
+
+#[tokio::test]
+async fn by_default_signing_out_ends_only_the_sewers_session() {
+    let plain = api("").await;
+    plain.idp.sign_in_as(alice());
+    let done = plain.sign_in("/").await;
+    let cookies = cookie_header(&done.cookies);
+    assert!(!cookies.contains("sewers_id_token"), "{cookies}");
+    let out = plain
+        .call(Method::DELETE, "/api/v1/auth/session", Some(&cookies))
+        .await;
+    assert_eq!(out.status, StatusCode::OK);
+    assert_eq!(out.body, json!({ "redirect": null }));
+
+    // Nor for tokens, whatever the providers say.
+    let other = api("    sign_out_at_provider: true\n").await;
+    let login = other
+        .app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/auth/session")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"token":"root"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let session = login.headers()[header::SET_COOKIE].to_str().unwrap();
+    let session = session.split(';').next().unwrap();
+    let out = other
+        .call(Method::DELETE, "/api/v1/auth/session", Some(session))
+        .await;
+    assert_eq!(out.status, StatusCode::OK);
+    assert_eq!(out.body, json!({ "redirect": null }));
 }

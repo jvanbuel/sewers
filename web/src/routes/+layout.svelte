@@ -37,8 +37,10 @@
 	];
 
 	async function logout() {
-		await api.logout().catch(() => {});
-		session.needsLogin = true;
+		const out = await api.logout().catch(() => null);
+		// Signing out at the identity provider too: it sends the browser back.
+		if (out?.redirect) location.assign(out.redirect);
+		else session.needsLogin = true;
 	}
 </script>
 

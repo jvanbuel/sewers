@@ -266,7 +266,8 @@ async fn logging_in_exchanges_the_token_for_a_session_cookie() {
                 .unwrap(),
         )
         .await;
-    assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.text);
+    assert_eq!(res.status, StatusCode::OK, "{}", res.text);
+    assert_eq!(res.text, r#"{"redirect":null}"#);
     assert!(
         res.headers[header::SET_COOKIE]
             .to_str()
@@ -310,7 +311,7 @@ async fn cookie_authenticated_writes_must_come_from_the_same_origin() {
     );
     assert_eq!(
         api.send(logout("https://sewers.example")).await.status,
-        StatusCode::NO_CONTENT
+        StatusCode::OK
     );
 }
 

@@ -31,6 +31,13 @@ const FLOW_COOKIE: &str = "sewers_sso";
 /// How long a sign-in may take.
 #[cfg(feature = "sso")]
 const FLOW_TTL: i64 = 600;
+/// The cookie holding a person's ID token, the hint for signing out at
+/// their provider.
+pub(crate) const ID_TOKEN_COOKIE: &str = "sewers_id_token";
+/// ID tokens longer than this aren't kept (cookies hold about 4 KiB); the
+/// provider then asks whether to sign out.
+#[cfg(feature = "sso")]
+const MAX_ID_TOKEN: usize = 3800;
 
 #[cfg(feature = "sso")]
 /// Who signed in, as the provider says.
@@ -39,6 +46,8 @@ pub(crate) struct Identity {
     pub username: String,
     /// As the provider names them.
     pub groups: Vec<String>,
+    /// The ID token, kept to sign out at the provider with.
+    pub id_token: Option<String>,
 }
 
 #[cfg(feature = "sso")]
@@ -167,6 +176,48 @@ fn redirect(location: &str, cookies: &[String]) -> Response {
         }
     }
     res
+}
+
+/// A cookie holding `value` (none, with an empty one) for signing out.
+pub(crate) fn id_token_cookie(secure: bool, value: &str, max_age: i64) -> String {
+    let secure = if secure { "; Secure" } else { "" };
+    format!(
+        "{ID_TOKEN_COOKIE}={value}; Path=/api/v1/auth/session; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}"
+    )
+}
+
+/// Where to send `principal` to sign out at their provider too, if it
+/// says to.
+pub(crate) async fn sign_out_url(
+    state: &AppState,
+    principal: &crate::Principal,
+    headers: &HeaderMap,
+) -> Option<String> {
+    #[cfg(feature = "sso")]
+    if let (Some(sso), crate::Principal::Person { name, .. }) = (&state.sso, principal) {
+        let provider = name.split_once(':')?.0;
+        let Some(Provider::Oidc(o)) = sso.providers.get(provider) else {
+            return None;
+        };
+        if !o.signs_out_at_provider() {
+            return None;
+        }
+        let hint = cookie(headers, ID_TOKEN_COOKIE).filter(|t| !t.is_empty());
+        let back = format!("{}/", sso.config.base());
+        return match o.sign_out_url(hint.as_deref(), &back).await {
+            Ok(Some(url)) => Some(url),
+            Ok(None) => {
+                tracing::warn!(%provider, "the provider has no end session endpoint; signed out of sewers only");
+                None
+            }
+            Err(e) => {
+                tracing::warn!(%provider, "cannot sign out at the provider: {e}");
+                None
+            }
+        };
+    }
+    let _ = (state, principal, headers);
+    None
 }
 
 #[cfg(feature = "sso")]
@@ -368,7 +419,18 @@ impl Sso {
             .auth
             .session_value(&principal, chrono::Utc::now() + ttl);
         let session = state.auth.set_cookie(&session, ttl.num_seconds());
-        redirect(&flow.next, &[clear, session])
+        // Kept for signing out at the provider; any older one goes.
+        let id_token = match identity.id_token {
+            Some(t) if t.len() <= MAX_ID_TOKEN => {
+                id_token_cookie(state.auth.secure_cookies, &t, ttl.num_seconds())
+            }
+            Some(_) => {
+                tracing::info!(%provider, "the ID token is too long to keep; the provider will ask whether to sign out");
+                id_token_cookie(state.auth.secure_cookies, "", 0)
+            }
+            None => id_token_cookie(state.auth.secure_cookies, "", 0),
+        };
+        redirect(&flow.next, &[clear, session, id_token])
     }
 }
 

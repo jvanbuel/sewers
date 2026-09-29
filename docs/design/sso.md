@@ -49,11 +49,15 @@ signs in through a real Keycloak):
   "Matches regex `.*`"), in the ID token.
 - **Entra ID**: single-tenant issuer only
   (`https://login.microsoftonline.com/<tenant>/v2.0`). Groups arrive as
-  object ids; with many groups Entra sends an overage marker instead,
-  which sewers doesn't follow (it logs it): assign groups to the
-  application ("groups assigned to the application") or use app roles
-  (`groups_claim: roles`). Use `username_claim: preferred_username`
-  (email isn't a verified claim there).
+  object ids. Someone in more groups than fit the token (200) gets an
+  overage marker (`_claim_names`) instead; sewers then asks Microsoft
+  Graph (`POST /me/getMemberObjects`, transitive, with the access token
+  from the same sign-in, which `User.Read` suffices for). Graph is only
+  asked for issuers at `login.microsoftonline.com`, or where `graph_url`
+  says (national clouds), so no other provider's access token leaves for
+  Microsoft. If Graph refuses, the person signs in without groups, and
+  sewers logs why. Use `username_claim: preferred_username` (email isn't
+  a verified claim there).
 - **Google**: its ID tokens carry no groups; grant access per person
   (`google:alice@acme.com`) and restrict with `allowed_domains`.
 
@@ -77,11 +81,27 @@ keep the cookie small, only groups some policy rule names are kept, so a
 rule for a new group also applies from the next sign-in. Rotating the
 root token ends every session.
 
+## Signing out
+
+`DELETE /api/v1/auth/session` drops the session cookie. With
+`sign_out_at_provider: true` on an OIDC provider, it also answers where
+to sign out there (`{"redirect": …}`, else `null`): the provider's
+`end_session_endpoint` (RP-initiated logout) with the person's ID token
+as `id_token_hint`, the `client_id`, and `<public_url>/` as
+`post_logout_redirect_uri`; the UI sends the browser there, and the
+provider sends it back. The ID token is kept from sign-in in its own
+cookie (`sewers_id_token`, `HttpOnly`, `SameSite=Strict`, only sent to
+`/api/v1/auth/session`); one too long for a cookie isn't kept, and the
+provider then asks whether to sign out. Off by default: signing out at
+the provider ends the person's session in every application using it.
+Providers without an end session endpoint (Google, GitHub) sign out of
+sewers only.
+
 ## Not done
 
-- Following Entra's group overage (Graph API) and Google Workspace groups
-  (Cloud Identity API).
-- Signing out at the provider (single logout); sewers only drops its own
-  session.
+- Google Workspace groups (Cloud Identity API).
+- The provider signing people out of sewers (back-channel or
+  front-channel logout): sessions are stateless, so there is nothing to
+  end; they last `session_hours`.
 - Tokens for people (personal access tokens): people use service accounts
   for scripts.

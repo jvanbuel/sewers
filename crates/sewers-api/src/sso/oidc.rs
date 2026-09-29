@@ -23,6 +23,8 @@ struct Metadata {
     jwks_uri: String,
     #[serde(default)]
     token_endpoint_auth_methods_supported: Option<Vec<String>>,
+    #[serde(default)]
+    end_session_endpoint: Option<String>,
 }
 
 /// Keys are fetched again for an unknown `kid` (the provider rotated
@@ -161,6 +163,31 @@ impl Oidc {
             .ok_or("the provider sent no ID token (is `openid` among the scopes?)")?;
         let mut claims = self.verify(&meta, &id_token, nonce).await?;
 
+        // Too many groups for the token (Entra): Graph has them.
+        let groups = &self.config.groups_claim;
+        let overage = !claims.contains_key(groups)
+            && claims
+                .get("_claim_names")
+                .and_then(|n| n.get(groups))
+                .is_some();
+        if overage {
+            match (self.config.graph(), &tokens.access_token) {
+                (Some(graph), Some(access)) => match self.member_objects(&graph, access).await {
+                    Ok(ids) => {
+                        claims.insert(groups.clone(), ids);
+                    }
+                    Err(e) => tracing::warn!(
+                        provider = %self.config.id,
+                        "signed in without groups: they didn't fit the ID token, and {e}"
+                    ),
+                },
+                _ => tracing::warn!(
+                    provider = %self.config.id,
+                    "signed in without groups: they didn't fit the ID token (set `graph_url` for Entra ID in a national cloud)"
+                ),
+            }
+        }
+
         // What the ID token lacks, userinfo may have (e.g. groups).
         let wanted = [&self.config.username_claim, &self.config.groups_claim];
         if wanted.iter().any(|c| !claims.contains_key(c.as_str()))
@@ -184,7 +211,71 @@ impl Oidc {
                 claims.entry(k).or_insert(v);
             }
         }
-        identity(&self.config, &claims)
+        let mut identity = identity(&self.config, &claims)?;
+        if self.config.sign_out_at_provider {
+            identity.id_token = Some(id_token);
+        }
+        Ok(identity)
+    }
+
+    /// The ids of the groups (and directory roles) of whom `access` is for,
+    /// from Microsoft Graph (`User.Read` suffices).
+    async fn member_objects(&self, graph: &str, access: &str) -> Result<Value, String> {
+        #[derive(Deserialize)]
+        struct Ids {
+            value: Vec<String>,
+        }
+        let url = format!("{graph}/v1.0/me/getMemberObjects");
+        let res = self
+            .http
+            .post(&url)
+            .bearer_auth(access)
+            .json(&serde_json::json!({ "securityEnabledOnly": false }))
+            .send()
+            .await
+            .map_err(|e| format!("Graph can't be reached: {e}"))?;
+        if !res.status().is_success() {
+            let status = res.status();
+            let body = res.text().await.unwrap_or_default();
+            return Err(format!(
+                "Graph refused ({status}; the ID token's access token needs `User.Read`): {}",
+                body.chars().take(200).collect::<String>()
+            ));
+        }
+        let ids: Ids = res
+            .json()
+            .await
+            .map_err(|e| format!("Graph's answer: {e}"))?;
+        Ok(ids.value.into())
+    }
+
+    /// Where to send someone to sign out here too: the provider's end
+    /// session endpoint, with their ID token as a hint and `back` to return
+    /// to. `None` if the provider has none.
+    pub(super) async fn sign_out_url(
+        &self,
+        id_token: Option<&str>,
+        back: &str,
+    ) -> Result<Option<String>, String> {
+        let meta = self.metadata().await?;
+        let Some(endpoint) = meta.end_session_endpoint else {
+            return Ok(None);
+        };
+        let mut url =
+            url::Url::parse(&endpoint).map_err(|e| format!("end session endpoint: {e}"))?;
+        {
+            let mut q = url.query_pairs_mut();
+            q.append_pair("client_id", &self.config.client_id)
+                .append_pair("post_logout_redirect_uri", back);
+            if let Some(hint) = id_token {
+                q.append_pair("id_token_hint", hint);
+            }
+        }
+        Ok(Some(url.into()))
+    }
+
+    pub(super) fn signs_out_at_provider(&self) -> bool {
+        self.config.sign_out_at_provider
     }
 
     /// The ID token's claims, once its signature and claims check out.
@@ -309,12 +400,6 @@ fn identity(config: &OidcConfig, claims: &Map<String, Value>) -> Result<Identity
             return Err(format!("the domain {hd} may not sign in here"));
         }
     }
-    if claims.contains_key("_claim_names") && !claims.contains_key(&config.groups_claim) {
-        tracing::warn!(
-            provider = %config.id,
-            "the provider left out groups (too many?); assign groups to the application, or use app roles"
-        );
-    }
     let groups = match claims.get(&config.groups_claim) {
         Some(Value::Array(items)) => items
             .iter()
@@ -327,7 +412,11 @@ fn identity(config: &OidcConfig, claims: &Map<String, Value>) -> Result<Identity
         Some(Value::String(s)) => vec![s.clone()],
         _ => Vec::new(),
     };
-    Ok(Identity { username, groups })
+    Ok(Identity {
+        username,
+        groups,
+        id_token: None,
+    })
 }
 
 #[cfg(test)]

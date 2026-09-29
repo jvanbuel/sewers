@@ -324,11 +324,18 @@
         "tags": [
           "auth"
         ],
-        "summary": "Clears the session cookie.",
+        "summary": "Clears the session cookie; for people whose provider says so, also\nsays where to sign out at the provider.",
         "operationId": "logout",
         "responses": {
-          "204": {
-            "description": "Logged out"
+          "200": {
+            "description": "Logged out; the session cookie is cleared",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Logout"
+                }
+              }
+            }
           },
           "401": {
             "content": {
@@ -3684,6 +3691,19 @@
           "token": {
             "type": "string",
             "description": "The API token (`SEWERS_API_TOKEN`)."
+          }
+        }
+      },
+      "Logout": {
+        "type": "object",
+        "description": "Signed out.",
+        "properties": {
+          "redirect": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where to send the browser to sign out at the identity provider too\n(for people whose provider has `sign_out_at_provider`); it comes\nback to the UI."
           }
         }
       },

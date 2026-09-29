@@ -905,8 +905,8 @@ to `run()` for each attempt. A store implementation should pass
   their environment (or change user), on a timeout or cancellation, or
   any on macOS; on scheduler death the service's control group or
   container covers them (see "No orphaned task processes").
-- Single sign-on: following Entra ID's group overage, Google Workspace
-  groups, and signing out at the provider (see docs/sso.md).
+- Single sign-on: Google Workspace groups, and the provider signing
+  people out of sewers (back-channel logout); see docs/sso.md.
 - Exactly-once task execution. Writes are fenced (see above), so a
   scheduler that lost a run can't change it any more, but an attempt that
   was already running when its scheduler died or stalled may overlap with

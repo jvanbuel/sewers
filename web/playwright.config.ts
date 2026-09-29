@@ -23,6 +23,7 @@ providers:
     client_id: sewers-e2e
     client_secret: e2e-secret
     username_claim: preferred_username
+    sign_out_at_provider: true
 `
 );
 const dags = ['demo', 'fixable', 'slow', 'orders', 'revenue', 'report']

@@ -1,7 +1,9 @@
 //! A fake OpenID Connect provider: discovery, JWKS, an authorization
 //! endpoint that signs the configured person in at once, a token endpoint
-//! that checks the client secret and PKCE, and userinfo. ID tokens are
-//! RS256, signed with `fixtures/idp-key.pem`.
+//! that checks the client secret and PKCE, userinfo, an end-session
+//! endpoint, and (under `/graph`) Microsoft Graph's `getMemberObjects`, for
+//! Entra's group overage. ID tokens are RS256, signed with
+//! `fixtures/idp-key.pem`.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -28,6 +30,11 @@ pub struct Quirks {
     pub unknown_key: bool,
     /// Leave groups out of the ID token (userinfo still has them).
     pub groups_in_userinfo_only: bool,
+    /// Like Entra with too many groups: leave them out of the ID token and
+    /// userinfo, and point at Graph instead (`_claim_names`).
+    pub overage: bool,
+    /// Graph refuses the access token (e.g. no consent to `User.Read`).
+    pub graph_refuses: bool,
 }
 
 #[derive(Default)]
@@ -40,6 +47,9 @@ struct Inner {
     /// access token -> claims
     tokens: HashMap<String, Value>,
     counter: u64,
+    graph_calls: u64,
+    /// The `sub` of each ID token hint that signed out.
+    signed_out: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -62,6 +72,8 @@ impl FakeIdp {
             .route("/authorize", get(authorize))
             .route("/token", post(token))
             .route("/userinfo", get(userinfo))
+            .route("/logout", get(logout))
+            .route("/graph/v1.0/me/getMemberObjects", post(member_objects))
             .with_state(idp.clone());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         idp
@@ -77,6 +89,25 @@ impl FakeIdp {
     pub fn quirks(&self, quirks: Quirks) {
         self.inner.lock().unwrap().quirks = quirks;
     }
+
+    /// How often Graph was asked for someone's groups.
+    pub fn graph_calls(&self) -> u64 {
+        self.inner.lock().unwrap().graph_calls
+    }
+
+    /// Who signed out here (their `sub`), in order.
+    pub fn signed_out(&self) -> Vec<String> {
+        self.inner.lock().unwrap().signed_out.clone()
+    }
+}
+
+fn bearer(headers: &HeaderMap) -> String {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.strip_prefix("Bearer "))
+        .unwrap_or_default()
+        .to_owned()
 }
 
 async fn discovery(State(idp): State<FakeIdp>) -> Json<Value> {
@@ -87,6 +118,7 @@ async fn discovery(State(idp): State<FakeIdp>) -> Json<Value> {
         "token_endpoint": format!("{i}/token"),
         "userinfo_endpoint": format!("{i}/userinfo"),
         "jwks_uri": format!("{i}/jwks"),
+        "end_session_endpoint": format!("{i}/logout"),
         "response_types_supported": ["code"],
         "id_token_signing_alg_values_supported": ["RS256"],
         "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"],
@@ -184,6 +216,14 @@ async fn token(
     if inner.quirks.groups_in_userinfo_only {
         id.remove("groups");
     }
+    if inner.quirks.overage {
+        id.remove("groups");
+        id.insert("_claim_names".into(), json!({ "groups": "src1" }));
+        id.insert(
+            "_claim_sources".into(),
+            json!({ "src1": { "endpoint": "https://graph.windows.net/t/users/u/getMemberObjects" } }),
+        );
+    }
     id.entry("sub").or_insert(json!("subject-1"));
     id.insert("iss".into(), json!(idp.issuer));
     id.insert("aud".into(), json!(CLIENT_ID));
@@ -219,18 +259,71 @@ async fn token(
 }
 
 async fn userinfo(State(idp): State<FakeIdp>, headers: HeaderMap) -> Response {
-    let token = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|h| h.to_str().ok())
-        .and_then(|h| h.strip_prefix("Bearer "))
-        .unwrap_or_default()
-        .to_owned();
-    match idp.inner.lock().unwrap().tokens.get(&token) {
+    let inner = idp.inner.lock().unwrap();
+    match inner.tokens.get(&bearer(&headers)) {
         Some(claims) => {
             let mut claims = claims.clone();
             claims["sub"] = claims.get("sub").cloned().unwrap_or(json!("subject-1"));
+            if inner.quirks.overage
+                && let Some(c) = claims.as_object_mut()
+            {
+                c.remove("groups");
+            }
             Json(claims).into_response()
         }
         None => StatusCode::UNAUTHORIZED.into_response(),
     }
+}
+
+/// Graph's `POST /me/getMemberObjects`: the ids of the caller's groups.
+async fn member_objects(
+    State(idp): State<FakeIdp>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    assert!(body["securityEnabledOnly"].is_boolean(), "{body}");
+    let mut inner = idp.inner.lock().unwrap();
+    inner.graph_calls += 1;
+    let Some(claims) = inner.tokens.get(&bearer(&headers)).cloned() else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if inner.quirks.graph_refuses {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": { "code": "Authorization_RequestDenied" } })),
+        )
+            .into_response();
+    }
+    let groups = claims.get("groups").cloned().unwrap_or(json!([]));
+    Json(json!({
+        "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#Collection(Edm.String)",
+        "value": groups,
+    }))
+    .into_response()
+}
+
+/// RP-initiated logout: checks the hint is one of our ID tokens for this
+/// client, and sends the browser back.
+async fn logout(State(idp): State<FakeIdp>, Query(q): Query<HashMap<String, String>>) -> Response {
+    assert_eq!(q["client_id"], CLIENT_ID);
+    let key = jsonwebtoken::DecodingKey::from_jwk(
+        &serde_json::from_value::<jsonwebtoken::jwk::JwkSet>(
+            serde_json::from_str(include_str!("../fixtures/idp-jwk.json")).unwrap(),
+        )
+        .unwrap()
+        .keys[0],
+    )
+    .unwrap();
+    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
+    validation.set_audience(&[CLIENT_ID]);
+    // A hint may have expired.
+    validation.validate_exp = false;
+    let hint = jsonwebtoken::decode::<Value>(&q["id_token_hint"], &key, &validation)
+        .expect("a hint we issued");
+    idp.inner
+        .lock()
+        .unwrap()
+        .signed_out
+        .push(hint.claims["sub"].as_str().unwrap().to_owned());
+    Redirect::to(&q["post_logout_redirect_uri"]).into_response()
 }

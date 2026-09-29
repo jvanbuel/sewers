@@ -161,7 +161,9 @@ Tests:
 - Single sign-on (`sewers_api::sso`; `docs/design/sso.md`): people and
   their groups as policy subjects in `authz.rs` and `auth.rs` tests; the
   OpenID Connect flow against a fake provider
-  (`crates/sewers-api/tests/support/fake_idp.rs`) in `tests/sso.rs`, GitHub
+  (`crates/sewers-api/tests/support/fake_idp.rs`) in `tests/sso.rs`
+  (with Entra's group overage through a fake Graph, and signing out at
+  the provider), GitHub
   against a fake GitHub in `tests/sso_github.rs` (both need feature
   `sso`, on in workspace builds); a real Keycloak in `tests/keycloak.rs`,
   skipped unless `SEWERS_TEST_KEYCLOAK` is set (`scripts/keycloak-test.sh`

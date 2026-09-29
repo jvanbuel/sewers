@@ -13,6 +13,7 @@
 //!     username_claim: preferred_username   # default email
 //!     groups_claim: groups                 # default groups
 //!     allowed_domains: [example.com]       # optional
+//!     sign_out_at_provider: true           # optional, default false
 //!   - id: github
 //!     type: github
 //!     client_id: Iv1.abc
@@ -68,6 +69,27 @@ pub struct OidcConfig {
     /// Only people with an email in these domains may sign in.
     #[serde(default)]
     pub allowed_domains: Vec<String>,
+    /// Microsoft Graph, asked for the groups of someone in too many to fit
+    /// the ID token (Entra's "overage"). Default `https://graph.microsoft.com`
+    /// for issuers at `login.microsoftonline.com`; others have none.
+    #[serde(default)]
+    pub graph_url: Option<String>,
+    /// Signing out of sewers also signs out at the provider (its
+    /// `end_session_endpoint`, with `<public_url>/` to come back to).
+    #[serde(default)]
+    pub sign_out_at_provider: bool,
+}
+
+impl OidcConfig {
+    /// Where to ask for the groups an overage leaves out, if anywhere.
+    pub(crate) fn graph(&self) -> Option<String> {
+        if let Some(url) = &self.graph_url {
+            return Some(url.trim_end_matches('/').to_owned());
+        }
+        let issuer = url::Url::parse(&self.issuer).ok()?;
+        (issuer.scheme() == "https" && issuer.host_str() == Some("login.microsoftonline.com"))
+            .then(|| "https://graph.microsoft.com".to_owned())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -181,6 +203,10 @@ impl SsoConfig {
             if let ProviderConfig::Oidc(c) = p {
                 url::Url::parse(&c.issuer)
                     .map_err(|e| format!("provider `{id}`: `issuer` {:?}: {e}", c.issuer))?;
+                if let Some(g) = &c.graph_url {
+                    url::Url::parse(g)
+                        .map_err(|e| format!("provider `{id}`: `graph_url` {g:?}: {e}"))?;
+                }
             }
         }
         Ok(())
@@ -209,6 +235,8 @@ mod tests {
         };
         assert_eq!(kc.username_claim, "email");
         assert_eq!(kc.groups_claim, "groups");
+        assert_eq!(kc.graph(), None);
+        assert!(!kc.sign_out_at_provider);
         assert_eq!(c.providers[0].display_name(), "kc");
         let ProviderConfig::Github(gh) = &c.providers[1] else {
             panic!()
@@ -216,6 +244,27 @@ mod tests {
         assert_eq!(gh.api_url, "https://api.github.com");
         assert_eq!(c.providers[1].display_name(), "GitHub");
         assert_eq!(c.providers[1].client_secret().unwrap(), "from-env");
+    }
+
+    #[test]
+    fn entra_issuers_have_graph() {
+        let oidc = |extra: &str| -> OidcConfig {
+            serde_yaml_ng::from_str(&format!(
+                "{{ id: e, client_id: c, client_secret: s, {extra} }}"
+            ))
+            .unwrap()
+        };
+        let entra = oidc("issuer: 'https://login.microsoftonline.com/t1/v2.0'");
+        assert_eq!(
+            entra.graph().as_deref(),
+            Some("https://graph.microsoft.com")
+        );
+        let gov = oidc(
+            "issuer: 'https://login.microsoftonline.us/t1/v2.0', graph_url: 'https://graph.microsoft.us/'",
+        );
+        assert_eq!(gov.graph().as_deref(), Some("https://graph.microsoft.us"));
+        let other = oidc("issuer: 'https://login.microsoftonline.com.evil.test/t1/v2.0'");
+        assert_eq!(other.graph(), None);
     }
 
     #[test]

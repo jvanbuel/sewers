@@ -298,13 +298,28 @@ pub(crate) async fn login(
     Ok((StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response())
 }
 
-/// Clears the session cookie.
+/// Clears the session cookie; for people whose provider says so, also
+/// says where to sign out at the provider.
 #[utoipa::path(delete, path = "/api/v1/auth/session", tag = "auth",
-    responses((status = NO_CONTENT, description = "Logged out"),
+    responses((status = OK, body = crate::dto::Logout, description = "Logged out; the session cookie is cleared"),
         (status = UNAUTHORIZED, body = Problem)))]
-pub(crate) async fn logout(State(state): State<AppState>) -> Response {
-    let cookie = state.auth.set_cookie("", 0);
-    (StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response()
+pub(crate) async fn logout(
+    State(state): State<AppState>,
+    principal: axum::Extension<Principal>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let redirect = crate::sso::sign_out_url(&state, &principal, &headers).await;
+    let secure = state.auth.secure_cookies;
+    let mut res = Json(crate::dto::Logout { redirect }).into_response();
+    for c in [
+        state.auth.set_cookie("", 0),
+        crate::sso::id_token_cookie(secure, "", 0),
+    ] {
+        if let Ok(v) = c.parse() {
+            res.headers_mut().append(header::SET_COOKIE, v);
+        }
+    }
+    res
 }
 
 #[derive(Debug, Deserialize, IntoParams)]

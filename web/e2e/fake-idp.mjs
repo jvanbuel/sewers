@@ -39,6 +39,7 @@ createServer((req, res) => {
 			authorization_endpoint: `${issuer}/authorize`,
 			token_endpoint: `${issuer}/token`,
 			jwks_uri: `${issuer}/jwks`,
+			end_session_endpoint: `${issuer}/logout`,
 			response_types_supported: ['code'],
 			id_token_signing_alg_values_supported: ['RS256']
 		});
@@ -77,6 +78,14 @@ createServer((req, res) => {
 			json(res, 200, { access_token: 'e2e-access', token_type: 'Bearer', id_token: idToken });
 		});
 		return;
+	}
+	if (url.pathname === '/logout') {
+		// Signs out whoever the hint names, and sends the browser back.
+		const hint = url.searchParams.get('id_token_hint') ?? '';
+		const claims = JSON.parse(Buffer.from(hint.split('.')[1] ?? '', 'base64url').toString() || '{}');
+		if (claims.sub !== person.sub) return json(res, 400, { error: 'unknown id_token_hint' });
+		res.writeHead(302, { location: url.searchParams.get('post_logout_redirect_uri') });
+		return res.end();
 	}
 	if (url.pathname === '/health') return json(res, 200, { ok: true });
 	json(res, 404, { error: 'not found' });

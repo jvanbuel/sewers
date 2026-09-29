@@ -140,6 +140,7 @@ impl Github {
         Ok(Identity {
             username: user.login,
             groups,
+            id_token: None,
         })
     }
 

@@ -1042,6 +1042,15 @@ pub struct SsoProviders {
     pub providers: Vec<SsoProvider>,
 }
 
+/// Signed out.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct Logout {
+    /// Where to send the browser to sign out at the identity provider too
+    /// (for people whose provider has `sign_out_at_provider`); it comes
+    /// back to the UI.
+    pub redirect: Option<String>,
+}
+
 /// Who the caller is.
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct Me {

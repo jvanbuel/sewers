@@ -25,6 +25,7 @@ accounts. See `docs/design/sso.md` for how it works.
        username_claim: preferred_username   # default: email
        groups_claim: groups                 # default: groups
        allowed_domains: [example.com]       # optional: only these email domains
+       sign_out_at_provider: true           # optional: signing out of sewers signs out there too
        # scopes: [openid, profile, email]   # the default
      - id: github
        type: github
@@ -95,6 +96,8 @@ remove the account and add it again. The root token
    `group:keycloak/org/data-eng` for a subgroup).
 3. `issuer: https://<host>/realms/<realm>`,
    `username_claim: preferred_username`.
+4. For `sign_out_at_provider`: *Valid post logout redirect URIs*
+   `https://sewers.example.com/`.
 
 `scripts/keycloak-test.sh` signs in through a real Keycloak (in Docker)
 with the realm in `crates/sewers-api/tests/fixtures/keycloak-realm.json`.
@@ -112,6 +115,8 @@ with the realm in `crates/sewers-api/tests/fixtures/keycloak-realm.json`.
 3. `issuer: https://<org>.okta.com` for the org authorization server (the
    one step 2 configures), or `https://<org>.okta.com/oauth2/<server>`
    for a custom one.
+4. For `sign_out_at_provider`: *Sign-out redirect URIs*
+   `https://sewers.example.com/`.
 
 ### Microsoft Entra ID
 
@@ -121,14 +126,23 @@ with the realm in `crates/sewers-api/tests/fixtures/keycloak-realm.json`.
 2. *Token configuration* → *Add groups claim* → *Security groups* (or
    *Groups assigned to the application*, better with many groups), ID
    token. Groups arrive as object ids: grant
-   `group:entra/<object id>`. Someone in more than 200 groups gets no
-   groups claim at all (Entra's "overage", which sewers logs and doesn't
-   follow): assign groups to the application, or use *App roles* and
-   `groups_claim: roles` (then grant `group:entra/<role value>`).
+   `group:entra/<object id>`. For someone in more than 200 groups, Entra
+   leaves them out of the token ("overage"), and sewers reads them from
+   Microsoft Graph with the sign-in's access token: keep the default
+   scopes (or add `User.Read`), and the API permission `User.Read` the
+   registration starts with. Graph returns all of a person's groups and
+   directory roles, nested ones included. Alternatives are *Groups
+   assigned to the application*, or *App roles* with
+   `groups_claim: roles` (then grant `group:entra/<role value>`). Group
+   names in the token (`sAMAccountName`, for groups synced from Active
+   Directory) don't work with overage, as Graph only has ids.
 3. `issuer: https://login.microsoftonline.com/<tenant id>/v2.0` (never
    `common` or `organizations`), `username_claim: preferred_username`
    (Entra doesn't verify the `email` claim; use `oid` for an id that never
-   changes).
+   changes). In a national cloud (e.g. `login.microsoftonline.us`), also
+   set `graph_url` (`https://graph.microsoft.us`).
+4. For `sign_out_at_provider`: add `https://sewers.example.com/` as a
+   redirect URI too (Entra returns there after signing out).
 
 ### Google
 
@@ -164,4 +178,13 @@ client secret and the redirect URL), an email domain not in
 `allowed_domains`, an unverified email, or a missing claim (check the
 provider's mapper for `username_claim` and `groups_claim`).
 
-Signing out ends the sewers session only, not the one at the provider.
+## Signing out
+
+Signing out ends the sewers session. With `sign_out_at_provider: true`,
+it signs the person out at the provider too, which then sends them back
+to `<public_url>/`: register that as a post-logout redirect URL (below).
+That ends their session in every application using the provider, so it
+is off by default. Google and GitHub don't offer it.
+
+The provider can't sign people out of sewers: a session lasts until it
+expires (`session_hours`).

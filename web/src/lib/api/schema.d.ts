@@ -93,7 +93,10 @@ export interface paths {
         put?: never;
         /** Exchanges the API token for a session cookie (for browsers). */
         post: operations["login"];
-        /** Clears the session cookie. */
+        /**
+         * Clears the session cookie; for people whose provider says so, also
+         *     says where to sign out at the provider.
+         */
         delete: operations["logout"];
         options?: never;
         head?: never;
@@ -1111,6 +1114,15 @@ export interface components {
             /** @description The API token (`SEWERS_API_TOKEN`). */
             token: string;
         };
+        /** @description Signed out. */
+        Logout: {
+            /**
+             * @description Where to send the browser to sign out at the identity provider too
+             *     (for people whose provider has `sign_out_at_provider`); it comes
+             *     back to the UI.
+             */
+            redirect?: string | null;
+        };
         /** @description `POST /runs/{run}/tasks/{task}/mark`. */
         MarkTask: {
             /**
@@ -1634,12 +1646,14 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Logged out */
-            204: {
+            /** @description Logged out; the session cookie is cleared */
+            200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["Logout"];
+                };
             };
             401: {
                 headers: {

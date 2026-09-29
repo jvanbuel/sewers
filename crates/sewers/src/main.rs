@@ -744,7 +744,16 @@ async fn with_store<S: MetadataStore>(
                         plan,
                         stop.wait(),
                     );
-                    Some(tokio::spawn(server))
+                    // An API that can't listen (or fails) stops the rest,
+                    // rather than going unnoticed until shutdown.
+                    let stop_all = stop.trigger();
+                    Some(tokio::spawn(async move {
+                        let served = server.await;
+                        if served.is_err() {
+                            stop_all();
+                        }
+                        served
+                    }))
                 }
                 None => None,
             };
@@ -1110,21 +1119,34 @@ async fn drive<S: MetadataStore>(sched: &Scheduler<S>, run_id: &str) -> anyhow::
 
 /// A shutdown signal (Ctrl-C or SIGTERM) several tasks can wait for.
 #[derive(Clone)]
-struct Stop(tokio::sync::watch::Receiver<bool>);
+struct Stop {
+    rx: tokio::sync::watch::Receiver<bool>,
+    tx: Arc<tokio::sync::watch::Sender<bool>>,
+}
 
 impl Stop {
     fn on_signal() -> Self {
         let (tx, rx) = tokio::sync::watch::channel(false);
+        let tx = Arc::new(tx);
+        let on_signal = tx.clone();
         tokio::spawn(async move {
             shutdown_signal().await;
-            let _ = tx.send(true);
+            let _ = on_signal.send(true);
         });
-        Self(rx)
+        Self { rx, tx }
+    }
+
+    /// Something that stops everything when called (a part that failed).
+    fn trigger(&self) -> impl Fn() + Send + 'static {
+        let tx = self.tx.clone();
+        move || {
+            let _ = tx.send(true);
+        }
     }
 
     /// Completes once the signal has arrived.
     fn wait(&self) -> impl Future<Output = ()> + Send + 'static {
-        let mut rx = self.0.clone();
+        let mut rx = self.rx.clone();
         async move {
             let _ = rx.wait_for(|stop| *stop).await;
         }

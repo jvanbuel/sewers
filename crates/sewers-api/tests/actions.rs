@@ -629,6 +629,17 @@ async fn describes_an_asset_and_its_partitions() {
             ("2026-09-03".to_owned(), "materialized".to_owned()),
         ]
     );
+    // Millennia of days are refused, before they're listed.
+    let started = std::time::Instant::now();
+    let (status, body) = api
+        .call(
+            Method::GET,
+            "/api/v1/assets/lake%2Forders/partitions?from=2026-09-01&to=9999-12-31",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
     // Without a range: the most recent partitions, up to the current one.
     let body = api.get("/api/v1/assets/lake%2Forders/partitions").await;
     let parts = body["partitions"].as_array().unwrap();

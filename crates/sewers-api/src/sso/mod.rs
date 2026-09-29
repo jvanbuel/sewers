@@ -520,6 +520,7 @@ impl Sso {
         let origin = crate::auth::Origin {
             revoke,
             iat: now.timestamp_micros(),
+            expires: None,
         };
         let session = state
             .auth

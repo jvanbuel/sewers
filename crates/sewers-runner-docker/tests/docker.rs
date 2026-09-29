@@ -198,6 +198,9 @@ fn prepare_checks_the_container_settings() {
         (r#"{"image":"x","pull":"sometimes"}"#, "sometimes"),
         (r#"{"image":"x","volumes":["nocolon"]}"#, "nocolon"),
         (r#"{"image":"x","memroy":"1g"}"#, "memroy"),
+        // An image `docker run` would read as a flag.
+        (r#"{"image":"--privileged"}"#, "image"),
+        (r#"{"image":"busy box"}"#, "image"),
     ] {
         let mut bad: RunConfig = serde_json::from_str(json).unwrap();
         let err = d.plugin.prepare(&mut bad, Path::new("/")).unwrap_err();

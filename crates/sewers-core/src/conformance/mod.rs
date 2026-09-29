@@ -76,6 +76,8 @@ where
     records_promotions(fresh().await).await;
     waiting_returns_at_once_when_changes_are_there(fresh().await).await;
     prunes_old_changes(fresh().await).await;
+    pruning_keeps_the_newest_change(fresh().await).await;
+    materialization_ids_are_never_reused(fresh().await).await;
     claims_each_notification_once(fresh().await).await;
     clears_tasks_of_finished_runs(fresh().await).await;
     refuses_to_clear_active_runs_or_unknown_tasks(fresh().await).await;
@@ -1447,6 +1449,105 @@ async fn prunes_old_changes(store: impl MetadataStore) {
         matches!(&left[0].kind, ChangeKind::RunCreated { run_id, .. } if run_id == "new"),
         "{left:?}"
     );
+}
+
+async fn pruning_keeps_the_newest_change(store: impl MetadataStore) {
+    store.create_run("r1", &two_task_dag("d")).await.unwrap();
+    store.create_run("r2", &two_task_dag("d")).await.unwrap();
+    let head = store.change_head().await.unwrap().expect("a head");
+    // Everything is old: all but the newest go, so the head stays where
+    // followers are.
+    let later = chrono::Utc::now() + chrono::TimeDelta::hours(1);
+    assert_eq!(store.prune_changes(later).await.unwrap(), 1);
+    assert_eq!(store.change_head().await.unwrap(), Some(head));
+    assert_eq!(store.prune_changes(later).await.unwrap(), 0);
+    // Nothing new: waiting for news waits.
+    let waited = tokio_free_timeout(store.wait_for_changes(Some(&head))).await;
+    assert!(waited.is_none(), "woke without a change");
+    // And the next change comes after it.
+    store.create_run("r3", &two_task_dag("d")).await.unwrap();
+    let news = all_changes(&store, Some(&head)).await;
+    assert_eq!(news.len(), 1, "{news:?}");
+    assert!(news[0].cursor > head);
+}
+
+/// `fut`'s output, or `None` if it takes more than 200ms (without an
+/// async runtime of its own: a thread tells it the time is up).
+async fn tokio_free_timeout<F: std::future::Future>(fut: F) -> Option<F::Output> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::task::{Poll, Waker};
+
+    type Alarm = Arc<(AtomicBool, Mutex<Option<Waker>>)>;
+    let alarm: Alarm = Arc::default();
+    let ringer = alarm.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        ringer.0.store(true, Ordering::SeqCst);
+        if let Some(w) = ringer.1.lock().unwrap().take() {
+            w.wake();
+        }
+    });
+    let mut fut = std::pin::pin!(fut);
+    std::future::poll_fn(move |cx| {
+        if let Poll::Ready(out) = fut.as_mut().poll(cx) {
+            return Poll::Ready(Some(out));
+        }
+        *alarm.1.lock().unwrap() = Some(cx.waker().clone());
+        if alarm.0.load(Ordering::SeqCst) {
+            return Poll::Ready(None);
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+async fn materialization_ids_are_never_reused(store: impl MetadataStore) {
+    let spec = |name: &str, asset: &str| {
+        Dag::from_yaml_str(
+            &format!(
+                "name: {name}\ntasks:\n  - {{ id: a, outputs: [{asset}], run: {{ type: empty }} }}\n"
+            ),
+            Path::new("/"),
+            &RunnerRegistry::new(),
+        )
+        .expect("valid DAG")
+        .spec()
+        .clone()
+    };
+    let materialize = async |run: &str, dag: &crate::DagSpec| {
+        store.register_dag(dag, "t").await.unwrap();
+        store.create_run(run, dag).await.unwrap();
+        let mut a = TaskInstance::new("a");
+        a.state = TaskState::Success;
+        a.try_number = 1;
+        let asset = dag.tasks[0].outputs[0].clone();
+        store
+            .commit_tasks(
+                run,
+                None,
+                vec![(TaskState::Pending, a)],
+                vec![crate::store::NewMaterialization {
+                    task_id: "a".into(),
+                    asset: asset.clone(),
+                }],
+            )
+            .await
+            .unwrap();
+        store.set_run_state(run, RunState::Success).await.unwrap();
+        store
+            .materializations(crate::store::MaterializationQuery::asset(&asset))
+            .await
+            .unwrap()[0]
+            .id
+    };
+    let first = materialize("g1", &spec("gone", "lake/gone")).await;
+    // The newest materialization goes with its DAG...
+    store.set_dag_archived("gone", true).await.unwrap();
+    store.purge_dag("gone").await.unwrap();
+    // ...but its id isn't handed out again: consumers remember it.
+    let next = materialize("h1", &spec("heir", "lake/heir")).await;
+    assert!(next > first, "{next} after {first}");
 }
 
 /// A finished two-task run: `a` succeeded on its second try, `b` failed.

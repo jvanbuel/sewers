@@ -1313,7 +1313,9 @@ pub(crate) async fn asset_partitions(
                 .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             let bad = |e: sewers_core::PartitionError| ApiError::bad_request(e.to_string());
             let list = match (&range.from, &range.to) {
-                (Some(from), Some(to)) => partitions.range(from, to).map_err(bad)?,
+                (Some(from), Some(to)) => {
+                    partitions.range_at_most(from, to, MAX_SPAN).map_err(bad)?
+                }
                 _ if !partitions.is_time_based() => partitions.all().unwrap_or_default(),
                 (None, to) => {
                     let last = match to {

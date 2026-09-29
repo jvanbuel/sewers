@@ -26,6 +26,12 @@ fn rule(ptype: &str, values: &[&str]) -> PolicyRule {
 }
 
 async fn api(extra: &str, secret: &str) -> (Router, FakeGithub) {
+    let (app, gh, _) = api_with_store(extra, secret).await;
+    (app, gh)
+}
+
+/// [`api`], and its store (to change it as another instance would).
+async fn api_with_store(extra: &str, secret: &str) -> (Router, FakeGithub, MemoryStore) {
     let gh = FakeGithub::start().await;
     let store = MemoryStore::new();
     for r in [
@@ -41,7 +47,7 @@ async fn api(extra: &str, secret: &str) -> (Router, FakeGithub) {
     let config = ApiConfig::new(Auth::Token("root".into()))
         .with_sso(SsoConfig::from_yaml(&yaml).unwrap())
         .unwrap();
-    (sewers_api::router(store, config), gh)
+    (sewers_api::router(store.clone(), config), gh, store)
 }
 
 async fn get(
@@ -165,4 +171,23 @@ async fn a_refused_code_is_a_failed_sign_in() {
         "{location}"
     );
     assert!(session.is_none());
+}
+
+#[tokio::test]
+async fn access_changes_made_elsewhere_apply_to_people_signed_in() {
+    let (app, gh, store) = api_with_store("", CLIENT_SECRET).await;
+    gh.sign_in_as(octocat());
+    let (_, session) = sign_in(&app).await;
+    let session = session.expect("signed in");
+    let (_, _, _, me) = get(&app, "/api/v1/me", Some(&session)).await;
+    assert_eq!(me["admin"], false);
+    // Another API instance makes them an admin: this one follows within
+    // about a second.
+    store
+        .add_policy_rule(&rule("g", &["gh:octocat", "admin"]))
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let (_, _, _, me) = get(&app, "/api/v1/me", Some(&session)).await;
+    assert_eq!(me["admin"], true, "{me}");
 }

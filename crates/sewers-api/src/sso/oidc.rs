@@ -421,7 +421,8 @@ impl Oidc {
         let mut validation = Validation::new(header.alg);
         validation.set_issuer(&[&meta.issuer]);
         validation.set_audience(&[&self.config.client_id]);
-        validation.set_required_spec_claims(&["iss", "aud", "iat"]);
+        // `exp` is required too, so a captured token can't be replayed later.
+        validation.set_required_spec_claims(&["iss", "aud", "iat", "exp"]);
         validation.leeway = 60;
         let claims = jsonwebtoken::decode::<Map<String, Value>>(token, &key, &validation)
             .map_err(|e| bad(&e))?
@@ -512,8 +513,11 @@ fn identity(config: &OidcConfig, claims: &Map<String, Value>) -> Result<Identity
         _ => return Err(format!("the provider sent no `{claim}` to name you by")),
     };
     let email = claims.get("email").and_then(Value::as_str);
-    let unverified = matches!(claims.get("email_verified"), Some(Value::Bool(false)))
-        || claims.get("email_verified").and_then(Value::as_str) == Some("false");
+    // Only what the provider says it verified (some send it as a string);
+    // silence isn't verification.
+    let verified = matches!(claims.get("email_verified"), Some(Value::Bool(true)))
+        || claims.get("email_verified").and_then(Value::as_str) == Some("true");
+    let unverified = !verified;
     if claim == "email" && unverified {
         return Err("your email address is not verified at the provider".into());
     }

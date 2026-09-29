@@ -848,7 +848,30 @@ pub fn check_pool_name(name: &str) -> Result<(), StoreError> {
     }
 }
 
-/// One line of the access policy, in Casbin's terms: `p` rules are
+/// The longest a breaker's window, cooldown or probe may be: a century
+/// ("forever", but still a time the calendar has).
+pub const MAX_BREAKER_SECS: u64 = 100 * 366 * 86_400;
+
+/// Checks a pool before it is stored: its name, and its breaker's times.
+pub fn check_pool(pool: &Pool) -> Result<(), StoreError> {
+    check_pool_name(&pool.name)?;
+    if let Some(b) = &pool.breaker {
+        for (what, secs) in [
+            ("window_secs", b.window_secs),
+            ("cooldown_secs", b.cooldown_secs),
+            ("probe_timeout_secs", b.probe_timeout_secs),
+        ] {
+            if secs > MAX_BREAKER_SECS {
+                return Err(StoreError::Invalid(format!(
+                    "pool `{}`: breaker `{what}` {secs} is longer than a century",
+                    pool.name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Sessions a person's identity provider ended (they signed out there):
 /// those named by `key` (e.g. `"<provider> sub <subject>"`) and started at
 /// or before `at` are void. Kept `until` every such session has expired
@@ -860,6 +883,7 @@ pub struct SessionRevocation {
     pub until: DateTime<Utc>,
 }
 
+/// One line of the access policy, in Casbin's terms: `p` rules are
 /// `[subject, object, action]` (e.g. `["team-a", "dag/team_a_*",
 /// "trigger"]`), `g` rules are `[user, role]`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -1311,7 +1335,9 @@ pub trait MetadataStore: Clone + Send + Sync + 'static {
         after: Option<&ChangeCursor>,
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
-    /// Deletes changes recorded before `before`; returns how many.
+    /// Deletes changes recorded before `before`, except the newest (so
+    /// [`Self::change_head`] survives, and later changes come after it);
+    /// returns how many.
     fn prune_changes(
         &self,
         before: DateTime<Utc>,

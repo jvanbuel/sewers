@@ -23,6 +23,8 @@ use crate::store::DynStore;
 const BATCH: usize = 200;
 /// Longest wait for a wake-up before re-reading anyway (wake-ups are hints).
 const POLL: Duration = Duration::from_secs(15);
+/// How often an open stream checks that its caller's session still holds.
+pub(crate) const SESSION_CHECK: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -48,6 +50,7 @@ fn parse_cursor(s: &str) -> ApiResult<ChangeCursor> {
 pub(crate) async fn events(
     State(state): State<AppState>,
     principal: axum::Extension<Principal>,
+    session: axum::Extension<crate::auth::Origin>,
     headers: HeaderMap,
     Query(params): Query<EventsParams>,
 ) -> ApiResult<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
@@ -81,12 +84,13 @@ pub(crate) async fn events(
     let feed = Feed {
         state: state.clone(),
         principal: principal.0,
+        session: session.0,
         store: state.store.clone(),
         cursor,
         pending,
     };
     let stream = futures_util::stream::unfold(feed, |mut feed| async move {
-        let event = feed.next().await;
+        let event = feed.next().await?;
         Some((Ok(event), feed))
     });
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
@@ -96,21 +100,30 @@ struct Feed {
     /// To check what the caller may read, as rules change.
     state: AppState,
     principal: Principal,
+    /// The session the stream was opened with: it ends with it.
+    session: crate::auth::Origin,
     store: Arc<dyn DynStore>,
     cursor: ChangeCursor,
     pending: VecDeque<Event>,
 }
 
 impl Feed {
-    async fn next(&mut self) -> Event {
+    async fn still_valid(&self) -> bool {
+        self.state
+            .auth
+            .still_valid(&self.principal, &self.session)
+            .await
+    }
+
+    /// The next event, or `None` once the caller's session has ended
+    /// (expired, signed out at the provider, or its user deleted).
+    async fn next(&mut self) -> Option<Event> {
         loop {
-            if matches!(self.principal, Principal::User(_))
-                && let Err(e) = self.state.auth.refresh(false).await
-            {
-                tracing::warn!("event stream cannot reload the access policy: {}", e.detail);
+            if !self.still_valid().await {
+                return None;
             }
             if let Some(event) = self.pending.pop_front() {
-                return event;
+                return Some(event);
             }
             match self.store.changes_since(Some(&self.cursor), BATCH).await {
                 Ok(changes) if !changes.is_empty() => {
@@ -142,9 +155,22 @@ impl Feed {
                     }
                 }
                 Ok(_) => {
-                    let _ =
-                        tokio::time::timeout(POLL, self.store.wait_for_changes(Some(&self.cursor)))
-                            .await;
+                    // Wait for news, looking at the session every second.
+                    let store = self.store.clone();
+                    let cursor = self.cursor;
+                    let news = store.wait_for_changes(Some(&cursor));
+                    tokio::pin!(news);
+                    let until = tokio::time::Instant::now() + POLL;
+                    while tokio::time::Instant::now() < until {
+                        tokio::select! {
+                            _ = &mut news => break,
+                            () = tokio::time::sleep(SESSION_CHECK) => {
+                                if !self.still_valid().await {
+                                    return None;
+                                }
+                            }
+                        }
+                    }
                 }
                 Err(e) => {
                     tracing::warn!("event stream cannot read the change feed: {e}");

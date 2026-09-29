@@ -54,7 +54,7 @@ pub use store::{
     Materialization, MaterializationQuery, MetadataStore, NewMaterialization, NewRun, PolicyRule,
     Pool, PoolStatus, Producer, PurgeReport, RunCommand, RunCursor, RunPage, RunQuery, RunRecord,
     RunTrigger, SessionRevocation, SlotGrant, SlotRequest, StoreError, TaskInstance, TaskProducer,
-    User, check_materializations, check_pool_name, check_user_name, dag_hash, dag_outputs,
-    lease_expiry, token_hash,
+    User, check_materializations, check_pool, check_pool_name, check_user_name, dag_hash,
+    dag_outputs, lease_expiry, token_hash,
 };
 pub use trigger::{Readiness, TriggerRule, UpstreamCounts};

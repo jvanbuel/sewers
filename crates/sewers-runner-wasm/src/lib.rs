@@ -37,7 +37,7 @@ use sewers_core::{
 use sha2::{Digest, Sha256};
 use wasmtime::{
     Cache, CacheConfig, Config, Engine, InstancePre, Linker, Module, Store, StoreLimits,
-    StoreLimitsBuilder, Trap,
+    StoreLimitsBuilder, Trap, UpdateDeadline,
 };
 use wasmtime_wasi::cli::OutputFile;
 use wasmtime_wasi::p1::{self, WasiP1Ctx};
@@ -97,8 +97,6 @@ impl From<anyhow::Error> for WasmError {
 
 /// Granularity of wall-clock timeouts for Wasm tasks.
 const EPOCH_TICK: Duration = Duration::from_millis(10);
-/// Effectively "no deadline" without risking overflow inside wasmtime.
-const NO_DEADLINE: u64 = u64::MAX / 2;
 
 struct GuestState {
     wasi: WasiP1Ctx,
@@ -114,6 +112,8 @@ pub struct WasmStats {
     pub compiled_metered: u64,
     /// Modules linked against WASI (`InstancePre` created).
     pub links: u64,
+    /// Guests executing right now.
+    pub running: u64,
 }
 
 /// A module compiled and linked for one engine, tagged with the content hash
@@ -190,6 +190,18 @@ impl Slot {
 struct Shared {
     plain: Slot,
     metered: Slot,
+    running: AtomicU64,
+}
+
+/// Tells the guest of a run to stop when the run's future is dropped
+/// (cancelled, cleared, lost lease, shutdown): the blocking thread it runs
+/// on isn't stopped by that.
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 pub struct WasmRunner {
@@ -210,6 +222,7 @@ impl WasmRunner {
         let shared = Arc::new(Shared {
             plain: Slot::new(false, dir)?,
             metered: Slot::new(true, dir)?,
+            running: AtomicU64::new(0),
         });
 
         // One background thread drives the epoch clock for every store.
@@ -242,6 +255,7 @@ impl WasmRunner {
             compiled_metered: metered,
             // Every compile is linked exactly once.
             links: plain + metered,
+            running: self.shared.running.load(Ordering::Relaxed),
         }
     }
 
@@ -249,6 +263,8 @@ impl WasmRunner {
         let shared = self.shared.clone();
         let spec = spec.clone();
         let ctx = ctx.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let _stop_on_drop = StopOnDrop(stop.clone());
         // Compilation and guest execution are CPU-bound and synchronous; keep
         // them off the async worker threads.
         let result = tokio::task::spawn_blocking(move || {
@@ -258,7 +274,10 @@ impl WasmRunner {
                 &shared.plain
             };
             let pre = slot.prepare(&spec.module)?;
-            execute(&slot.engine, &pre, &spec, &ctx)
+            shared.running.fetch_add(1, Ordering::Relaxed);
+            let outcome = execute(&slot.engine, &pre, &spec, &ctx, stop);
+            shared.running.fetch_sub(1, Ordering::Relaxed);
+            outcome
         })
         .await;
         match result {
@@ -309,6 +328,7 @@ fn execute(
     pre: &InstancePre<GuestState>,
     spec: &WasmConfig,
     ctx: &TaskContext,
+    stop: Arc<AtomicBool>,
 ) -> anyhow::Result<TaskOutcome> {
     let log = OutputFile::new(ctx.create_log_file().context("cannot open log file")?);
 
@@ -351,9 +371,16 @@ fn execute(
     if let Some(fuel) = spec.fuel {
         store.set_fuel(fuel)?;
     }
-    store.set_epoch_deadline(match ctx.timeout {
-        Some(t) => (t.as_millis() / EPOCH_TICK.as_millis()).max(1) as u64,
-        None => NO_DEADLINE,
+    // Every epoch tick, the guest stops if its time is up or its run was
+    // let go of.
+    let deadline = ctx.timeout.map(|t| std::time::Instant::now() + t);
+    store.set_epoch_deadline(1);
+    store.epoch_deadline_callback(move |_| {
+        let late = deadline.is_some_and(|d| std::time::Instant::now() >= d);
+        if late || stop.load(Ordering::Relaxed) {
+            return Err(Trap::Interrupt.into());
+        }
+        Ok(UpdateDeadline::Continue(1))
     });
 
     let instance = pre.instantiate(&mut store)?;
@@ -578,6 +605,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_dropped_run_stops_its_guest() {
+        let f = Fixture::new();
+        // No timeout: only the scheduler letting go (cancel, clear, lost
+        // lease, shutdown) can stop it.
+        let spec = f.spec("spin", SPIN);
+        let ctx = f.ctx(None);
+        let run = f.runner.run_config(&spec, &ctx);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), run)
+                .await
+                .is_err()
+        );
+        let started = std::time::Instant::now();
+        while f.runner.stats().running > 0 {
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "the guest kept running"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
     async fn memory_limit_is_enforced() {
         let f = Fixture::new();
         let mut spec = f.spec("grow", GROW);
@@ -653,7 +703,8 @@ mod tests {
             WasmStats {
                 compiled_plain: 1,
                 compiled_metered: 0,
-                links: 1
+                links: 1,
+                running: 0,
             }
         );
     }

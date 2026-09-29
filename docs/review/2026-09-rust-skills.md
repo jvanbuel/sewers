@@ -1,0 +1,70 @@
+# Review against public Rust skills (September 2026)
+
+The codebase was reviewed area by area against four public rule sets for
+coding agents:
+
+- [leonardomso/rust-skills](https://github.com/leonardomso/rust-skills)
+  (265 rules: ownership, errors, async, API design, …)
+- [actionbook/rust-skills](https://github.com/actionbook/rust-skills)
+  (error handling, concurrency, resource lifecycles, unsafe, domain skills)
+- [Microsoft's Rust guidelines](https://github.com/microsoft/rust-guidelines)
+- the Rust reference of
+  [awesome-skills/code-review-skill](https://github.com/awesome-skills/code-review-skill)
+
+Every finding was checked against the code; the ones fixed each have a
+test that failed first.
+
+## Fixed
+
+| Area | Finding | Test |
+|---|---|---|
+| Scheduler | An attempt's outcome could be applied to the next attempt of the same task (a clear racing its finish): events now carry the try number; retry timers too | `an_attempt_that_finishes_as_it_is_cleared_doesnt_end_the_next` |
+| Scheduler | A retry delay near the end of time panicked on adoption (`ended_at + TimeDelta::MAX`) | saturating add |
+| Scheduler | A store error during a tick or the adopt scan stopped `serve` without handing back leases | `a_store_blip_doesnt_stop_the_daemon` |
+| Wasm runner | A cancelled, cleared or abandoned Wasm task kept running on its blocking thread (forever without a timeout) | `a_dropped_run_stops_its_guest` |
+| Stores | Pruning the whole change feed lost the head: followers spun (all stores), and redb reused change numbers | conformance `pruning_keeps_the_newest_change` |
+| Memory store | Materialization ids were reused after a purge (asset triggers could miss new data) | conformance `materialization_ids_are_never_reused` |
+| Stores, core | Breaker times past the calendar (`window_secs: 1e13`) panicked inside a commit | conformance (`set_pool` refuses them) |
+| Core | DAG names like `../../x` or `/abs`, and task ids `.`/`..`, became paths under the logs directory | `names_ids_and_durations_stay_within_bounds` |
+| Core | Delays and timeouts past a century overflowed at run time | same |
+| Core, API | A partition range had no size limit (one request could list millions) | `ranges_have_a_limit`, the API's asset-partitions test |
+| Logs | `ObjectStoreLogs::read` overflowed reading from an offset with no limit | conformance `reads_from_any_offset_up_to_max` |
+| API | People without revocation keys (GitHub) never saw access changes made on another instance | `access_changes_made_elsewhere_apply_to_people_signed_in` |
+| API | Open event streams and followed logs outlived their session (expired, revoked, user deleted) | `open_event_streams_end_when_the_provider_signs_people_out` |
+| API (SSO) | Logout tokens without `exp` were accepted (replayable) | `only_genuine_logout_tokens_sign_anyone_out` |
+| API (SSO) | An email not marked verified (claim absent) was trusted as a username and for `allowed_domains` | `emails_must_be_verified_and_in_an_allowed_domain` |
+| Plugins | A hung `status`/`logs` call stalled every remote attempt; kubectl had no request timeout | `a_backend_call_that_hangs_doesnt_stop_the_watching`, the fake kubectl requires `--request-timeout` |
+| Plugins | A `submit` that timed out left the work running remotely | `a_submit_that_takes_too_long_is_cancelled` |
+| Plugins | `ttl_secs: 0` deleted Jobs before sewers saw them finish (the task ran again); a Docker `image` starting with `-` was read as a flag | the plugins' prepare tests |
+| Notifier | Webhook errors logged the target URL (Slack URLs hold a secret); redirects re-sent secret headers; a change-feed read error spun | `redirects_are_not_followed` |
+| CLI | `serve --listen` on a taken port kept scheduling without its API, reporting it only at shutdown | `serve_stops_if_the_api_cannot_listen` |
+
+## Open (proposed, not done)
+
+Design choices or larger changes, left for a decision:
+
+- **Asset ownership on push**: pushing a DAG needs `push` on the DAG
+  only; it can declare outputs (assets) its pusher has no rights on.
+  Requiring `materialize` on each output would close this.
+- **Session keys**: sessions are signed with a key derived from the root
+  token by one SHA-256; a random session secret (or HKDF and a minimum
+  token length) would keep a weak root token from being guessed offline
+  from a signed cookie. Recreating a deleted service account also revives
+  its old sessions (the session could name the token's hash).
+- **GitHub logins** can be renamed and re-registered: keying people on
+  GitHub's numeric id would stop a new owner of a login inheriting rules.
+- **Postgres lock order**: pool rows (with breakers), and DAG and asset
+  rows, can be locked in different orders by concurrent transactions:
+  rare deadlocks (retried by the caller as errors). Breaker times use each
+  scheduler's clock rather than the database's.
+- **Process runner**: the `/proc` sweep runs on async threads (also in
+  `Drop`), signals by PID (a reused PID could be hit), and kills without
+  a grace period (SIGTERM first would let tasks clean up).
+- **Backfills** are recorded after their runs (a crash leaves runs
+  without a record).
+- **Plugins**: logs are read without a size limit; one failing cluster in
+  a `status` call fails the whole call for every cluster; `prepare` runs
+  plugins synchronously on async threads.
+- **Performance** (fine at today's sizes): catch-all SQL predicates under
+  generic plans, no index for a backfill's runs, redb full-table scans for
+  commands and pool waiters, object-store log reads listing every chunk.

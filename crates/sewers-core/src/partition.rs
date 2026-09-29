@@ -185,7 +185,12 @@ pub enum PartitionError {
     UnknownKey { key: String, reason: String },
     #[error("time partitions need a range: give both the first and the last partition")]
     RangeNeeded,
+    #[error("more than {max} partitions: ask for fewer at a time")]
+    TooMany { max: usize },
 }
+
+/// The most partitions [`Partitions::range`] lists.
+pub const MAX_RANGE: usize = 100_000;
 
 /// A validated [`PartitionsDef`].
 #[derive(Debug, Clone)]
@@ -464,9 +469,21 @@ impl Partitions {
         }
     }
 
-    /// Partitions from `from` to `to`, both included, in order. Fails if
-    /// either isn't a partition or `to` comes before `from`.
+    /// Partitions from `from` to `to`, both included, in order: at most
+    /// [`MAX_RANGE`]. Fails if either isn't a partition or `to` comes
+    /// before `from`.
     pub fn range(&self, from: &str, to: &str) -> Result<Vec<Partition>, PartitionError> {
+        self.range_at_most(from, to, MAX_RANGE)
+    }
+
+    /// [`Self::range`], failing with [`PartitionError::TooMany`] (before
+    /// listing them) if there are more than `max`.
+    pub fn range_at_most(
+        &self,
+        from: &str,
+        to: &str,
+        max: usize,
+    ) -> Result<Vec<Partition>, PartitionError> {
         let first = self.partition(from)?;
         let last = self.partition(to)?;
         let backwards = match (&self.kind, first.window, last.window) {
@@ -483,11 +500,21 @@ impl Partitions {
                 reason: format!("comes before `{from}`"),
             });
         }
+        let unreachable = || PartitionError::UnknownKey {
+            key: to.to_owned(),
+            reason: format!("doesn't follow `{from}`"),
+        };
         let mut out = vec![first];
-        while out.last().is_some_and(|p| p.key != last.key) {
-            let next = self
-                .next(out.last().expect("not empty"))
-                .expect("`to` comes after `from`");
+        while let Some(at) = out.last().filter(|p| p.key != last.key) {
+            if out.len() >= max {
+                return Err(PartitionError::TooMany { max });
+            }
+            let next = self.next(at).ok_or_else(unreachable)?;
+            if let (Some(n), Some(l)) = (&next.window, &last.window)
+                && n.start > l.start
+            {
+                return Err(unreachable());
+            }
             out.push(next);
         }
         Ok(out)
@@ -856,6 +883,28 @@ mod tests {
             assert_eq!(second.window.unwrap().start, first.window.unwrap().end);
             assert_eq!(p.previous(&second).unwrap(), first);
         }
+    }
+
+    #[test]
+    fn ranges_have_a_limit() {
+        let p = daily("2026-01-01");
+        // Thousands of years of days: refused before they are listed.
+        let started = std::time::Instant::now();
+        assert_eq!(
+            p.range("2026-01-01", "9999-12-31"),
+            Err(PartitionError::TooMany { max: MAX_RANGE })
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(
+            p.range_at_most("2026-01-01", "2026-01-05", 3),
+            Err(PartitionError::TooMany { max: 3 })
+        );
+        assert_eq!(
+            p.range_at_most("2026-01-01", "2026-01-03", 3)
+                .unwrap()
+                .len(),
+            3
+        );
     }
 
     #[test]

@@ -281,7 +281,16 @@ impl<S: MetadataStore> Daemon<S> {
                     let driving: HashSet<&str> = owners.values().map(|(_, r)| r.as_str()).collect();
                     let mut orphans = Vec::new();
                     let mut with_queue = BTreeSet::new();
-                    for run in self.sched.store().active_runs().await? {
+                    // A store blip is no reason to stop serving (and skip
+                    // handing leases back): try again next time.
+                    let active = match self.sched.store().active_runs().await {
+                        Ok(active) => active,
+                        Err(e) => {
+                            tracing::warn!("could not look for runs to adopt, will retry: {e}");
+                            continue;
+                        }
+                    };
+                    for run in active {
                         match run.state {
                             RunState::Queued => {
                                 with_queue.insert(run.dag_name);
@@ -303,12 +312,13 @@ impl<S: MetadataStore> Daemon<S> {
                     let dag = &self.dags[i];
                     // Never schedule in the past: missed ticks are dropped.
                     next_fire[i] = dag.next_fire_after(at.max(Utc::now()));
-                    let paused = self
-                        .sched
-                        .store()
-                        .get_dag(dag.name())
-                        .await?
-                        .is_some_and(|d| d.paused);
+                    let paused = match self.sched.store().get_dag(dag.name()).await {
+                        Ok(record) => record.is_some_and(|d| d.paused),
+                        Err(e) => {
+                            tracing::warn!(dag = %dag.name(), "could not check for a pause; skipping tick: {e}");
+                            continue;
+                        }
+                    };
                     if paused {
                         tracing::info!(dag = %dag.name(), "paused; skipping tick");
                         continue;
@@ -334,7 +344,13 @@ impl<S: MetadataStore> Daemon<S> {
                         self.promote(&mut drivers, &mut owners, &mut nudgers, dag.name()).await;
                         continue;
                     }
-                    let active = self.sched.store().active_runs().await?;
+                    let active = match self.sched.store().active_runs().await {
+                        Ok(active) => active,
+                        Err(e) => {
+                            tracing::warn!(dag = %dag.name(), "could not count active runs; skipping tick: {e}");
+                            continue;
+                        }
+                    };
                     let unfinished = active.iter().filter(|r| r.dag_name == dag.name()).count();
                     if unfinished >= dag.spec().max_active_runs as usize {
                         tracing::warn!(dag = %dag.name(), unfinished, "previous runs still active; skipping tick");
@@ -348,7 +364,9 @@ impl<S: MetadataStore> Daemon<S> {
                         Err(SchedulerError::Store(StoreError::DuplicateRun(run_id))) => {
                             tracing::debug!(run = %run_id, "tick already fired by another daemon");
                         }
-                        Err(e) => return Err(e),
+                        Err(e) => {
+                            tracing::warn!(dag = %dag.name(), "could not queue a scheduled run: {e}");
+                        }
                     }
                 }
             }

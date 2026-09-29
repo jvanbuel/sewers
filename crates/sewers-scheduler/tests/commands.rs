@@ -452,3 +452,57 @@ async fn a_command_that_arrives_as_the_run_is_finished_applies_to_the_finished_r
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn an_attempt_that_finishes_as_it_is_cleared_doesnt_end_the_next() {
+    let env = Env::new();
+    let dag = env.dag(&format!(
+        "name: c\ntasks:\n{}{}",
+        task("work", &[], "sleep_ms: 1500"),
+        task("after", &["work"], ""),
+    ));
+    env.store().register_dag(dag.spec(), "s").await.unwrap();
+    let store = common::stealable::Stealable::new(env.store().clone());
+    // Renewals, which read commands, come about every second.
+    let sched = sewers_scheduler::Scheduler::new(store.clone(), env.registry.clone(), "/logs")
+        .with_lease_ttl(Duration::from_secs(3));
+    let run_id = sched.create_run(&dag).await.unwrap();
+    let driving = {
+        let (sched, run_id) = (sched.clone(), run_id.clone());
+        tokio::spawn(async move { sched.drive(&run_id).await })
+    };
+    env.wait_for_start("work").await;
+    // The first attempt finishes while the scheduler applies the clear, so
+    // its outcome waits to be handled until the second attempt is running.
+    store.slow_commands(Duration::from_millis(800));
+    env.store()
+        .push_command(
+            &run_id,
+            RunCommand::Clear {
+                tasks: vec!["work".into()],
+            },
+            "tester",
+        )
+        .await
+        .unwrap();
+    let state = tokio::time::timeout(Duration::from_secs(10), driving)
+        .await
+        .expect("finished")
+        .unwrap()
+        .unwrap();
+    assert_eq!(state, RunState::Success);
+    assert_eq!(tries(&env, "work"), [1, 2]);
+    // `after` waited for the second attempt, not the first one's outcome.
+    let journal = env.probe.journal();
+    let second_end = journal
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| **e == Entry::End("work".into()))
+        .nth(1)
+        .map(|(i, _)| i)
+        .expect("the second attempt ended");
+    assert!(
+        env.probe.position(Entry::Start("after".into())) > second_end,
+        "{journal:?}"
+    );
+}

@@ -168,6 +168,27 @@ async fn sets_lists_and_deletes_pools(store: impl MetadataStore) {
         store.set_pool(&pool("no spaces", 1)).await,
         Err(StoreError::Invalid(_))
     ));
+    // Breaker times beyond any calendar ("forever") are refused, not left
+    // to overflow when the breaker trips.
+    for too_long in [
+        |b: &mut BreakerSettings| b.window_secs = 10_000_000_000_000,
+        |b: &mut BreakerSettings| b.cooldown_secs = u64::MAX,
+        |b: &mut BreakerSettings| b.probe_timeout_secs = 400 * 365 * 86_400,
+    ] {
+        let mut settings = BreakerSettings {
+            failures: 1,
+            window_secs: 60,
+            cooldown_secs: 60,
+            probe_timeout_secs: 60,
+        };
+        too_long(&mut settings);
+        let mut p = pool("forever", 1);
+        p.breaker = Some(settings);
+        assert!(
+            matches!(store.set_pool(&p).await, Err(StoreError::Invalid(_))),
+            "{p:?}"
+        );
+    }
     assert!(store.delete_pool("api").await.unwrap());
     assert!(!store.delete_pool("api").await.unwrap());
     assert_eq!(store.pools().await.unwrap().len(), 1);

@@ -24,8 +24,16 @@ use crate::ship::Shipper;
 
 #[derive(Debug)]
 enum Event {
-    TaskFinished { pos: usize, outcome: TaskOutcome },
-    RetryDue { pos: usize },
+    /// An attempt ended. Its try number tells it from a later attempt of
+    /// the same task (after a clear) that may be running by the time the
+    /// event is handled.
+    TaskFinished {
+        pos: usize,
+        try_number: u32,
+        outcome: TaskOutcome,
+    },
+    /// The task's retry delay after try `try_number` has passed.
+    RetryDue { pos: usize, try_number: u32 },
 }
 
 /// Work done while driving a run; used to keep the loop's cost linear.
@@ -641,10 +649,17 @@ impl<S: MetadataStore> RunDriver<S> {
                         &self.run_id,
                         ti.try_number,
                     );
-                    let due = ti.ended_at.unwrap_or_else(Utc::now)
-                        + chrono::TimeDelta::from_std(delay).unwrap_or(chrono::TimeDelta::MAX);
+                    // Saturating: a delay past the end of time never comes.
+                    let due = ti
+                        .ended_at
+                        .unwrap_or_else(Utc::now)
+                        .checked_add_signed(
+                            chrono::TimeDelta::from_std(delay).unwrap_or(chrono::TimeDelta::MAX),
+                        )
+                        .unwrap_or(chrono::DateTime::<Utc>::MAX_UTC);
                     let left = (due - Utc::now()).to_std().unwrap_or(Duration::ZERO);
-                    self.retry_after(pos, left);
+                    let try_number = ti.try_number;
+                    self.retry_after(pos, try_number, left);
                 }
                 _ => {}
             }
@@ -766,19 +781,31 @@ impl<S: MetadataStore> RunDriver<S> {
 
     fn handle(&mut self, event: Event) -> Result<(), SchedulerError> {
         match event {
-            Event::TaskFinished { pos, outcome } => {
-                // A cancelled attempt may have finished just before it was
-                // aborted; the task is already failed.
-                if self.in_flight.remove(&pos).is_none() {
+            Event::TaskFinished {
+                pos,
+                try_number,
+                outcome,
+            } => {
+                // A stopped attempt (cancelled, cleared or marked) may have
+                // finished just before it was aborted: its outcome is moot,
+                // and the task may be on another attempt by now.
+                let current = self
+                    .in_flight
+                    .get(&pos)
+                    .is_some_and(|(_, ctx)| ctx.try_number == try_number);
+                if !current {
                     return Ok(());
                 }
+                self.in_flight.remove(&pos);
                 self.running -= 1;
                 self.finish_attempt(pos, outcome)
             }
-            Event::RetryDue { pos } => {
+            Event::RetryDue { pos, try_number } => {
                 self.retries_pending -= 1;
-                // Unless the task was cancelled while it waited.
-                if self.instances[pos].state != TaskState::UpForRetry {
+                // Unless the task was cancelled, cleared or marked while it
+                // waited (and maybe failed again, with a retry of its own).
+                let ti = &self.instances[pos];
+                if ti.state != TaskState::UpForRetry || ti.try_number != try_number {
                     return Ok(());
                 }
                 self.transition(pos, TaskState::Queued, |_| {})
@@ -1206,6 +1233,7 @@ impl<S: MetadataStore> RunDriver<S> {
     /// Hands tasks marked `running` by the last commit to their runners.
     fn dispatch(&mut self) {
         for (pos, ctx) in std::mem::take(&mut self.to_dispatch) {
+            let try_number = ctx.try_number;
             tracing::info!(run = %ctx.run_id, task = %ctx.task_id, try_number = ctx.try_number, "task started");
             let spec = self.dag.spec().tasks[pos].run.clone();
             // The environment's settings as they are now.
@@ -1237,7 +1265,11 @@ impl<S: MetadataStore> RunDriver<S> {
                 if let Some(shipper) = shipper {
                     shipper.finish().await;
                 }
-                let _ = tx.send(Event::TaskFinished { pos, outcome });
+                let _ = tx.send(Event::TaskFinished {
+                    pos,
+                    try_number,
+                    outcome,
+                });
             });
             self.in_flight
                 .insert(pos, (supervisor.abort_handle(), context));
@@ -1280,7 +1312,7 @@ impl<S: MetadataStore> RunDriver<S> {
                     ti.last_error = Some(reason);
                     ti.failure = Some(kind);
                 })?;
-                self.retry_after(pos, delay);
+                self.retry_after(pos, try_number, delay);
                 Ok(())
             }
             TaskOutcome::Failed(Failure { kind, reason }) => {
@@ -1296,12 +1328,12 @@ impl<S: MetadataStore> RunDriver<S> {
     }
 
     /// Requeues a task waiting to retry once `delay` has passed.
-    fn retry_after(&mut self, pos: usize, delay: Duration) {
+    fn retry_after(&mut self, pos: usize, try_number: u32, delay: Duration) {
         self.retries_pending += 1;
         let tx = self.tx.clone();
         tokio::spawn(async move {
             tokio::time::sleep(delay).await;
-            let _ = tx.send(Event::RetryDue { pos });
+            let _ = tx.send(Event::RetryDue { pos, try_number });
         });
     }
 

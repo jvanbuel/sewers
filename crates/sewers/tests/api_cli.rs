@@ -558,3 +558,46 @@ fn single_sign_on_is_set_up_from_a_file() {
     assert_eq!(body["providers"][0]["name"], "Keycloak");
     server.stop();
 }
+
+#[test]
+fn serve_stops_if_the_api_cannot_listen() {
+    let dir = tempfile::tempdir().unwrap();
+    write_dag(dir.path());
+    // The port is taken.
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    let mut child = sewers(dir.path())
+        .env("SEWERS_API_TOKEN", TOKEN)
+        .args([
+            "serve",
+            "tick.yaml",
+            "--listen",
+            &format!("127.0.0.1:{port}"),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // It says so and exits, rather than scheduling on without its API.
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() > Duration::from_secs(10) {
+            interrupt(&child);
+            let _ = child.wait();
+            panic!("still serving without its API");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(!status.success());
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(stderr.contains("cannot listen"), "{stderr}");
+}

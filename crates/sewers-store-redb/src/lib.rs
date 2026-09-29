@@ -905,7 +905,7 @@ impl MetadataStore for RedbStore {
     }
 
     async fn set_pool(&self, pool: &Pool) -> Result<(), StoreError> {
-        sewers_core::check_pool_name(&pool.name)?;
+        sewers_core::check_pool(pool)?;
         let pool = pool.clone();
         self.blocking(move |db| db.set_pool(&pool)).await
     }
@@ -1024,10 +1024,13 @@ impl Inner {
         let txn = db!(self.db.begin_write())?;
         let pruned = {
             let mut changes = db!(txn.open_table(CHANGES))?;
+            // The newest change stays: the head survives, and the next
+            // change's number follows it.
+            let newest = db!(changes.last())?.map(|(seq, _)| seq.value());
             let mut old = Vec::new();
             for entry in db!(changes.iter())? {
                 let (seq, raw) = db!(entry)?;
-                if de::<Change>(raw.value())?.at >= before {
+                if Some(seq.value()) == newest || de::<Change>(raw.value())?.at >= before {
                     break;
                 }
                 old.push(seq.value());

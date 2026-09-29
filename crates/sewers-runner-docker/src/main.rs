@@ -103,6 +103,10 @@ fn prepare(req: PrepareRequest) -> PrepareResponse {
         if c.image.trim().is_empty() {
             return Err("`image` must not be empty".into());
         }
+        // `docker run` would take it for a flag.
+        if c.image.starts_with('-') || c.image.contains(char::is_whitespace) {
+            return Err(format!("`image` `{}` is not an image name", c.image));
+        }
         if let Some(p) = &c.pull
             && !["always", "missing", "never"].contains(&p.as_str())
         {

@@ -111,8 +111,11 @@ impl<S: MetadataStore + Clone + Send + Sync + 'static> Notifier<S> {
                 .ui_url
                 .as_ref()
                 .map(|u| u.trim_end_matches('/').to_owned()),
+            // Redirects would carry the target's secret headers elsewhere:
+            // a target that moved answers 3xx, a failure.
             client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .expect("a client"),
             retry_delays: Arc::new(vec![
@@ -167,6 +170,9 @@ impl<S: MetadataStore + Clone + Send + Sync + 'static> Notifier<S> {
                             Ok(changes) => changes,
                             Err(e) => {
                                 tracing::warn!("notifications: cannot read the change feed: {e}");
+                                // The feed still has news: wait before trying
+                                // again, not at once.
+                                tokio::time::sleep(Duration::from_secs(1)).await;
                                 break;
                             }
                         };
@@ -376,7 +382,8 @@ async fn deliver(
         match req.send().await {
             Ok(res) if res.status().is_success() => return,
             Ok(res) => last = format!("answered {}", res.status()),
-            Err(e) => last = e.to_string(),
+            // The URL may hold a secret (Slack's do): not in the logs.
+            Err(e) => last = e.without_url().to_string(),
         }
         tracing::debug!(target = %target.name, attempt, "notification not delivered: {last}");
     }

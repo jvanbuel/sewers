@@ -191,8 +191,10 @@ with the realm in `crates/sewers-api/tests/fixtures/keycloak-realm.json`.
 The sign-in page says why (`?sso_error=…`), and sewers logs it: a
 mismatched or expired sign-in (start again), a refused code (check the
 client secret and the redirect URL), an email domain not in
-`allowed_domains`, an unverified email, or a missing claim (check the
-provider's mapper for `username_claim` and `groups_claim`).
+`allowed_domains`, an unverified email (with `username_claim: email`
+or `allowed_domains`, the ID token must say `email_verified: true`), or
+a missing claim (check the provider's mapper for `username_claim` and
+`groups_claim`).
 
 ## Signing out
 

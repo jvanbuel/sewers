@@ -54,6 +54,8 @@ async fn reads_from_any_offset_up_to_max(store: impl LogStore) {
     assert_eq!(text(&store, &a, 10, 100).await, "");
     assert_eq!(text(&store, &a, 99, 100).await, "");
     assert_eq!(text(&store, &a, 0, 0).await, "");
+    // No limit, from inside a write.
+    assert_eq!(text(&store, &a, 5, usize::MAX).await, "56789");
 }
 
 async fn repeating_a_write_is_harmless(store: impl LogStore) {

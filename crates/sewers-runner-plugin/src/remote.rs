@@ -40,7 +40,8 @@ pub trait Backend: Send + Sync + 'static {
     fn cancel<'a>(&'a self, attempt: &'a Attempt) -> BoxFuture<'a, Result<(), String>>;
 }
 
-/// How long `submit` and `cancel` may take.
+/// How long a call to the backend (`submit`, `status`, `logs`, `cancel`)
+/// may take by default.
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 enum Event {
@@ -68,6 +69,7 @@ type Registry = Arc<Mutex<HashMap<String, Watched>>>;
 pub struct RemoteRunner<B> {
     backend: Arc<B>,
     every: Duration,
+    call_timeout: Duration,
     watched: Registry,
     polling: AtomicBool,
 }
@@ -77,9 +79,16 @@ impl<B: Backend> RemoteRunner<B> {
         Self {
             backend: Arc::new(backend),
             every,
+            call_timeout: CALL_TIMEOUT,
             watched: Arc::default(),
             polling: AtomicBool::new(false),
         }
+    }
+
+    /// How long a call to the backend may take before it is given up on.
+    pub fn with_call_timeout(mut self, limit: Duration) -> Self {
+        self.call_timeout = limit;
+        self
     }
 
     pub fn backend(&self) -> &B {
@@ -123,7 +132,7 @@ impl<B: Backend> RemoteRunner<B> {
 
     async fn follow(&self, attempt: &Attempt, log: &mut File) -> TaskOutcome {
         let id = attempt.context.attempt_id.clone();
-        match tokio::time::timeout(CALL_TIMEOUT, self.backend.submit(attempt)).await {
+        match tokio::time::timeout(self.call_timeout, self.backend.submit(attempt)).await {
             Ok(Ok(SubmitResult::Submitted { existed: false })) => {}
             Ok(Ok(SubmitResult::Submitted { existed: true })) => {
                 note(log, format!("attached to {id}, submitted earlier"));
@@ -132,7 +141,12 @@ impl<B: Backend> RemoteRunner<B> {
                 return TaskOutcome::failed_as(kind, reason);
             }
             Ok(Err(e)) => return TaskOutcome::failed(format!("cannot submit {id}: {e}")),
-            Err(_) => return TaskOutcome::failed(format!("submitting {id} took too long")),
+            Err(_) => {
+                // It may have started all the same: stop it, so a retry
+                // doesn't run beside it.
+                self.cancel(attempt).await;
+                return TaskOutcome::failed(format!("submitting {id} took too long"));
+            }
         }
 
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -170,7 +184,7 @@ impl<B: Backend> RemoteRunner<B> {
 
     pub async fn cancel(&self, attempt: &Attempt) {
         let ctx = &attempt.context;
-        match tokio::time::timeout(CALL_TIMEOUT, self.backend.cancel(attempt)).await {
+        match tokio::time::timeout(self.call_timeout, self.backend.cancel(attempt)).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => tracing::warn!(run = %ctx.run_id, task = %ctx.task_id,
                 "cancelling the attempt failed: {e}"),
@@ -188,7 +202,8 @@ impl<B: Backend> RemoteRunner<B> {
         let backend = self.backend.clone();
         let watched = Arc::downgrade(&self.watched);
         let every = self.every;
-        tokio::spawn(poll(backend, watched, every));
+        let limit = self.call_timeout;
+        tokio::spawn(poll(backend, watched, every, limit));
     }
 }
 
@@ -227,6 +242,7 @@ async fn poll<B: Backend>(
     backend: Arc<B>,
     watched: Weak<Mutex<HashMap<String, Watched>>>,
     every: Duration,
+    limit: Duration,
 ) {
     loop {
         tokio::time::sleep(every).await;
@@ -243,9 +259,16 @@ async fn poll<B: Backend>(
         if attempts.is_empty() {
             continue;
         }
-        let statuses = match backend.status(&attempts).await {
-            Ok(s) => s,
-            Err(e) => {
+        // One stuck call (a wedged API server or daemon) mustn't stop the
+        // loop, which every attempt of the backend waits on.
+        let statuses = match tokio::time::timeout(limit, backend.status(&attempts)).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                broadcast(&watched, |_| Some(Event::Trouble(e.clone())));
+                continue;
+            }
+            Err(_) => {
+                let e = format!("checking on attempts took too long (over {limit:?})");
                 broadcast(&watched, |_| Some(Event::Trouble(e.clone())));
                 continue;
             }
@@ -278,7 +301,9 @@ async fn poll<B: Backend>(
         let logs = if requests.is_empty() {
             Ok(BTreeMap::new())
         } else {
-            backend.logs(&requests).await
+            tokio::time::timeout(limit, backend.logs(&requests))
+                .await
+                .unwrap_or_else(|_| Err(format!("reading logs took too long (over {limit:?})")))
         };
         let mut w = watched.lock().unwrap();
         for (id, entry) in w.iter_mut() {
@@ -377,6 +402,93 @@ mod tests {
         fn cancel<'a>(&'a self, _: &'a Attempt) -> BoxFuture<'a, Result<(), String>> {
             Box::pin(async { Ok(()) })
         }
+    }
+
+    /// Submits after `submit_delay`; its first `status` call never
+    /// answers; then the attempt has succeeded. Counts cancels.
+    #[derive(Default)]
+    struct Stuck {
+        submit_delay: Duration,
+        statuses: AtomicUsize,
+        cancels: AtomicUsize,
+    }
+
+    impl Backend for Stuck {
+        fn submit<'a>(&'a self, _: &'a Attempt) -> BoxFuture<'a, Result<SubmitResult, String>> {
+            Box::pin(async move {
+                tokio::time::sleep(self.submit_delay).await;
+                Ok(SubmitResult::Submitted { existed: false })
+            })
+        }
+        fn status<'a>(
+            &'a self,
+            attempts: &'a [Attempt],
+        ) -> BoxFuture<'a, Result<BTreeMap<String, AttemptStatus>, String>> {
+            Box::pin(async move {
+                if self.statuses.fetch_add(1, Ordering::SeqCst) == 0 {
+                    std::future::pending::<()>().await;
+                }
+                Ok(attempts
+                    .iter()
+                    .map(|a| (a.context.attempt_id.clone(), AttemptStatus::Succeeded))
+                    .collect())
+            })
+        }
+        fn logs<'a>(
+            &'a self,
+            _: &'a [LogRequest],
+        ) -> BoxFuture<'a, Result<BTreeMap<String, LogChunk>, String>> {
+            Box::pin(async { Ok(BTreeMap::new()) })
+        }
+        fn cancel<'a>(&'a self, _: &'a Attempt) -> BoxFuture<'a, Result<(), String>> {
+            self.cancels.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn context(dir: &std::path::Path) -> TaskContext {
+        TaskContext {
+            run_id: "r".into(),
+            task_id: "t".into(),
+            try_number: 1,
+            started_at: chrono::Utc::now(),
+            logical_time: chrono::Utc::now(),
+            timeout: None,
+            log_path: dir.join("t.log"),
+            partition: None,
+            params: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_backend_call_that_hangs_doesnt_stop_the_watching() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = RemoteRunner::new(Stuck::default(), Duration::from_millis(10))
+            .with_call_timeout(Duration::from_millis(100));
+        let ctx = context(dir.path());
+        let outcome =
+            tokio::time::timeout(Duration::from_secs(3), runner.run(&RunConfig::new(), &ctx))
+                .await
+                .expect("the poll loop got past the stuck call");
+        assert_eq!(outcome, TaskOutcome::Success);
+        let log = std::fs::read_to_string(&ctx.log_path).unwrap();
+        assert!(log.contains("took too long"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn a_submit_that_takes_too_long_is_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let slow = Stuck {
+            submit_delay: Duration::from_secs(10),
+            ..Stuck::default()
+        };
+        let runner = RemoteRunner::new(slow, Duration::from_millis(10))
+            .with_call_timeout(Duration::from_millis(100));
+        let outcome = runner.run(&RunConfig::new(), &context(dir.path())).await;
+        assert!(matches!(outcome, TaskOutcome::Failed(_)), "{outcome:?}");
+        // It may have been started remotely all the same: stopped, so a
+        // retry doesn't run beside it.
+        assert_eq!(runner.backend().cancels.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

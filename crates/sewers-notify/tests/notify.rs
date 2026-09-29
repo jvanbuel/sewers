@@ -55,11 +55,20 @@ impl Hook {
                     let h = h.clone();
                     async move {
                         h.got.lock().unwrap().push((name, headers, body.0));
-                        h.answers
+                        let status = h
+                            .answers
                             .lock()
                             .unwrap()
                             .pop_front()
-                            .unwrap_or(StatusCode::OK)
+                            .unwrap_or(StatusCode::OK);
+                        // Redirects point elsewhere on this server.
+                        let to = status.is_redirection().then_some("/elsewhere");
+                        let mut res = axum::response::IntoResponse::into_response(status);
+                        if let Some(to) = to {
+                            res.headers_mut()
+                                .insert(axum::http::header::LOCATION, to.parse().unwrap());
+                        }
+                        res
                     }
                 },
             ),
@@ -272,4 +281,23 @@ async fn an_opened_breaker_is_posted() {
     assert_eq!(got[0]["pool"], "wh");
     assert!(got[0]["reopens_at"].is_string(), "{}", got[0]);
     assert_eq!(got[0]["url"], "https://ui.local/pools");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn redirects_are_not_followed() {
+    let (hook, url) = Hook::start().await;
+    hook.answers
+        .lock()
+        .unwrap()
+        .extend([StatusCode::TEMPORARY_REDIRECT; 3]);
+    let env = Env::new();
+    env.notifier(&format!(
+        "notifications:\n  - {{ name: ops, url: \"{url}/ops\", headers: {{ X-Api-Key: secret }} }}\n"
+    ))
+    .await;
+    env.sched.trigger(&env.dag(FAILING)).await.unwrap();
+    // Each try is a failure, retried at the target: its secret header
+    // doesn't go wherever the redirect points.
+    assert_eq!(hook.wait_for("ops", 3).await.len(), 3);
+    assert!(hook.bodies("elsewhere").is_empty());
 }

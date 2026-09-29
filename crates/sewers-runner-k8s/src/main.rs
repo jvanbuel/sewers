@@ -16,7 +16,7 @@
 //!   node_selector: { pool: batch }
 //!   labels: { team: finance }
 //!   image_pull_policy: IfNotPresent
-//!   ttl_secs: 3600                  # how long a finished Job is kept
+//!   ttl_secs: 3600                  # how long a finished Job is kept (at least 60)
 //!   pull_timeout_secs: 300          # how long an image may fail to pull
 //! ```
 //!
@@ -49,6 +49,9 @@ use sewers_runner_plugin::protocol::{
 };
 
 const DEFAULT_TTL_SECS: u64 = 3600;
+/// The shortest a finished Job may be kept: several polls, so sewers sees it
+/// finish (one gone before that counts as lost, and runs again).
+const MIN_TTL_SECS: u64 = 60;
 const DEFAULT_PULL_TIMEOUT_SECS: u64 = 300;
 /// The one container's name.
 const CONTAINER: &str = "task";
@@ -115,6 +118,13 @@ fn prepare(req: PrepareRequest) -> PrepareResponse {
         let c = parse_config(&config)?;
         if c.image.trim().is_empty() {
             return Err("`image` must not be empty".into());
+        }
+        if let Some(ttl) = c.ttl_secs
+            && ttl < MIN_TTL_SECS
+        {
+            return Err(format!(
+                "`ttl_secs` must be at least {MIN_TTL_SECS}: sewers must see the Job finish before it goes"
+            ));
         }
         if let Some(p) = &c.image_pull_policy
             && !["Always", "IfNotPresent", "Never"].contains(&p.as_str())
@@ -202,7 +212,9 @@ struct Kubectl {
 
 impl Kubectl {
     fn new(c: &Config) -> Self {
-        let mut flags = Vec::new();
+        // kubectl waits for the API server forever by default: a hung one
+        // would stall every attempt's polling.
+        let mut flags = vec!["--request-timeout=30s".to_owned()];
         if let Some(ctx) = &c.context {
             flags.extend(["--context".to_owned(), ctx.clone()]);
         }

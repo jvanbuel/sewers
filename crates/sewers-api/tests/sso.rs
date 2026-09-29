@@ -324,6 +324,10 @@ async fn emails_must_be_verified_and_in_an_allowed_domain() {
     refused(&api.sign_in("/").await, "verified");
     api.idp.sign_in_as(json!({ "name": "no email" }));
     refused(&api.sign_in("/").await, "email");
+    // A provider that doesn't say whether it verified the email: not
+    // trusted with a name or a domain.
+    api.idp.sign_in_as(json!({ "email": "alice@acme.com" }));
+    refused(&api.sign_in("/").await, "verified");
 }
 
 #[tokio::test]
@@ -634,6 +638,8 @@ async fn only_genuine_logout_tokens_sign_anyone_out() {
             "another event",
         ),
         (json!({ "iat": null, "sub": "f3a1" }), "no iat"),
+        // Without an expiry, a captured token could be replayed forever.
+        (json!({ "exp": null, "sub": "f3a1" }), "no exp"),
         (json!({}), "neither sub nor sid"),
     ] {
         let token = api.idp.logout_token(claims);
@@ -661,4 +667,49 @@ async fn only_genuine_logout_tokens_sign_anyone_out() {
         StatusCode::BAD_REQUEST
     );
     assert_eq!(api.status_of(&session).await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn open_event_streams_end_when_the_provider_signs_people_out() {
+    let api = api("").await;
+    let session = api.session_of(alice_in("sid-1")).await;
+    let res = api
+        .app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/events")
+                .header(header::COOKIE, &session)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let mut body = res.into_body();
+    // The stream's greeting...
+    let hello = tokio::time::timeout(std::time::Duration::from_secs(2), body.frame())
+        .await
+        .expect("a hello")
+        .unwrap()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(hello.data_ref().unwrap()).contains("hello"),
+        "{hello:?}"
+    );
+    // ...then signed out at the provider: the stream ends, soon.
+    let token = api
+        .idp
+        .logout_token(json!({ "sub": "f3a1", "sid": "sid-1" }));
+    assert_eq!(api.backchannel_logout(&token).await.status, StatusCode::OK);
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            match body.frame().await {
+                None => break,
+                Some(Ok(_)) => continue,
+                Some(Err(e)) => panic!("{e}"),
+            }
+        }
+    })
+    .await;
+    assert!(ended.is_ok(), "the stream is still open");
 }

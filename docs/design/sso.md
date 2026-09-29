@@ -29,8 +29,8 @@ One file (`sewers serve --sso sso.yaml`, or `SEWERS_SSO`) lists them:
 
 - `type: oidc`: any OpenID Connect provider found by its `issuer`
   (discovery): Keycloak, Okta, Microsoft Entra ID, Google. The username
-  comes from `username_claim` (default `email`; an email must not be
-  marked unverified), groups from `groups_claim` (default `groups`),
+  comes from `username_claim` (default `email`; an email must be marked
+  verified, `email_verified: true`), groups from `groups_claim` (default `groups`),
   read from the ID token and else from the userinfo endpoint. Leading
   `/` (Keycloak's full group paths) are dropped. `allowed_domains`
   restricts sign-in to email domains (for Google, also the `hd` claim).
@@ -110,13 +110,15 @@ sewers only.
 
 `POST /api/v1/auth/sso/{provider}/backchannel-logout` takes a logout
 token (OpenID Connect Back-Channel Logout 1.0): a JWT checked like an ID
-token (signature against the provider's keys, issuer, audience) that has
-an `iat`, the back-channel logout event, no `nonce`, and a `sub` or a
+token (signature against the provider's keys, issuer, audience, expiry)
+that has an `iat` and an `exp`, the back-channel logout event, no `nonce`, and a `sub` or a
 `sid`. It records a revocation in the store (`revoke_sessions`): with a
 `sid`, that session; else every session of the `sub` started until now.
 Each API instance reads the revocations with the access policy (at most
 a second old; the one that got the request at once) and refuses the
-sessions they name. A revocation is kept for `session_hours`, after
+sessions they name. Open streams (the event feed, followed logs) check
+the session every second and end with it: expired, revoked, or its
+service account deleted. A revocation is kept for `session_hours`, after
 which the sessions it names have expired anyway.
 
 Front-channel logout (the provider loading a sewers page in a hidden

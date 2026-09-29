@@ -462,3 +462,24 @@ async fn archived_dags_are_not_served_until_restored() {
         .count();
     assert!(late <= 1, "fired {late} times after being archived again");
 }
+
+#[tokio::test]
+async fn a_store_blip_doesnt_stop_the_daemon() {
+    let env = Env::new();
+    let dag = env.scheduled("tick", Some(EVERY_SECOND), "");
+    let store = common::stealable::Stealable::new(env.store().clone());
+    let sched = sewers_scheduler::Scheduler::new(store.clone(), env.registry.clone(), "/logs");
+    // Once the daemon is up, a tick's look at the store fails.
+    let blip = store.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        blip.fail_next_get_dag();
+    });
+    Daemon::new(sched, vec![dag])
+        .unwrap()
+        .run(tokio::time::sleep(Duration::from_millis(3500)))
+        .await
+        .expect("kept serving");
+    // The ticks after it still fired.
+    assert!(env.runs("tick").await.len() >= 2);
+}

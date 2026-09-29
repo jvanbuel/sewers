@@ -119,6 +119,9 @@ fn prepare_checks_the_job_settings() {
             "Sometimes",
         ),
         (r#"{"image":"x","resources":{"cpu":"1"}}"#, "requests"),
+        // Gone before it is seen finished, it would count as lost, and run
+        // again.
+        (r#"{"image":"x","ttl_secs":0}"#, "ttl_secs"),
     ] {
         let mut bad: RunConfig = serde_json::from_str(json).unwrap();
         let err = c.plugin.prepare(&mut bad, c.dir.path()).unwrap_err();

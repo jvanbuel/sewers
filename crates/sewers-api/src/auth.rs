@@ -138,6 +138,9 @@ pub(crate) struct Origin {
     /// When it started, in microseconds.
     #[serde(default)]
     pub iat: i64,
+    /// When it ends (Unix seconds); `None` for a token, which doesn't.
+    #[serde(skip)]
+    pub expires: Option<i64>,
 }
 
 impl AuthState {
@@ -345,7 +348,8 @@ impl AuthState {
         let subject = String::from_utf8(URL_SAFE_NO_PAD.decode(subject).ok()?).ok()?;
         let sig = URL_SAFE_NO_PAD.decode(sig).ok()?;
         self.mac(&subject, expiry).verify_slice(&sig).ok()?;
-        if expiry.parse::<i64>().ok()? <= chrono::Utc::now().timestamp() {
+        let expires = expiry.parse::<i64>().ok()?;
+        if expires <= chrono::Utc::now().timestamp() {
             return None;
         }
         if let Some(person) = subject.strip_prefix("person:") {
@@ -356,7 +360,8 @@ impl AuthState {
                 #[serde(flatten)]
                 origin: Origin,
             }
-            let p: Person = serde_json::from_str(person).ok()?;
+            let mut p: Person = serde_json::from_str(person).ok()?;
+            p.origin.expires = Some(expires);
             let principal = Principal::Person {
                 name: p.name,
                 groups: p.groups,
@@ -368,7 +373,37 @@ impl AuthState {
             None if subject == "admin" => Principal::Admin,
             None => return None,
         };
-        Some((principal, Origin::default()))
+        let origin = Origin {
+            expires: Some(expires),
+            ..Origin::default()
+        };
+        Some((principal, origin))
+    }
+
+    /// Whether a request authenticated as `principal` (with a session
+    /// described by `origin`) would still be let in: for streams that
+    /// outlive the request that opened them.
+    pub(crate) async fn still_valid(&self, principal: &Principal, origin: &Origin) -> bool {
+        if origin
+            .expires
+            .is_some_and(|at| at <= chrono::Utc::now().timestamp())
+        {
+            return false;
+        }
+        if matches!(principal, Principal::Admin | Principal::Anonymous) {
+            return true;
+        }
+        if let Err(e) = self.refresh(false).await {
+            // Keep going on what was loaded last.
+            tracing::warn!("cannot reload the access policy: {}", e.detail);
+        }
+        if self.revoked(origin) {
+            return false;
+        }
+        match principal {
+            Principal::User(name) => self.rbac.has_user(name),
+            _ => true,
+        }
     }
 
     pub fn set_cookie(&self, value: &str, max_age: i64) -> String {
@@ -418,6 +453,7 @@ pub(crate) async fn authenticate(
     mut req: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
+    let mut session_origin = Origin::default();
     let principal = match &auth.auth {
         Auth::Disabled => Principal::Anonymous,
         Auth::Token(_) => {
@@ -443,12 +479,17 @@ pub(crate) async fn authenticate(
                         "cross-origin request refused",
                     ));
                 }
+                session_origin = origin;
                 principal
             } else {
                 return Err(ApiError::unauthorized());
             };
-            if let Principal::User(name) = &principal {
+            // What anyone but the root may do is decided by the policy as
+            // it is now (at most a second old), wherever it was changed.
+            if !matches!(principal, Principal::Admin | Principal::Anonymous) {
                 auth.refresh(false).await?;
+            }
+            if let Principal::User(name) = &principal {
                 // A deleted user's sessions end with them.
                 if !auth.rbac.has_user(name) {
                     return Err(ApiError::unauthorized());
@@ -458,6 +499,7 @@ pub(crate) async fn authenticate(
         }
     };
     req.extensions_mut().insert(principal);
+    req.extensions_mut().insert(session_origin);
     Ok(next.run(req).await)
 }
 

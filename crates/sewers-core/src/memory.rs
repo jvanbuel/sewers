@@ -46,6 +46,9 @@ struct Inner {
     last_seq: u64,
     commands: BTreeMap<u64, CommandRecord>,
     last_command: u64,
+    /// The last materialization id handed out (ids aren't reused, even
+    /// after a purge).
+    last_materialization: u64,
     backfills: BTreeMap<String, BackfillRecord>,
     materializations: Vec<Materialization>,
     /// Known assets: DAG outputs and external ones.
@@ -354,7 +357,10 @@ impl MetadataStore for MemoryStore {
         db.pools_changed(released);
         let now = Utc::now();
         for (m, try_number) in materialized.into_iter().zip(tries) {
-            let id = db.materializations.last().map_or(1, |m| m.id + 1);
+            let id = {
+                db.last_materialization += 1;
+                db.last_materialization
+            };
             db.record(ChangeKind::Materialized {
                 asset: m.asset.clone(),
                 partition: partition.clone(),
@@ -721,7 +727,15 @@ impl MetadataStore for MemoryStore {
 
     async fn prune_changes(&self, before: DateTime<Utc>) -> Result<u64, StoreError> {
         let mut db = self.lock();
-        let n = db.changes.partition_point(|c| c.at < before);
+        // In order, whatever the clock did; the newest change stays, so the
+        // head survives.
+        let keep = db.changes.len().saturating_sub(1);
+        let n = db
+            .changes
+            .iter()
+            .take(keep)
+            .take_while(|c| c.at < before)
+            .count();
         db.changes.drain(..n);
         Ok(n as u64)
     }
@@ -1022,7 +1036,10 @@ impl MetadataStore for MemoryStore {
             }
             Some(None) => {}
         }
-        let id = db.materializations.last().map_or(1, |m| m.id + 1);
+        let id = {
+            db.last_materialization += 1;
+            db.last_materialization
+        };
         let m = Materialization {
             id,
             asset: asset.to_owned(),
@@ -1042,7 +1059,7 @@ impl MetadataStore for MemoryStore {
     }
 
     async fn set_pool(&self, pool: &Pool) -> Result<(), StoreError> {
-        crate::store::check_pool_name(&pool.name)?;
+        crate::store::check_pool(pool)?;
         let mut db = self.lock();
         db.pools.insert(pool.name.clone(), pool.clone());
         if pool.breaker.is_none() {

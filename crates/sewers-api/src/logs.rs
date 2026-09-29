@@ -82,6 +82,7 @@ async fn attempt_ended(
 pub(crate) async fn attempt_log(
     State(state): State<AppState>,
     principal: axum::Extension<Principal>,
+    session: axum::Extension<crate::auth::Origin>,
     Path((run_id, task, try_number)): Path<(String, String, u32)>,
     Query(params): Query<LogParams>,
 ) -> ApiResult<Response> {
@@ -109,7 +110,8 @@ pub(crate) async fn attempt_log(
         attempt_ended(&*state.store, &run_id, &task, try_number)
             .await?
             .ok_or_else(not_found)?;
-        return Ok(follow(state.store.clone(), logs, attempt, offset).into_response());
+        let caller = (state.clone(), principal.0, session.0);
+        return Ok(follow(caller, logs, attempt, offset).into_response());
     }
 
     // State first: if the attempt had ended by now, its log was complete
@@ -147,6 +149,8 @@ fn bytes_all_read(max: usize, read: u64) -> bool {
 }
 
 struct Follow {
+    /// Who follows, with the session they opened it with: it ends with it.
+    caller: (AppState, Principal, crate::auth::Origin),
     store: Arc<dyn DynStore>,
     logs: Arc<dyn LogStore>,
     attempt: AttemptRef,
@@ -160,7 +164,8 @@ impl Follow {
     /// The next event, or `None` after `end`.
     async fn next(&mut self) -> Option<Event> {
         loop {
-            if self.done {
+            let (state, principal, session) = &self.caller;
+            if self.done || !state.auth.still_valid(principal, session).await {
                 return None;
             }
             let a = &self.attempt;
@@ -214,13 +219,14 @@ impl Follow {
 }
 
 fn follow(
-    store: Arc<dyn DynStore>,
+    caller: (AppState, Principal, crate::auth::Origin),
     logs: Arc<dyn LogStore>,
     attempt: AttemptRef,
     offset: u64,
 ) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
     let state = Follow {
-        store,
+        store: caller.0.store.clone(),
+        caller,
         logs,
         attempt,
         offset,

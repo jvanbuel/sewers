@@ -378,6 +378,10 @@ pub enum DagError {
     Program { path: PathBuf, reason: String },
     #[error("invalid DAG YAML: {0}")]
     Yaml(serde_yaml_ng::Error),
+    #[error("invalid DAG name `{0}`: use only ASCII letters, digits, `_`, `-` and `.`, not first")]
+    InvalidName(String),
+    #[error("`{field}` of {of} is longer than a century")]
+    TooLong { field: &'static str, of: String },
     #[error("DAG name must not be empty")]
     EmptyName,
     #[error("DAG `{0}` has no tasks")]
@@ -392,7 +396,7 @@ pub enum DagError {
     ZeroConcurrency,
     #[error("max_active_runs must be at least 1")]
     ZeroActiveRuns,
-    #[error("invalid task id `{0}`: use only ASCII letters, digits, `_`, `-` and `.`")]
+    #[error("invalid task id `{0}`: use only ASCII letters, digits, `_`, `-` and `.`, not first")]
     InvalidTaskId(String),
     #[error("DAG has no task `{0}`")]
     UnknownTask(String),
@@ -546,6 +550,28 @@ impl Dag {
     pub fn from_spec(spec: DagSpec) -> Result<Self, DagError> {
         if spec.name.trim().is_empty() {
             return Err(DagError::EmptyName);
+        }
+        // Names are the start of run ids, which name log directories.
+        if !is_valid_task_id(&spec.name) {
+            return Err(DagError::InvalidName(spec.name.clone()));
+        }
+        check_durations(
+            "defaults",
+            [
+                spec.defaults.retry_delay_secs,
+                spec.defaults.max_retry_delay_secs,
+                spec.defaults.timeout_secs,
+            ],
+        )?;
+        for task in &spec.tasks {
+            check_durations(
+                &format!("task `{}`", task.id),
+                [
+                    task.retry_delay_secs,
+                    task.max_retry_delay_secs,
+                    task.timeout_secs,
+                ],
+            )?;
         }
         if spec.tasks.is_empty() {
             return Err(DagError::NoTasks(spec.name.clone()));
@@ -897,11 +923,35 @@ impl Dag {
     }
 }
 
+/// Task ids and DAG names: path components (of log files), so neither
+/// `.`, `..` nor anything hidden.
 fn is_valid_task_id(id: &str) -> bool {
     !id.is_empty()
+        && !id.starts_with('.')
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+/// The longest a delay or timeout may be: a century (anything longer is
+/// "never", and would overflow the calendar when added to a date).
+pub const MAX_DURATION_SECS: u64 = 100 * 366 * 86_400;
+
+/// Checks `retry_delay`, `max_retry_delay` and `timeout` (in that order) of
+/// `of`.
+fn check_durations(of: &str, secs: [Option<u64>; 3]) -> Result<(), DagError> {
+    for (field, secs) in ["retry_delay", "max_retry_delay", "timeout"]
+        .into_iter()
+        .zip(secs)
+    {
+        if secs.is_some_and(|s| s > MAX_DURATION_SECS) {
+            return Err(DagError::TooLong {
+                field,
+                of: of.to_owned(),
+            });
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -944,6 +994,52 @@ mod tests {
 
     fn parse(yaml: &str) -> Result<Dag, DagError> {
         Dag::from_yaml_str(yaml, Path::new("/base"), &registry())
+    }
+
+    #[test]
+    fn names_ids_and_durations_stay_within_bounds() {
+        // Names end up in paths (logs) and run ids: no `..` or `/`.
+        for name in ["../../etc", "/abs", "a/b", ".hidden", "a b"] {
+            let dag = parse(&format!(
+                "name: '{name}'\ntasks:\n  - {{ id: a, run: {{ type: empty }} }}\n"
+            ));
+            assert!(
+                matches!(dag, Err(DagError::InvalidName(_))),
+                "{name}: {dag:?}"
+            );
+        }
+        assert!(
+            parse("name: etl.daily-v2_x\ntasks:\n  - { id: a, run: { type: empty } }\n").is_ok()
+        );
+        for id in ["..", ".", ".a"] {
+            let dag = parse(&format!(
+                "name: x\ntasks:\n  - {{ id: '{id}', run: {{ type: empty }} }}\n"
+            ));
+            assert!(
+                matches!(dag, Err(DagError::InvalidTaskId(_))),
+                "{id}: {dag:?}"
+            );
+        }
+        // Past any calendar: refused, not left to overflow at run time.
+        for field in ["retry_delay", "max_retry_delay", "timeout"] {
+            let dag = parse(&format!(
+                "name: x\ntasks:\n  - {{ id: a, {field}: 100000000d, run: {{ type: empty }} }}\n"
+            ));
+            assert!(
+                matches!(dag, Err(DagError::TooLong { .. })),
+                "{field}: {dag:?}"
+            );
+            let dag = parse(&format!(
+                "name: x\ndefaults: {{ {field}: 100000000d }}\ntasks:\n  - {{ id: a, run: {{ type: empty }} }}\n"
+            ));
+            assert!(
+                matches!(dag, Err(DagError::TooLong { .. })),
+                "defaults {field}: {dag:?}"
+            );
+        }
+        assert!(
+            parse("name: x\ntasks:\n  - { id: a, timeout: 3650d, run: { type: empty } }\n").is_ok()
+        );
     }
 
     const DIAMOND: &str = r#"

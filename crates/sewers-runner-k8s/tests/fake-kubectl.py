@@ -19,6 +19,10 @@ state = os.environ["FAKE_KUBE_DIR"]
 jobs = os.path.join(state, "jobs")
 os.makedirs(jobs, exist_ok=True)
 args = sys.argv[1:]
+# Every call is bounded, so a hung API server can't wedge the plugin.
+if not any(a.startswith("--request-timeout=") for a in args):
+    sys.exit("fake kubectl: called without --request-timeout")
+args = [a for a in args if not a.startswith("--request-timeout=")]
 with open(os.path.join(state, "calls.log"), "a") as f:
     f.write(" ".join(args) + "\n")
 

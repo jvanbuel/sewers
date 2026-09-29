@@ -207,7 +207,7 @@ impl LogStore for ObjectStoreLogs {
                     break;
                 }
                 let from = at - chunk.start;
-                let to = (from + left).min(chunk.len);
+                let to = from.saturating_add(left).min(chunk.len);
                 let bytes = self
                     .store
                     .get_range(&chunk.path, from..to)

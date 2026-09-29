@@ -1390,11 +1390,14 @@ impl MetadataStore for PgStore {
     }
 
     async fn prune_changes(&self, before: DateTime<Utc>) -> Result<u64, StoreError> {
-        let deleted = sqlx::query("DELETE FROM changes WHERE at < $1")
-            .bind(before)
-            .execute(&self.pool)
-            .await
-            .map_err(backend)?;
+        // The newest change stays, so the head survives.
+        let deleted = sqlx::query(
+            "DELETE FROM changes WHERE at < $1 AND seq < (SELECT max(seq) FROM changes)",
+        )
+        .bind(before)
+        .execute(&self.pool)
+        .await
+        .map_err(backend)?;
         Ok(deleted.rows_affected())
     }
 
@@ -1684,7 +1687,7 @@ impl MetadataStore for PgStore {
     }
 
     async fn set_pool(&self, pool: &Pool) -> Result<(), StoreError> {
-        sewers_core::check_pool_name(&pool.name)?;
+        sewers_core::check_pool(pool)?;
         let slots = i32::try_from(pool.slots)
             .map_err(|_| StoreError::Invalid(format!("{} slots is too many", pool.slots)))?;
         let mut tx = self.pool.begin().await.map_err(backend)?;

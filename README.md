@@ -151,7 +151,7 @@ runner that isn't compiled in is rejected when it is loaded.
 ## DAG format
 
 ```yaml
-name: etl
+name: etl                    # letters, digits, `_ - .` (not first); so are task ids
 schedule: "0 3 * * *"        # cron; 6 fields to include seconds (optional)
 timezone: Europe/Brussels    # the cron's time zone (IANA; default UTC), so 3:00 stays
                              #   local across daylight saving changes
@@ -161,7 +161,8 @@ max_active_runs: 1           # runs of this DAG executing at once (default 1)
 priority: 0                  # who gets a pool slot first (higher first; default 0)
 defaults:                    # inherited unless a task overrides them
   retries: 1
-  retry_delay: 1s              # durations: seconds (60) or with units (30s, 5m, 1h30m, 2d)
+  retry_delay: 1s              # durations: seconds (60) or with units (30s, 5m, 1h30m, 2d),
+                               #   at most a century
   retry_exponential_backoff: true   # 1 s, 2 s, 4 s… each waited for half to all of
   max_retry_delay: 5m          #   it, so tasks failing together retry spread out
   timeout: 1m

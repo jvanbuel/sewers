@@ -1,5 +1,6 @@
 //! A store that delegates to a [`MemoryStore`] but can misbehave on cue:
-//! lose leases, fail renewals, or take a command just as a run ends.
+//! lose leases, fail renewals, take a command just as a run ends, or be
+//! slow to hand over commands.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -23,6 +24,10 @@ pub struct Stealable {
     /// Pushed just before the next run finishes (see
     /// [`Stealable::push_as_the_run_ends`]).
     as_run_ends: Arc<Mutex<Option<(String, RunCommand)>>>,
+    /// How long the next read of pending commands that finds some takes.
+    slow_commands: Arc<Mutex<Option<Duration>>>,
+    /// Fail the next `get_dag`, as a store blip would.
+    fail_get_dag: Arc<AtomicBool>,
 }
 
 impl Stealable {
@@ -32,6 +37,8 @@ impl Stealable {
             stolen: Arc::new(AtomicBool::new(false)),
             renewals_fail: Arc::new(AtomicBool::new(false)),
             as_run_ends: Arc::new(Mutex::new(None)),
+            slow_commands: Arc::new(Mutex::new(None)),
+            fail_get_dag: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -48,6 +55,17 @@ impl Stealable {
     /// last look and the run's end.
     pub fn push_as_the_run_ends(&self, run_id: &str, command: RunCommand) {
         *self.as_run_ends.lock().unwrap() = Some((run_id.to_owned(), command));
+    }
+
+    /// Makes the next `get_dag` fail with a backend error.
+    pub fn fail_next_get_dag(&self) {
+        self.fail_get_dag.store(true, Ordering::SeqCst);
+    }
+
+    /// Makes the next read of pending commands that finds some take
+    /// `delay`: attempts finish while the scheduler is applying them.
+    pub fn slow_commands(&self, delay: Duration) {
+        *self.slow_commands.lock().unwrap() = Some(delay);
     }
 }
 
@@ -176,7 +194,14 @@ impl MetadataStore for Stealable {
         &self,
         run_id: &str,
     ) -> Result<Vec<sewers_core::CommandRecord>, StoreError> {
-        self.inner.pending_commands(run_id).await
+        let commands = self.inner.pending_commands(run_id).await?;
+        if !commands.is_empty() {
+            let delay = self.slow_commands.lock().unwrap().take();
+            if let Some(delay) = delay {
+                tokio::time::sleep(delay).await;
+            }
+        }
+        Ok(commands)
     }
     async fn ack_commands(
         &self,
@@ -209,6 +234,11 @@ impl MetadataStore for Stealable {
         self.inner.register_dag(dag, owner).await
     }
     async fn get_dag(&self, name: &str) -> Result<Option<DagRecord>, StoreError> {
+        if self.fail_get_dag.swap(false, Ordering::SeqCst) {
+            return Err(StoreError::backend(std::io::Error::other(
+                "connection reset (on cue)",
+            )));
+        }
         self.inner.get_dag(name).await
     }
     async fn dag_versions(

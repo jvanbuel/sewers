@@ -115,6 +115,7 @@ async fn sign_in(app: &Router) -> (String, Option<String>) {
 
 fn octocat() -> GithubUser {
     GithubUser {
+        id: 583231,
         login: "octocat".into(),
         orgs: vec!["acme".into(), "other-org".into()],
         teams: vec![
@@ -132,7 +133,9 @@ async fn organizations_and_teams_are_groups() {
     assert_eq!(location, "/");
     let session = session.expect("signed in");
     let (_, _, _, me) = get(&app, "/api/v1/me", Some(&session)).await;
-    assert_eq!(me["user"], "gh:octocat");
+    // Named by their account's id: logins can be renamed, and taken by
+    // someone else.
+    assert_eq!(me["user"], "gh:583231");
     // Every page of orgs and teams was read; only groups rules name kept.
     assert_eq!(
         me["groups"],
@@ -147,6 +150,7 @@ async fn organizations_and_teams_are_groups() {
 async fn sign_in_can_be_kept_to_members_of_some_organizations() {
     let (app, gh) = api("    allowed_orgs: [acme]\n", CLIENT_SECRET).await;
     gh.sign_in_as(GithubUser {
+        id: 1,
         login: "stranger".into(),
         orgs: vec!["elsewhere".into()],
         teams: Vec::new(),
@@ -184,10 +188,39 @@ async fn access_changes_made_elsewhere_apply_to_people_signed_in() {
     // Another API instance makes them an admin: this one follows within
     // about a second.
     store
-        .add_policy_rule(&rule("g", &["gh:octocat", "admin"]))
+        .add_policy_rule(&rule("g", &["gh:583231", "admin"]))
         .await
         .unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     let (_, _, _, me) = get(&app, "/api/v1/me", Some(&session)).await;
     assert_eq!(me["admin"], true, "{me}");
+}
+
+#[tokio::test]
+async fn a_login_taken_over_by_another_account_gets_nothing() {
+    let (app, gh, store) = api_with_store("", CLIENT_SECRET).await;
+    store
+        .add_policy_rule(&rule("g", &["gh:583231", "admin"]))
+        .await
+        .unwrap();
+    // Octocat renamed their account; someone else registered `octocat`.
+    gh.sign_in_as(GithubUser {
+        id: 999,
+        login: "octocat".into(),
+        orgs: vec![],
+        teams: vec![],
+    });
+    let (_, session) = sign_in(&app).await;
+    let (_, _, _, me) = get(&app, "/api/v1/me", Some(&session.unwrap())).await;
+    assert_eq!(me["user"], "gh:999");
+    assert_eq!(me["admin"], false);
+}
+
+#[tokio::test]
+async fn people_can_be_named_by_login_instead() {
+    let (app, gh) = api("    username: login\n", CLIENT_SECRET).await;
+    gh.sign_in_as(octocat());
+    let (_, session) = sign_in(&app).await;
+    let (_, _, _, me) = get(&app, "/api/v1/me", Some(&session.unwrap())).await;
+    assert_eq!(me["user"], "gh:octocat");
 }

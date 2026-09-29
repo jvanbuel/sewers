@@ -17,9 +17,11 @@ use sha2::{Digest, Sha256};
 pub const CLIENT_ID: &str = "gh-client";
 pub const CLIENT_SECRET: &str = "gh-secret";
 
-/// Who signs in: their login, orgs, and teams as (org, slug).
+/// Who signs in: their account's id and login, orgs, and teams as
+/// (org, slug).
 #[derive(Clone, Default)]
 pub struct GithubUser {
+    pub id: u64,
     pub login: String,
     pub orgs: Vec<String>,
     pub teams: Vec<(String, String)>,
@@ -125,7 +127,7 @@ fn caller(gh: &FakeGithub, headers: &HeaderMap) -> Option<GithubUser> {
 
 async fn user(State(gh): State<FakeGithub>, headers: HeaderMap) -> Response {
     match caller(&gh, &headers) {
-        Some(u) => Json(json!({ "login": u.login, "id": 42 })).into_response(),
+        Some(u) => Json(json!({ "login": u.login, "id": u.id })).into_response(),
         None => StatusCode::UNAUTHORIZED.into_response(),
     }
 }

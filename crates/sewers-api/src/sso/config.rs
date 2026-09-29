@@ -132,6 +132,11 @@ pub struct GithubConfig {
     /// Only members of these organizations may sign in.
     #[serde(default)]
     pub allowed_orgs: Vec<String>,
+    /// What names a person: their account's `id` (the default: it never
+    /// changes), or their `login` (readable, but a login given up can be
+    /// registered by someone else, who would get its rules).
+    #[serde(default)]
+    pub username: GithubUsername,
     /// Default `https://api.github.com`.
     #[serde(default = "default_github_api")]
     pub api_url: String,
@@ -143,6 +148,15 @@ pub struct GithubConfig {
 /// The scope letting an access token read its person's Google groups.
 pub(crate) const CLOUD_IDENTITY_SCOPE: &str =
     "https://www.googleapis.com/auth/cloud-identity.groups.readonly";
+
+/// What names a GitHub person in policy rules.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GithubUsername {
+    #[default]
+    Id,
+    Login,
+}
 
 fn default_username_claim() -> String {
     "email".into()

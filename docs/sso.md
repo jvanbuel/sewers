@@ -32,6 +32,7 @@ accounts. See `docs/design/sso.md` for how it works.
        client_id: Ov23li…
        client_secret_env: GITHUB_SECRET
        allowed_orgs: [acme]                 # optional: only members of these
+       # username: login                    # default id (see GitHub below)
    ```
 
 3. Start the API with it: `sewers serve --listen … --sso sso.yaml` (or
@@ -181,8 +182,13 @@ with the realm in `crates/sewers-api/tests/fixtures/keycloak-realm.json`.
    (`group:github/acme/platform`, by team slug). An organization with
    third-party application restrictions must approve the app, or its
    memberships stay hidden (and `allowed_orgs` refuses its members).
-3. Usernames are GitHub logins (`github:octocat`); logins can be renamed,
-   so prefer granting access to organizations and teams.
+3. People are named by their account's numeric id (`github:583231`),
+   which never changes: logins can be renamed, and a login given up can
+   be registered by someone else, who would otherwise inherit its rules.
+   Find an id at `https://api.github.com/users/<login>` (or see it in
+   `GET /api/v1/me`). `username: login` names them by login instead
+   (`github:octocat`), at that risk. Granting access to organizations
+   and teams avoids naming people at all.
 4. GitHub Enterprise Server: `web_url: https://ghe.example.com`,
    `api_url: https://ghe.example.com/api/v3`.
 

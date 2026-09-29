@@ -23,7 +23,7 @@ mod github;
 mod oidc;
 
 #[cfg(feature = "sso")]
-pub use config::{GithubConfig, OidcConfig, ProviderConfig, SsoConfig};
+pub use config::{GithubConfig, GithubUsername, OidcConfig, ProviderConfig, SsoConfig};
 
 /// The cookie holding a sign-in in progress.
 #[cfg(feature = "sso")]

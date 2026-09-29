@@ -28,6 +28,7 @@ struct TokenResponse {
 
 #[derive(Deserialize)]
 struct User {
+    id: u64,
     login: String,
 }
 
@@ -137,8 +138,12 @@ impl Github {
                 .into_iter()
                 .map(|t| format!("{}/{}", t.organization.login, t.slug)),
         );
+        let username = match self.config.username {
+            super::config::GithubUsername::Id => user.id.to_string(),
+            super::config::GithubUsername::Login => user.login,
+        };
         Ok(Identity {
-            username: user.login,
+            username,
             groups,
             id_token: None,
             sub: None,

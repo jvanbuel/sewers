@@ -35,7 +35,8 @@ One file (`sewers serve --sso sso.yaml`, or `SEWERS_SSO`) lists them:
   `/` (Keycloak's full group paths) are dropped. `allowed_domains`
   restricts sign-in to email domains (for Google, also the `hd` claim).
 - `type: github`: GitHub's OAuth apps (not OIDC). The username is the
-  login; groups are the user's organizations (`acme`) and teams
+  account's numeric id, which never changes (`username: login` for the
+  login, which can be renamed and then registered by someone else); groups are the user's organizations (`acme`) and teams
   (`acme/data-eng`), read with `read:org`. `allowed_orgs` restricts
   sign-in to members. `api_url`/`web_url` point at GitHub Enterprise
   Server.

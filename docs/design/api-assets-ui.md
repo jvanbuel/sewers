@@ -608,10 +608,10 @@ and CLI commit after them. Differences from the proposal:
 Commits `e328f7e` (scaffold, typed client, live updates) and the pages,
 embedding and end-to-end commit after it. Differences from the proposal:
 
-- **No xyflow / elkjs.** A read-only graph needs only a layout: a small
-  layered layout (`web/src/lib/graph.ts`: longest-path layers, rows ordered
-  by their upstreams' positions) drawn as SVG. Revisit if the graph needs
-  editing or panning.
+- **The graph** was first a small hand-written layered layout drawn as
+  SVG. It is now Svelte Flow (`@xyflow/svelte`) laid out by dagre, so
+  there is no graph code of our own to maintain beyond mapping tasks to
+  nodes and edges (`web/src/lib/flow.ts`).
 - **No login page per se**: any 401 shows the token form in place.
 - **Logs are followed by polling** the offset endpoint (every second) rather
   than the SSE follow mode, which keeps one code path for finished and

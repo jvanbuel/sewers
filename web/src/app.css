@@ -1,6 +1,6 @@
-/* sewers — a sewer gallery, seen from inside, drawn with restraint. Wet
-   concrete shows in the margins; what you read stands on a stone ledge
-   down the middle. Enamel blue names the
+/* sewers — a sewer gallery, drawn with restraint: one solid ground, no
+   texture; the place lives in its parts (the iron ceiling, the enamel
+   plaques, the pipes, the water line), never painted on the surface. Enamel blue names the
    gallery you are in (as the plaques do under Paris); moss green marks
    what you can act on. In light mode it is the same gallery under the
    crew's floodlights. Every text colour here is measured against the
@@ -16,11 +16,7 @@
 	--channel-h: 1.75rem;
 
 	/* Floodlit. */
-	--vault: #cdc8bd;
-	--wall: url('/textures/wall-light.svg');
-	--damp: rgb(92 100 78 / 0.18);
-	--ledge: #f5f2ea;
-	--ledge-edge: #d7d0c2;
+	--ledge: #f4f2ec;
 	--slab: #fbfaf6;
 	--surface: var(--slab);
 	--surface-2: #ebe7dd;
@@ -54,11 +50,7 @@
 @media (prefers-color-scheme: dark) {
 	:root {
 		/* Unlit. */
-		--vault: #0b0e0d;
-		--wall: url('/textures/wall-dark.svg');
-		--damp: rgb(40 56 40 / 0.35);
-		--ledge: #121716;
-		--ledge-edge: #232a28;
+		--ledge: #111615;
 		--slab: #171d1c;
 		--surface-2: #1f2725;
 		--text: #e6e2d4;
@@ -117,12 +109,7 @@ body {
 	color: var(--text);
 	font: 16px/1.55 var(--font-body);
 	-webkit-font-smoothing: antialiased;
-	/* The wall: wet concrete, darker towards the water. */
-	background:
-		linear-gradient(0deg, var(--damp), transparent 35vh),
-		var(--wall) center top / 512px 512px,
-		var(--vault);
-	background-attachment: fixed;
+	background: var(--ledge);
 }
 
 ::selection { background: color-mix(in srgb, var(--accent) 30%, transparent); color: inherit; }

@@ -173,18 +173,12 @@
 	.who :global(button.link) {
 		color: var(--iron-text);
 	}
-	/* The ledge: one stone walkway down the middle of the gallery, which
-	   everything on the page stands on; the wall shows either side. */
 	main {
 		position: relative;
 		z-index: 1;
 		max-width: 82rem;
-		min-height: calc(100vh - var(--ceiling-h));
 		margin: 0 auto;
 		padding: 2.25rem 2rem calc(var(--channel-h) + 3.5rem);
-		background: var(--ledge);
-		border-inline: 1px solid var(--ledge-edge);
-		box-shadow: 0 0 60px 10px rgb(0 0 0 / 0.35);
 	}
 	@media (max-width: 720px) {
 		header {
@@ -206,7 +200,6 @@
 		}
 		main {
 			padding: 1.5rem 1rem calc(var(--channel-h) + 3rem);
-			border-inline: 0;
 		}
 	}
 </style>

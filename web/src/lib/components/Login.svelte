@@ -40,7 +40,6 @@
 </script>
 
 <div class="ground">
-	<div class="opening" aria-hidden="true"></div>
 	<form class="login slab" onsubmit={submit}>
 		<div class="brand"><ManholeMark size={44} /><h1>sewers</h1></div>
 		{#if providers.length}
@@ -62,45 +61,13 @@
 </div>
 
 <style>
-	/* Below the street: the way in is the open manhole overhead, its
-	   daylight falling down the shaft onto where you stand. */
 	.ground {
-		position: relative;
 		min-height: 100vh;
 		display: grid;
 		place-items: center;
-		padding: 12rem 1rem 4rem;
-		overflow: hidden;
-	}
-	.opening {
-		position: absolute;
-		top: -5.5rem;
-		left: 50%;
-		width: 15rem;
-		height: 15rem;
-		margin-left: -7.5rem;
-		border-radius: 50%;
-		background: radial-gradient(circle, rgb(255 250 225 / 0.85) 0 55%, rgb(255 244 200 / 0.35) 66%, transparent 70%);
-		/* The cast-iron frame of the opening. */
-		box-shadow:
-			0 0 0 10px var(--iron),
-			0 0 0 13px var(--iron-2),
-			0 10px 30px 12px rgb(0 0 0 / 0.55);
-	}
-	.opening::after {
-		content: '';
-		position: absolute;
-		top: 60%;
-		left: 50%;
-		width: 26rem;
-		height: 80vh;
-		margin-left: -13rem;
-		background: linear-gradient(180deg, rgb(255 248 215 / 0.2), transparent 75%);
-		clip-path: polygon(34% 0, 66% 0, 100% 100%, 0 100%);
-		pointer-events: none;
+		padding: 1rem;
 	}
 	.login {
-		position: relative;
 		width: min(23rem, 100%);
 		display: grid;
 		gap: 0.6rem;

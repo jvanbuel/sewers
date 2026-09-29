@@ -13,9 +13,9 @@ use crate::state::{RunState, TaskState};
 use crate::store::{
     AssetRecord, BackfillRecord, BreakerState, Change, ChangeCursor, ChangeKind, CommandRecord,
     DagRecord, Fence, Lease, Materialization, MaterializationQuery, MetadataStore,
-    NewMaterialization, NewRun, PolicyRule, Pool, PoolStatus, Producer, RunCommand, RunPage,
-    RunQuery, RunRecord, SlotGrant, SlotRequest, StoreError, TaskInstance, TaskProducer, User,
-    lease_expiry,
+    NewMaterialization, NewRun, PolicyRule, Pool, PoolStatus, Producer, PurgeReport, RunCommand,
+    RunPage, RunQuery, RunRecord, SlotGrant, SlotRequest, StoreError, TaskInstance, TaskProducer,
+    User, lease_expiry,
 };
 
 /// Non-durable [`MetadataStore`]; clones share the same data.
@@ -816,6 +816,59 @@ impl MetadataStore for MemoryStore {
         Ok(self.lock().registry.values().cloned().collect())
     }
 
+    async fn purge_dag(&self, name: &str) -> Result<PurgeReport, StoreError> {
+        let mut db = self.lock();
+        let record = db
+            .registry
+            .get(name)
+            .ok_or_else(|| StoreError::UnknownDag(name.to_owned()))?;
+        if !record.archived {
+            return Err(StoreError::NotArchived(name.to_owned()));
+        }
+        let runs: Vec<String> = db
+            .runs
+            .values()
+            .filter(|r| r.dag_name == name)
+            .map(|r| r.run_id.clone())
+            .collect();
+        if let Some(active) = runs.iter().find(|r| db.active.contains(*r)) {
+            return Err(StoreError::RunActive(active.clone()));
+        }
+        let mut report = PurgeReport {
+            runs: runs.len(),
+            ..PurgeReport::default()
+        };
+        db.registry.remove(name);
+        report.versions = db.versions.remove(name).map_or(0, |v| v.len());
+        for run in &runs {
+            db.runs.remove(run);
+            db.tasks.remove(run);
+            db.leases.remove(run);
+            db.last_token.remove(run);
+        }
+        db.commands.retain(|_, c| !runs.contains(&c.run_id));
+        let before = db.backfills.len();
+        db.backfills.retain(|_, b| b.dag != name);
+        report.backfills = before - db.backfills.len();
+        let before = db.materializations.len();
+        db.materializations
+            .retain(|m| m.task().is_none_or(|t| t.dag != name));
+        report.materializations = before - db.materializations.len();
+        report.assets = db
+            .assets
+            .values()
+            .filter(|a| a.producer.as_deref() == Some(name))
+            .map(|a| a.key.clone())
+            .collect();
+        for key in &report.assets {
+            db.assets.remove(key);
+        }
+        db.record(ChangeKind::DagPurged {
+            dag: name.to_owned(),
+        });
+        self.publish(db);
+        Ok(report)
+    }
     async fn set_dag_archived(&self, name: &str, archived: bool) -> Result<DagRecord, StoreError> {
         let mut db = self.lock();
         let record = db

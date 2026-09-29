@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use sewers_core::{
     BackfillRecord, Change, ChangeCursor, DagRecord, DagSpec, Fence, Lease, MemoryStore,
-    MetadataStore, NewRun, RunCommand, RunPage, RunQuery, RunRecord, RunState, StoreError,
-    TaskInstance, TaskState,
+    MetadataStore, NewRun, PurgeReport, RunCommand, RunPage, RunQuery, RunRecord, RunState,
+    StoreError, TaskInstance, TaskState,
 };
 
 /// Delegates to a real store, but once `steal()` is called every lease
@@ -229,6 +229,9 @@ impl MetadataStore for Stealable {
     }
     async fn list_dags(&self) -> Result<Vec<DagRecord>, StoreError> {
         self.inner.list_dags().await
+    }
+    async fn purge_dag(&self, name: &str) -> Result<PurgeReport, StoreError> {
+        self.inner.purge_dag(name).await
     }
     async fn set_dag_archived(&self, name: &str, archived: bool) -> Result<DagRecord, StoreError> {
         self.inner.set_dag_archived(name, archived).await

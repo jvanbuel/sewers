@@ -864,6 +864,56 @@
         }
       }
     },
+    "/api/v1/dags/{dag}/purge": {
+      "post": {
+        "tags": [
+          "dags"
+        ],
+        "summary": "Delete an archived DAG and its history for good: its versions, runs,\nbackfills and the materializations its tasks wrote; the assets it\nwrote are released. Admins only. Attempt logs are left to the log\nstore.",
+        "operationId": "purge_dag",
+        "parameters": [
+          {
+            "name": "dag",
+            "in": "path",
+            "description": "DAG name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Purged"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Not archived, or a run of it is active",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/dags/{dag}/runs": {
       "get": {
         "tags": [
@@ -2802,6 +2852,25 @@
           },
           {
             "type": "object",
+            "description": "Deleted with its history (see `POST /dags/{dag}/purge`).",
+            "required": [
+              "dag",
+              "type"
+            ],
+            "properties": {
+              "dag": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "dag_purged"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
             "description": "A command for the scheduler driving the run.",
             "required": [
               "run_id",
@@ -2993,7 +3062,7 @@
             "items": {
               "type": "string"
             },
-            "description": "What the caller may do to this DAG (`read`, `trigger`, `pause`, …),\nso a UI can hide the rest."
+            "description": "What the caller may do to this DAG (`read`, `trigger`, `pause`, …,\nand `purge` for admins), so a UI can hide the rest."
           },
           "archived": {
             "type": "boolean",
@@ -3937,6 +4006,46 @@
           "type": {
             "type": "string",
             "description": "Always `about:blank`: the status says what kind of problem it is."
+          }
+        }
+      },
+      "Purged": {
+        "type": "object",
+        "description": "What purging a DAG deleted.",
+        "required": [
+          "dag",
+          "runs",
+          "versions",
+          "backfills",
+          "materializations",
+          "assets"
+        ],
+        "properties": {
+          "assets": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Assets it wrote, which another DAG may write now."
+          },
+          "backfills": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "dag": {
+            "type": "string"
+          },
+          "materializations": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "runs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "versions": {
+            "type": "integer",
+            "minimum": 0
           }
         }
       },

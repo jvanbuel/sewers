@@ -264,3 +264,14 @@ test("an archived DAG leaves the list until it is restored", async ({ page }) =>
   await confirm(page, "Restore");
   await expect(page.locator("h1 .tag", { hasText: "archived" })).toHaveCount(0);
 });
+
+test("an archived DAG can be deleted for good", async ({ page }) => {
+  await logIn(page);
+  await page.goto("/dags/slow");
+  await confirm(page, "Archive");
+  await expect(page.locator("h1 .tag", { hasText: "archived" })).toBeVisible();
+  await confirm(page, "Delete for good");
+  await expect(page).toHaveURL(/\/$/);
+  await page.goto("/dags/slow");
+  await expect(page.getByRole("alert")).toContainText("not registered");
+});

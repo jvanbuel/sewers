@@ -283,8 +283,8 @@ pub struct DagDetail {
     pub params: Vec<ParamDef>,
     /// In execution order.
     pub tasks: Vec<TaskDef>,
-    /// What the caller may do to this DAG (`read`, `trigger`, `pause`, …),
-    /// so a UI can hide the rest.
+    /// What the caller may do to this DAG (`read`, `trigger`, `pause`, …,
+    /// and `purge` for admins), so a UI can hide the rest.
     pub allowed: Vec<String>,
 }
 
@@ -664,6 +664,18 @@ pub struct NewBackfill {
     pub params: BTreeMap<String, String>,
 }
 
+/// What purging a DAG deleted.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct Purged {
+    pub dag: String,
+    pub runs: usize,
+    pub versions: usize,
+    pub backfills: usize,
+    pub materializations: usize,
+    /// Assets it wrote, which another DAG may write now.
+    pub assets: Vec<String>,
+}
+
 /// A backfill: what was asked for, what it queued and skipped, and how
 /// far its runs are.
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -904,6 +916,10 @@ pub enum ChangeData {
         dag: String,
         archived: bool,
     },
+    /// Deleted with its history (see `POST /dags/{dag}/purge`).
+    DagPurged {
+        dag: String,
+    },
     /// A command for the scheduler driving the run.
     Command {
         run_id: String,
@@ -957,6 +973,7 @@ impl ChangeData {
             K::DagRegistered { dag, dag_hash } => Self::DagRegistered { dag, dag_hash },
             K::DagPaused { dag, paused } => Self::DagPaused { dag, paused },
             K::DagArchived { dag, archived } => Self::DagArchived { dag, archived },
+            K::DagPurged { dag } => Self::DagPurged { dag },
             K::Command { run_id, dag, id } => Self::Command { run_id, dag, id },
             K::Materialized {
                 asset,
@@ -987,6 +1004,7 @@ impl ChangeData {
             | Self::DagRegistered { dag, .. }
             | Self::DagPaused { dag, .. }
             | Self::DagArchived { dag, .. }
+            | Self::DagPurged { dag }
             | Self::Command { dag, .. } => Resource::Dag(dag.clone()),
         }
     }
@@ -1000,6 +1018,7 @@ impl ChangeData {
             Self::DagRegistered { .. } => "dag_registered",
             Self::DagPaused { .. } => "dag_paused",
             Self::DagArchived { .. } => "dag_archived",
+            Self::DagPurged { .. } => "dag_purged",
             Self::Command { .. } => "command",
             Self::Materialized { .. } => "materialized",
             Self::PoolChanged { .. } => "pool_changed",

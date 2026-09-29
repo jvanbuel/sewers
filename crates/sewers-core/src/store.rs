@@ -305,6 +305,17 @@ pub fn newest_backfills<'a>(
     found
 }
 
+/// What [`MetadataStore::purge_dag`] deleted.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PurgeReport {
+    pub runs: usize,
+    pub versions: usize,
+    pub backfills: usize,
+    pub materializations: usize,
+    /// Assets it wrote, released from the registry.
+    pub assets: Vec<String>,
+}
+
 /// Why a backfill skipped a partition.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -464,6 +475,11 @@ pub enum ChangeKind {
         run_id: String,
         dag: String,
         id: u64,
+    },
+    /// An archived DAG and its history were deleted (see
+    /// [`MetadataStore::purge_dag`]).
+    DagPurged {
+        dag: String,
     },
 }
 
@@ -1032,6 +1048,8 @@ pub enum StoreError {
     DuplicateUser(String),
     #[error("backfill `{0}` already exists")]
     DuplicateBackfill(String),
+    #[error("DAG `{0}` is not archived: archive it first")]
+    NotArchived(String),
     #[error("corrupt record: {0}")]
     Corrupt(String),
     /// Backend-specific failure (I/O, connection, ...).
@@ -1348,6 +1366,17 @@ pub trait MetadataStore: Clone + Send + Sync + 'static {
         name: &str,
         archived: bool,
     ) -> impl Future<Output = Result<DagRecord, StoreError>> + Send;
+
+    /// Deletes an archived DAG and its history: its registration and
+    /// versions, its runs (with their task instances and commands), its
+    /// backfill records, the materializations its tasks wrote, and its
+    /// outputs from the asset registry (another DAG may write them then).
+    /// Records a [`ChangeKind::DagPurged`]. Fails with
+    /// [`StoreError::NotArchived`], or [`StoreError::RunActive`] while one of
+    /// its runs is queued or running. DAG snapshots stay (they are shared
+    /// by content).
+    fn purge_dag(&self, name: &str)
+    -> impl Future<Output = Result<PurgeReport, StoreError>> + Send;
 
     /// Fails with [`StoreError::UnknownDag`] if `name` was never registered.
     fn set_dag_paused(

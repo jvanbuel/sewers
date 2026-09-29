@@ -18,8 +18,8 @@ use sewers_core::{
     AssetDef, AssetRecord, BackfillRecord, Breaker, BreakerSettings, BreakerState, Change,
     ChangeCursor, ChangeKind, CommandRecord, ConsumedInput, DagRecord, DagSpec, DagVersion, Fence,
     Lease, Materialization, MaterializationQuery, MetadataStore, NewMaterialization, NewRun,
-    PartitionsDef, PolicyRule, Pool, PoolStatus, Producer, RunCommand, RunPage, RunQuery,
-    RunRecord, RunState, RunTrigger, SlotGrant, SlotRequest, StoreError, TaskInstance,
+    PartitionsDef, PolicyRule, Pool, PoolStatus, Producer, PurgeReport, RunCommand, RunPage,
+    RunQuery, RunRecord, RunState, RunTrigger, SlotGrant, SlotRequest, StoreError, TaskInstance,
     TaskProducer, TaskState, User, check_materializations, dag_outputs,
 };
 use sqlx::postgres::{PgPoolOptions, PgRow};
@@ -2199,6 +2199,82 @@ impl MetadataStore for PgStore {
         .collect()
     }
 
+    async fn purge_dag(&self, name: &str) -> Result<PurgeReport, StoreError> {
+        let mut tx = self.pool.begin().await.map_err(backend)?;
+        let archived: Option<bool> =
+            sqlx::query_scalar("SELECT archived FROM dags WHERE name = $1 FOR UPDATE")
+                .bind(name)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(backend)?;
+        match archived {
+            None => return Err(StoreError::UnknownDag(name.to_owned())),
+            Some(false) => return Err(StoreError::NotArchived(name.to_owned())),
+            Some(true) => {}
+        }
+        let active: Option<String> = sqlx::query_scalar(
+            "SELECT run_id FROM runs WHERE dag_name = $1 AND state IN ('queued', 'running')
+             ORDER BY run_id LIMIT 1",
+        )
+        .bind(name)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(backend)?;
+        if let Some(run) = active {
+            return Err(StoreError::RunActive(run));
+        }
+        let count = |r: sqlx::postgres::PgQueryResult| {
+            usize::try_from(r.rows_affected()).unwrap_or(usize::MAX)
+        };
+        // Task instances and commands go with their runs (ON DELETE CASCADE).
+        let runs = sqlx::query("DELETE FROM runs WHERE dag_name = $1")
+            .bind(name)
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
+        let versions = sqlx::query("DELETE FROM dag_versions WHERE dag_name = $1")
+            .bind(name)
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
+        let backfills = sqlx::query("DELETE FROM backfills WHERE dag_name = $1")
+            .bind(name)
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
+        let materializations = sqlx::query("DELETE FROM materializations WHERE dag_name = $1")
+            .bind(name)
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
+        let mut assets: Vec<String> =
+            sqlx::query_scalar("DELETE FROM assets WHERE dag_name = $1 RETURNING asset")
+                .bind(name)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(backend)?;
+        assets.sort();
+        sqlx::query("DELETE FROM dags WHERE name = $1")
+            .bind(name)
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
+        record(
+            &mut tx,
+            &[ChangeKind::DagPurged {
+                dag: name.to_owned(),
+            }],
+        )
+        .await?;
+        tx.commit().await.map_err(backend)?;
+        Ok(PurgeReport {
+            runs: count(runs),
+            versions: count(versions),
+            backfills: count(backfills),
+            materializations: count(materializations),
+            assets,
+        })
+    }
     async fn set_dag_archived(&self, name: &str, archived: bool) -> Result<DagRecord, StoreError> {
         let mut tx = self.pool.begin().await.map_err(backend)?;
         let dag = sqlx::query(sqlx::AssertSqlSafe(format!(

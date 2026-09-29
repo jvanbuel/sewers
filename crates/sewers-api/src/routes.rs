@@ -22,7 +22,7 @@ use crate::dto::{
     ClearTask, CommandAccepted, DagDefinition, DagDetail, DagList, DagPatch, DagSummary,
     DagVersion, DagVersionList, Graph, Grid, GridCell, GridRun, Health, Login, MarkTask,
     Materialization, MaterializationList, NewBackfill, NewMaterialization, NewRun, PartitionStatus,
-    PartitionStatusList, PushedDag, Run, RunList, RunState, TaskRun, TaskRunList,
+    PartitionStatusList, Purged, PushedDag, Run, RunList, RunState, TaskRun, TaskRunList,
 };
 use crate::error::{ApiError, ApiResult, Problem};
 use crate::store::DynStore;
@@ -53,11 +53,16 @@ impl AppState {
     /// The actions (other than admin) `principal` may perform on DAG `name`.
     pub(crate) fn allowed_on_dag(&self, principal: &Principal, name: &str) -> Vec<String> {
         let resource = Resource::Dag(name.to_owned());
-        Action::ALL
+        let mut allowed: Vec<String> = Action::ALL
             .into_iter()
             .filter(|a| *a != Action::Admin && self.auth.allows(principal, *a, &resource))
             .map(|a| a.name().to_owned())
-            .collect()
+            .collect();
+        // Deleting a DAG's history is for admins.
+        if self.auth.allows(principal, Action::Admin, &Resource::All) {
+            allowed.push("purge".to_owned());
+        }
+        allowed
     }
 
     /// The registered DAG `name` with its current definition.
@@ -845,6 +850,35 @@ pub(crate) async fn archive_dag(
     let (record, dag) = state.dag(&name).await?;
     let allowed = state.allowed_on_dag(&principal, &name);
     Ok(Json(DagDetail::new(record, &dag, allowed)))
+}
+
+/// Delete an archived DAG and its history for good: its versions, runs,
+/// backfills and the materializations its tasks wrote; the assets it
+/// wrote are released. Admins only. Attempt logs are left to the log
+/// store.
+#[utoipa::path(post, path = "/api/v1/dags/{dag}/purge", tag = "dags",
+    params(("dag" = String, Path, description = "DAG name")),
+    responses(
+        (status = OK, body = Purged),
+        (status = NOT_FOUND, body = Problem),
+        (status = CONFLICT, body = Problem, description = "Not archived, or a run of it is active"),
+    ))]
+pub(crate) async fn purge_dag(
+    State(state): State<AppState>,
+    principal: axum::Extension<Principal>,
+    Path(name): Path<String>,
+) -> ApiResult<Json<Purged>> {
+    state.authorize(&principal, Action::Admin, Resource::All)?;
+    let r = state.store.purge_dag(&name).await?;
+    tracing::info!(dag = %name, by = %principal.name(), runs = r.runs, "purged a DAG");
+    Ok(Json(Purged {
+        dag: name,
+        runs: r.runs,
+        versions: r.versions,
+        backfills: r.backfills,
+        materializations: r.materializations,
+        assets: r.assets,
+    }))
 }
 
 /// Queue a run of a DAG's current definition, for a scheduler to start.

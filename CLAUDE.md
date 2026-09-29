@@ -158,6 +158,10 @@ Tests:
   cue); the conformance suite's `keeps_clear_and_mark_commands`; the API's
   `clears_tasks_of_finished_runs` and `marks_tasks_of_finished_runs` (202
   for active runs); the UI's `TaskActions` (unit and e2e).
+- Purging archived DAGs: the conformance suite's `purges_archived_dags`,
+  the API's `purging_deletes_an_archived_dags_history`, the CLI's
+  `archive_takes_a_dag_out_of_service` (`sewers purge --yes`), and the
+  UI's `DagActions` (unit and e2e).
 - Backfill records: the conformance suite's `records_backfills` and
   `finds_the_runs_of_a_backfill`, recording in
   `crates/sewers-scheduler/tests/partitions.rs`, the API's

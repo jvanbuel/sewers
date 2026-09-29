@@ -62,7 +62,13 @@ that cost would be sewers' too.
   file is present, so nothing stops because it's absent: archive the DAG.
   Archiving takes it out of service and out of lists but keeps its
   record, runs and versions (a run's page must keep working, and pushing
-  it again brings it back); deleting that history isn't implemented.
+  it again brings it back). Purging an archived DAG (added later) deletes
+  that history in one transaction per store: versions, runs (task
+  instances and commands with them), backfill records, the
+  materializations its tasks wrote (the latest per partition is rebuilt
+  from what remains), and its outputs' asset registrations. DAG snapshots
+  stay, since identical definitions share them; attempt logs are the log
+  store's.
 - **The API needs the schedulers' runners and file layout** to check pushed
   DAGs: a standalone `sewers api` must be given the same `--plugin-dir`
   and a `--dag-root` matching the schedulers'.

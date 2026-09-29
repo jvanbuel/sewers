@@ -454,6 +454,8 @@ fn pushing_to_the_api_deploys_a_dag() {
         cmd
     });
     let addr = server.addr();
+    // Once the daemon serves (nothing yet), a push is a new version to it.
+    server.wait_for("serving dags=0");
 
     // Pushed from elsewhere (a CI job's checkout, say).
     let src = dir.path().join("src");

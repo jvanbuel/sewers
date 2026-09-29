@@ -496,6 +496,14 @@ describe("DagActions", () => {
     setPaused: vi.fn(async () => detail({ paused: true })),
     archive: vi.fn(async () => detail({ archived: true })),
     restore: vi.fn(async () => detail({ archived: false })),
+    purge: vi.fn(async () => ({
+      dag: "orders",
+      runs: 3,
+      versions: 1,
+      backfills: 0,
+      materializations: 2,
+      assets: ["lake/orders"],
+    })),
     trigger: vi.fn(async () => run("r9", "queued")),
     backfill: vi.fn(async () =>
       backfillOf({
@@ -516,6 +524,29 @@ describe("DagActions", () => {
       expect(a.setPaused).toHaveBeenCalledWith("orders", true),
     );
     expect(onChange).toHaveBeenCalled();
+  });
+
+  it("deletes an archived DAG for good, if the caller is an admin", async () => {
+    const a = actions();
+    const onPurged = vi.fn();
+    const { unmount } = render(DagActions, {
+      dag: detail({ archived: true, allowed: [...ALL, "purge"] }),
+      actions: a,
+      onPurged,
+    });
+    await confirm("Delete for good");
+    await waitFor(() => expect(a.purge).toHaveBeenCalledWith("orders"));
+    expect(onPurged).toHaveBeenCalled();
+    unmount();
+    // Not while it is in service, nor for others.
+    const { unmount: u2 } = render(DagActions, {
+      dag: detail({ allowed: [...ALL, "purge"] }),
+      actions: a,
+    });
+    expect(screen.queryByRole("button", { name: "Delete for good" })).toBeNull();
+    u2();
+    render(DagActions, { dag: detail({ archived: true }), actions: a });
+    expect(screen.queryByRole("button", { name: "Delete for good" })).toBeNull();
   });
 
   it("archives a DAG, and restores an archived one", async () => {

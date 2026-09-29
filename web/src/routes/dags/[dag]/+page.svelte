@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { formatTime } from '$lib/format';
 	import { prefs } from '$lib/prefs.svelte';
+	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { api, live } from '$lib/app.svelte';
 	import type { Backfill, DagDetail, Graph, Grid } from '$lib/api';
@@ -44,6 +45,11 @@
 			const next = applyToGrid(grid, dagName, change);
 			if (next === 'reload') api.grid(dagName).then((g) => (grid = g));
 			else grid = next;
+			if (change.type === 'dag_purged' && change.dag === dagName) {
+				dag = null;
+				error = `${dagName} was deleted, with its history.`;
+				return;
+			}
 			if (
 				change.type === 'dag_paused' ||
 				change.type === 'dag_registered' ||
@@ -86,7 +92,7 @@
 		{/if}
 		</p>
 	</header>
-	<DagActions {dag} actions={api} onChange={() => load(name)} />
+	<DagActions {dag} actions={api} onChange={() => load(name)} onPurged={() => goto('/')} />
 	<div class="tabs" role="tablist">
 		<button role="tab" aria-selected={tab === 'grid'} onclick={() => (tab = 'grid')}>Grid</button>
 		<button role="tab" aria-selected={tab === 'graph'} onclick={() => (tab = 'graph')}>Graph</button>

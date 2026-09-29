@@ -486,6 +486,13 @@ the current version changes nothing.
   lists leave it out (`?archived=true` shows it); its runs and versions
   are kept, and pushing it again (or `sewers archive --restore`) restores
   it.
+- **Deleting a DAG for good** (purging): once archived, and with no run
+  queued or running, `sewers purge etl --yes`, `POST
+  /api/v1/dags/{dag}/purge` or the UI (admins only) deletes its versions,
+  runs, backfill records and the materializations its tasks wrote, and
+  releases the assets it wrote, so another DAG can write them. External
+  materializations stay, and so do attempt logs (the log store's retention
+  applies). There is no undo.
 
 See `docs/design/push.md` for why push (and not reloading or re-reading
 files on a timer), and what it costs.
@@ -575,6 +582,7 @@ at the wrong moment may run a cleared task once more.
 | Report an external materialization | `POST /api/v1/assets/{key}/materializations` |
 | Push a DAG (a new version) | `PUT /api/v1/dags/{dag}` with the DAG as JSON (checked like a file) |
 | Archive / restore a DAG | `DELETE /api/v1/dags/{dag}` / `PATCH /api/v1/dags/{dag}` `{"archived": false}` |
+| Delete an archived DAG and its history (admins) | `POST /api/v1/dags/{dag}/purge` |
 | Make an earlier version current | `POST /api/v1/dags/{dag}/versions/{hash}/activate` |
 
 Serve it next to the scheduler, or on its own:
@@ -882,8 +890,6 @@ to `run()` for each attempt. A store implementation should pass
 
 ## Not yet implemented
 
-- Deleting a DAG's history (archiving keeps it), and assets written by an
-  archived DAG stay its own.
 - Single sign-on (OIDC): users authenticate with sewers-issued tokens.
 - Killing task processes that both leave their process group and clear
   their environment (or change user), on a timeout or cancellation, or

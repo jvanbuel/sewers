@@ -282,6 +282,14 @@ describe("api", () => {
       });
     });
 
+    it("purges archived DAGs", async () => {
+      const { api: a, calls } = api({
+        "POST /api/v1/dags/etl/purge": () => json({ dag: "etl", runs: 2 }),
+      });
+      expect((await a.purge("etl")).runs).toBe(2);
+      expect(calls[0].method).toBe("POST");
+    });
+
     it("reads and cancels backfills", async () => {
       const { api: a, calls } = api({
         "GET /api/v1/dags/orders/backfills": () =>

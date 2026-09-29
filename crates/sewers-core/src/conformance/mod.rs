@@ -59,6 +59,7 @@ where
     records_how_runs_were_created(fresh().await).await;
     records_run_params(fresh().await).await;
     records_backfills(fresh().await).await;
+    purges_archived_dags(fresh().await).await;
     finds_the_runs_of_a_backfill(fresh().await).await;
     queued_runs_are_active_but_not_started(fresh().await).await;
     starts_queued_runs_up_to_max_active_runs(fresh().await).await;
@@ -803,6 +804,122 @@ async fn records_backfills(store: impl MetadataStore) {
         store.record_backfill(&b1).await,
         Err(StoreError::DuplicateBackfill(id)) if id == "b1"
     ));
+}
+
+async fn purges_archived_dags(store: impl MetadataStore) {
+    let spec = |name: &str| {
+        Dag::from_yaml_str(
+            &format!(
+                "name: {name}\ntasks:\n  - {{ id: a, outputs: [lake/gone], run: {{ type: empty }} }}\n"
+            ),
+            Path::new("/"),
+            &RunnerRegistry::new(),
+        )
+        .expect("valid DAG")
+        .spec()
+        .clone()
+    };
+    let gone = spec("gone");
+    let kept = two_task_dag("kept");
+    store.register_dag(&gone, "t").await.unwrap();
+    store.register_dag(&kept, "t").await.unwrap();
+    // A finished run of each; `gone`'s wrote its asset.
+    store.create_run("g1", &gone).await.unwrap();
+    let mut a = TaskInstance::new("a");
+    a.state = TaskState::Success;
+    a.try_number = 1;
+    store
+        .commit_tasks(
+            "g1",
+            None,
+            vec![(TaskState::Pending, a)],
+            vec![crate::store::NewMaterialization {
+                task_id: "a".into(),
+                asset: "lake/gone".into(),
+            }],
+        )
+        .await
+        .unwrap();
+    store.set_run_state("g1", RunState::Success).await.unwrap();
+    store.create_run("k1", &kept).await.unwrap();
+    store.set_run_state("k1", RunState::Success).await.unwrap();
+    store
+        .record_backfill(&backfill_record("bg", "gone", "2026-09-24T10:00:00Z"))
+        .await
+        .unwrap();
+    store
+        .record_backfill(&backfill_record("bk", "kept", "2026-09-24T10:00:00Z"))
+        .await
+        .unwrap();
+
+    // Only archived DAGs, and only once nothing of theirs runs.
+    assert!(matches!(
+        store.purge_dag("gone").await,
+        Err(StoreError::NotArchived(d)) if d == "gone"
+    ));
+    store.set_dag_archived("gone", true).await.unwrap();
+    store.create_run("g2", &gone).await.unwrap();
+    assert!(matches!(
+        store.purge_dag("gone").await,
+        Err(StoreError::RunActive(r)) if r == "g2"
+    ));
+    store.set_run_state("g2", RunState::Failed).await.unwrap();
+    assert!(matches!(
+        store.purge_dag("nope").await,
+        Err(StoreError::UnknownDag(d)) if d == "nope"
+    ));
+
+    let head = store.change_head().await.unwrap();
+    let report = store.purge_dag("gone").await.unwrap();
+    assert_eq!(
+        report,
+        crate::store::PurgeReport {
+            runs: 2,
+            versions: 1,
+            backfills: 1,
+            materializations: 1,
+            assets: vec!["lake/gone".into()],
+        }
+    );
+    assert_eq!(store.get_dag("gone").await.unwrap(), None);
+    assert!(store.dag_versions("gone", 10).await.unwrap().is_empty());
+    assert_eq!(store.get_run("g1").await.unwrap(), None);
+    assert_eq!(store.get_run("g2").await.unwrap(), None);
+    assert_eq!(ids(store.list_runs().await.unwrap()), ["k1"]);
+    assert!(
+        store
+            .task_instances_for(&["g1".into()])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(store.get_backfill("bg").await.unwrap(), None);
+    assert!(store.get_backfill("bk").await.unwrap().is_some());
+    assert!(
+        store
+            .materializations(crate::store::MaterializationQuery::asset("lake/gone"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .assets(&["lake/gone".into()])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        kinds(&all_changes(&store, head.as_ref()).await)
+            .contains(&ChangeKind::DagPurged { dag: "gone".into() })
+    );
+    // Its asset is free for another DAG to write, and the name to reuse.
+    store.register_dag(&spec("heir"), "t").await.unwrap();
+    store
+        .register_dag(&two_task_dag("gone"), "t")
+        .await
+        .unwrap();
+    assert_eq!(store.dag_versions("gone", 10).await.unwrap().len(), 1);
 }
 
 async fn finds_the_runs_of_a_backfill(store: impl MetadataStore) {

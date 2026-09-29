@@ -18,6 +18,7 @@ const KIND_SET: Record<ChangeEvent['type'], true> = {
 	dag_registered: true,
 	dag_paused: true,
 	dag_archived: true,
+	dag_purged: true,
 	command: true,
 	materialized: true,
 	pool_changed: true

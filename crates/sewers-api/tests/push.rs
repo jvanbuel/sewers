@@ -368,6 +368,70 @@ async fn an_api_without_runners_cannot_check_pushed_dags() {
 }
 
 #[tokio::test]
+async fn purging_deletes_an_archived_dags_history() {
+    let api = Api::new().await;
+    api.push(ROOT, "etl", one_task()).await;
+    let spec = api.store.get_dag("etl").await.unwrap().unwrap();
+    let spec = api
+        .store
+        .dag_snapshot(&spec.dag_hash)
+        .await
+        .unwrap()
+        .unwrap();
+    api.store.create_run("r1", &spec).await.unwrap();
+    api.store
+        .set_run_state("r1", sewers_core::RunState::Success)
+        .await
+        .unwrap();
+
+    // Only archived DAGs, and only by admins, which a DAG's page can tell.
+    let allowed = |body: &Value| {
+        body["allowed"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("purge"))
+    };
+    let (_, body) = api.call(ROOT, Method::GET, "/api/v1/dags/etl", None).await;
+    assert!(allowed(&body), "{body}");
+    let (_, body) = api
+        .call("alice", Method::GET, "/api/v1/dags/etl", None)
+        .await;
+    assert!(!allowed(&body), "{body}");
+    let (status, body) = api
+        .call(ROOT, Method::POST, "/api/v1/dags/etl/purge", None)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["detail"].as_str().unwrap().contains("archive"),
+        "{body}"
+    );
+    api.call(ROOT, Method::DELETE, "/api/v1/dags/etl", None)
+        .await;
+    let (status, _) = api
+        .call("alice", Method::POST, "/api/v1/dags/etl/purge", None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, body) = api
+        .call(ROOT, Method::POST, "/api/v1/dags/etl/purge", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({ "dag": "etl", "runs": 1, "versions": 1, "backfills": 0,
+                "materializations": 0, "assets": [] })
+    );
+    let (status, _) = api.call(ROOT, Method::GET, "/api/v1/dags/etl", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = api.call(ROOT, Method::GET, "/api/v1/runs/r1", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = api
+        .call(ROOT, Method::POST, "/api/v1/dags/etl/purge", None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn archiving_takes_a_dag_out_of_service_until_restored() {
     let api = Api::new().await;
     api.push(ROOT, "etl", one_task()).await;

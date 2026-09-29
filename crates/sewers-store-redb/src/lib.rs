@@ -18,8 +18,8 @@ use sewers_core::{
     AssetDef, AssetRecord, BackfillRecord, Breaker, BreakerSettings, BreakerState, Change,
     ChangeCursor, ChangeKind, ChangeSignal, CommandRecord, DagRecord, DagSpec, DagVersion, Fence,
     Lease, Materialization, MaterializationQuery, MetadataStore, NewMaterialization, NewRun,
-    PolicyRule, Pool, PoolStatus, Producer, RunCommand, RunPage, RunQuery, RunRecord, RunState,
-    SlotGrant, SlotRequest, StoreError, TaskInstance, TaskProducer, TaskState, User,
+    PolicyRule, Pool, PoolStatus, Producer, PurgeReport, RunCommand, RunPage, RunQuery, RunRecord,
+    RunState, SlotGrant, SlotRequest, StoreError, TaskInstance, TaskProducer, TaskState, User,
     check_materializations, dag_outputs, lease_expiry,
 };
 
@@ -787,6 +787,10 @@ impl MetadataStore for RedbStore {
         self.blocking(Inner::list_dags).await
     }
 
+    async fn purge_dag(&self, name: &str) -> Result<PurgeReport, StoreError> {
+        let name = name.to_owned();
+        self.blocking(move |db| db.purge_dag(&name)).await
+    }
     async fn set_dag_archived(&self, name: &str, archived: bool) -> Result<DagRecord, StoreError> {
         let name = name.to_owned();
         self.blocking(move |db| db.set_dag_archived(&name, archived))
@@ -2146,6 +2150,184 @@ impl Inner {
             out.push(de(raw.value())?);
         }
         Ok(out)
+    }
+
+    fn purge_dag(&self, name: &str) -> Result<PurgeReport, StoreError> {
+        let txn = db!(self.db.begin_write())?;
+        let report = {
+            let mut registry = db!(txn.open_table(REGISTRY))?;
+            let record: DagRecord = match db!(registry.get(name))? {
+                Some(raw) => de(raw.value())?,
+                None => return Err(StoreError::UnknownDag(name.to_owned())),
+            };
+            if !record.archived {
+                return Err(StoreError::NotArchived(name.to_owned()));
+            }
+
+            // Its runs, refusing while one is queued or running.
+            let mut runs: Vec<(i64, String)> = Vec::new();
+            {
+                let index = db!(txn.open_table(RUNS_BY_DAG))?;
+                for entry in db!(index.range((name, i64::MIN, "")..))? {
+                    let (key, _) = db!(entry)?;
+                    let (dag, at, run) = key.value();
+                    if dag != name {
+                        break;
+                    }
+                    runs.push((at, run.to_owned()));
+                }
+            }
+            {
+                let active = db!(txn.open_table(ACTIVE))?;
+                for (_, run) in &runs {
+                    if db!(active.get(run.as_str()))?.is_some() {
+                        return Err(StoreError::RunActive(run.clone()));
+                    }
+                }
+            }
+            let mut report = PurgeReport {
+                runs: runs.len(),
+                ..PurgeReport::default()
+            };
+            db!(registry.remove(name))?;
+            drop(registry);
+
+            let mut versions = db!(txn.open_table(DAG_VERSIONS))?;
+            let keys: Vec<i64> = db!(versions.range((name, i64::MIN)..=(name, i64::MAX)))?
+                .map(|e| db!(e).map(|(k, _)| k.value().1))
+                .collect::<Result<_, _>>()?;
+            for at in &keys {
+                db!(versions.remove((name, *at)))?;
+            }
+            report.versions = keys.len();
+            drop(versions);
+
+            {
+                let mut all_runs = db!(txn.open_table(RUNS))?;
+                let mut by_time = db!(txn.open_table(RUNS_BY_TIME))?;
+                let mut by_dag = db!(txn.open_table(RUNS_BY_DAG))?;
+                let mut tasks = db!(txn.open_table(TASKS))?;
+                let mut leases = db!(txn.open_table(LEASES))?;
+                for (at, run) in &runs {
+                    db!(all_runs.remove(run.as_str()))?;
+                    db!(by_time.remove((*at, run.as_str())))?;
+                    db!(by_dag.remove((name, *at, run.as_str())))?;
+                    db!(leases.remove(run.as_str()))?;
+                    let mut ids: Vec<String> = Vec::new();
+                    for entry in db!(tasks.range((run.as_str(), "")..))? {
+                        let (key, _) = db!(entry)?;
+                        let (r, task) = key.value();
+                        if r != run.as_str() {
+                            break;
+                        }
+                        ids.push(task.to_owned());
+                    }
+                    for task in &ids {
+                        db!(tasks.remove((run.as_str(), task.as_str())))?;
+                    }
+                }
+                let mut commands = db!(txn.open_table(COMMANDS))?;
+                let mut theirs = Vec::new();
+                for entry in db!(commands.iter())? {
+                    let (id, raw) = db!(entry)?;
+                    let c: CommandRecord = de(raw.value())?;
+                    if runs.iter().any(|(_, r)| *r == c.run_id) {
+                        theirs.push(id.value());
+                    }
+                }
+                for id in theirs {
+                    db!(commands.remove(id))?;
+                }
+            }
+
+            {
+                let mut backfills = db!(txn.open_table(BACKFILLS))?;
+                let mut theirs = Vec::new();
+                for entry in db!(backfills.iter())? {
+                    let (id, raw) = db!(entry)?;
+                    let b: BackfillRecord = de(raw.value())?;
+                    if b.dag == name {
+                        theirs.push(id.value().to_owned());
+                    }
+                }
+                for id in &theirs {
+                    db!(backfills.remove(id.as_str()))?;
+                }
+                report.backfills = theirs.len();
+            }
+
+            // The materializations its tasks wrote, and the latest of each
+            // partition of the assets they were of, rebuilt from the rest.
+            {
+                let mut all = db!(txn.open_table(MATERIALIZATIONS))?;
+                let mut by_asset = db!(txn.open_table(MATERIALIZATIONS_BY_ASSET))?;
+                let mut latest = db!(txn.open_table(LATEST_MATERIALIZATION))?;
+                let mut theirs: Vec<Materialization> = Vec::new();
+                for entry in db!(all.iter())? {
+                    let m: Materialization = de(db!(entry)?.1.value())?;
+                    if m.task().is_some_and(|t| t.dag == name) {
+                        theirs.push(m);
+                    }
+                }
+                let mut touched = BTreeSet::new();
+                for m in &theirs {
+                    db!(all.remove(m.id))?;
+                    db!(by_asset.remove((m.asset.as_str(), m.id)))?;
+                    touched.insert(m.asset.clone());
+                }
+                for asset in &touched {
+                    let mut stale: Vec<String> = Vec::new();
+                    for entry in db!(latest.range((asset.as_str(), "")..))? {
+                        let (key, _) = db!(entry)?;
+                        let (a, p) = key.value();
+                        if a != asset.as_str() {
+                            break;
+                        }
+                        stale.push(p.to_owned());
+                    }
+                    for p in &stale {
+                        db!(latest.remove((asset.as_str(), p.as_str())))?;
+                    }
+                    let ids: Vec<u64> =
+                        db!(by_asset.range((asset.as_str(), 0)..=(asset.as_str(), u64::MAX)))?
+                            .map(|e| db!(e).map(|(k, _)| k.value().1))
+                            .collect::<Result<_, _>>()?;
+                    for id in ids {
+                        let Some(raw) = db!(all.get(id))? else {
+                            continue;
+                        };
+                        let m: Materialization = de(raw.value())?;
+                        drop(raw);
+                        if let Some(p) = &m.partition {
+                            db!(latest.insert((asset.as_str(), p.as_str()), id))?;
+                        }
+                    }
+                }
+                report.materializations = theirs.len();
+            }
+
+            {
+                let mut assets = db!(txn.open_table(ASSETS))?;
+                let mut theirs = Vec::new();
+                for entry in db!(assets.iter())? {
+                    let (key, raw) = db!(entry)?;
+                    let a: AssetRecord = de(raw.value())?;
+                    if a.producer.as_deref() == Some(name) {
+                        theirs.push(key.value().to_owned());
+                    }
+                }
+                for key in &theirs {
+                    db!(assets.remove(key.as_str()))?;
+                }
+                report.assets = theirs;
+            }
+            report
+        };
+        let change = ChangeKind::DagPurged {
+            dag: name.to_owned(),
+        };
+        self.commit_recording(txn, vec![change])?;
+        Ok(report)
     }
 
     fn set_dag_archived(&self, name: &str, archived: bool) -> Result<DagRecord, StoreError> {

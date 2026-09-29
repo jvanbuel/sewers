@@ -1360,4 +1360,22 @@ fn archive_takes_a_dag_out_of_service() {
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("nope"), "{err}");
+
+    // Purging deletes its history for good: only with --yes, and only once
+    // it is archived.
+    ok(dir.path(), &["run", "etl.yaml"]);
+    for (args, says) in [
+        (&["purge", "etl"][..], "--yes"),
+        (&["purge", "etl", "--yes"], "archive"),
+    ] {
+        let out = sewers(dir.path()).args(args).output().unwrap();
+        assert!(!out.status.success(), "{args:?} succeeded");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(says), "{args:?}: {err}");
+    }
+    ok(dir.path(), &["archive", "etl"]);
+    let out = ok(dir.path(), &["purge", "etl", "--yes"]);
+    assert!(out.contains("etl: purged 1 run, 1 version"), "{out}");
+    let status = ok(dir.path(), &["status"]);
+    assert!(!status.contains("etl__"), "{status}");
 }

@@ -136,6 +136,15 @@ enum Command {
         #[arg(long)]
         restore: bool,
     },
+    /// Delete an archived DAG and its whole history for good: versions,
+    /// runs, backfills, and the materializations its tasks wrote; the
+    /// assets it wrote are released. Attempt logs stay in `--logs`.
+    Purge {
+        dag: String,
+        /// Yes, delete it: there is no undo.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Serve only the REST API, for schedulers running elsewhere. Needs a
     /// PostgreSQL `--db` (a redb file can't be shared between processes;
     /// use `serve --listen` instead).
@@ -552,6 +561,28 @@ async fn with_store<S: MetadataStore>(
         Command::Archive { dag, restore } => {
             sched.store().set_dag_archived(dag, !restore).await?;
             println!("{dag}: {}", if *restore { "restored" } else { "archived" });
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Purge { dag, yes } => {
+            if !*yes {
+                anyhow::bail!(
+                    "this deletes `{dag}` and its whole history for good; pass --yes to do it"
+                );
+            }
+            let r = sched.store().purge_dag(dag).await?;
+            let n = |count: usize, what: &str| {
+                format!("{count} {what}{}", if count == 1 { "" } else { "s" })
+            };
+            println!(
+                "{dag}: purged {}, {}, {}, {}",
+                n(r.runs, "run"),
+                n(r.versions, "version"),
+                n(r.backfills, "backfill"),
+                n(r.materializations, "materialization")
+            );
+            if !r.assets.is_empty() {
+                println!("released assets: {}", r.assets.join(", "));
+            }
             Ok(ExitCode::SUCCESS)
         }
         Command::Push { dags, dag_root, .. } => {

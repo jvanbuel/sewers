@@ -19,6 +19,7 @@ export type ChangeEvent = S["ChangeEvent"];
 export type Asset = S["Asset"];
 export type AssetDetail = S["AssetDetail"];
 export type Backfill = S["Backfill"];
+export type Purged = S["Purged"];
 export type BackfillDetail = S["BackfillDetail"];
 export type Materialization = S["Materialization"];
 export type PartitionStatus = S["PartitionStatus"];
@@ -230,6 +231,11 @@ export function createApi(opts: ApiOptions = {}) {
     /** Takes a DAG out of service; its runs and versions are kept. */
     archive: (dag: string) =>
       ok(client.DELETE("/api/v1/dags/{dag}", { params: { path: { dag } } })),
+    /** Deletes an archived DAG and its history for good (admins). */
+    purge: (dag: string) =>
+      ok(
+        client.POST("/api/v1/dags/{dag}/purge", { params: { path: { dag } } }),
+      ),
     restore: (dag: string) =>
       ok(
         client.PATCH("/api/v1/dags/{dag}", {

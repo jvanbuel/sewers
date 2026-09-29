@@ -1,18 +1,20 @@
 <script lang="ts">
-	import type { Backfill, BackfillRequest, DagDetail, Run } from '../api';
+	import type { Backfill, BackfillRequest, DagDetail, Purged, Run } from '../api';
 	import { untrack } from 'svelte';
 	import Confirm from './Confirm.svelte';
 
 	let {
 		dag,
 		actions,
-		onChange
+		onChange,
+		onPurged
 	}: {
 		dag: DagDetail;
 		actions: {
 			setPaused: (dag: string, paused: boolean) => Promise<DagDetail>;
 			archive: (dag: string) => Promise<DagDetail>;
 			restore: (dag: string) => Promise<DagDetail>;
+			purge: (dag: string) => Promise<Purged>;
 			trigger: (
 				dag: string,
 				partition?: string,
@@ -21,6 +23,8 @@
 			backfill: (dag: string, b: BackfillRequest) => Promise<Backfill>;
 		};
 		onChange?: () => void;
+		/** After the DAG was deleted for good. */
+		onPurged?: (p: Purged) => void;
 	} = $props();
 
 	let partition = $state('');
@@ -51,11 +55,15 @@
 	);
 
 	const partitioned = $derived(dag.partitions != null);
-	// An archived DAG can only be restored.
+	// An archived DAG can only be restored, or deleted for good.
 	const can = (action: string) =>
-		dag.allowed.includes(action) && (!dag.archived || action === 'push');
+		dag.allowed.includes(action) && (!dag.archived || action === 'push' || action === 'purge');
 	const any = $derived(
-		can('pause') || can('trigger') || (partitioned && can('backfill')) || can('push')
+		can('pause') ||
+			can('trigger') ||
+			(partitioned && can('backfill')) ||
+			can('push') ||
+			(dag.archived && can('purge'))
 	);
 
 	function describe(b: Backfill): string {
@@ -88,6 +96,15 @@
 					onDone={() => onChange?.()}
 				/>
 			{/if}
+		{/if}
+		{#if dag.archived && can('purge')}
+			<Confirm
+				danger
+				label="Delete for good"
+				prompt={`Delete ${dag.name} and its whole history (runs, versions, backfills, what it materialized)? This can't be undone.`}
+				action={() => actions.purge(dag.name)}
+				onDone={(p) => onPurged?.(p as Purged)}
+			/>
 		{/if}
 		{#if can('pause')}
 			<Confirm

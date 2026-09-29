@@ -244,6 +244,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/dags/{dag}/purge": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Delete an archived DAG and its history for good: its versions, runs,
+         *     backfills and the materializations its tasks wrote; the assets it
+         *     wrote are released. Admins only. Attempt logs are left to the log
+         *     store.
+         */
+        post: operations["purge_dag"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/dags/{dag}/runs": {
         parameters: {
             query?: never;
@@ -810,6 +832,10 @@ export interface components {
             type: "dag_archived";
         } | {
             dag: string;
+            /** @enum {string} */
+            type: "dag_purged";
+        } | {
+            dag: string;
             /** Format: int64 */
             id: number;
             run_id: string;
@@ -863,8 +889,8 @@ export interface components {
         /** @description A DAG's current definition and settings. */
         DagDetail: {
             /**
-             * @description What the caller may do to this DAG (`read`, `trigger`, `pause`, …),
-             *     so a UI can hide the rest.
+             * @description What the caller may do to this DAG (`read`, `trigger`, `pause`, …,
+             *     and `purge` for admins), so a UI can hide the rest.
              */
             allowed: string[];
             /** @description Out of service: not served, and left out of lists by default. */
@@ -1189,6 +1215,16 @@ export interface components {
             title: string;
             /** @description Always `about:blank`: the status says what kind of problem it is. */
             type: string;
+        };
+        /** @description What purging a DAG deleted. */
+        Purged: {
+            /** @description Assets it wrote, which another DAG may write now. */
+            assets: string[];
+            backfills: number;
+            dag: string;
+            materializations: number;
+            runs: number;
+            versions: number;
         };
         /** @description After `PUT /dags/{dag}` or going back to an earlier version. */
         PushedDag: {
@@ -1919,6 +1955,45 @@ export interface operations {
                 };
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    purge_dag: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description DAG name */
+                dag: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Purged"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not archived, or a run of it is active */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

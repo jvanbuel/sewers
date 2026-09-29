@@ -221,6 +221,17 @@ impl MetadataStore for Stealable {
     async fn claim_notification(&self, key: &str) -> Result<bool, StoreError> {
         self.inner.claim_notification(key).await
     }
+    async fn revoke_sessions(
+        &self,
+        key: &str,
+        at: chrono::DateTime<chrono::Utc>,
+        until: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), StoreError> {
+        self.inner.revoke_sessions(key, at, until).await
+    }
+    async fn session_revocations(&self) -> Result<Vec<sewers_core::SessionRevocation>, StoreError> {
+        self.inner.session_revocations().await
+    }
     async fn prune_notification_claims(
         &self,
         before: chrono::DateTime<chrono::Utc>,

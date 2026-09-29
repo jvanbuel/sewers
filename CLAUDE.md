@@ -163,10 +163,14 @@ Tests:
   OpenID Connect flow against a fake provider
   (`crates/sewers-api/tests/support/fake_idp.rs`) in `tests/sso.rs`
   (with Entra's group overage through a fake Graph, Google groups
-  through a fake Cloud Identity, and signing out at the provider), GitHub
+  through a fake Cloud Identity, signing out at the provider, and
+  back-channel logout; the revocations it records are the conformance
+  suite's `keeps_session_revocations_until_they_expire`), GitHub
   against a fake GitHub in `tests/sso_github.rs` (both need feature
   `sso`, on in workspace builds); a real Keycloak in `tests/keycloak.rs`,
-  skipped unless `SEWERS_TEST_KEYCLOAK` is set (`scripts/keycloak-test.sh`
+  signing out both ways and serving on 127.0.0.1:18095 for Keycloak's
+  back-channel logout, skipped unless `SEWERS_TEST_KEYCLOAK` is set
+  (`scripts/keycloak-test.sh`
   runs one in Docker; the image is on Docker Hub, `keycloak/keycloak`, as
   quay.io is blocked here; CI runs it); the CLI's `--sso` in
   `single_sign_on_is_set_up_from_a_file`; the UI's `Login` and

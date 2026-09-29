@@ -849,6 +849,17 @@ pub fn check_pool_name(name: &str) -> Result<(), StoreError> {
 }
 
 /// One line of the access policy, in Casbin's terms: `p` rules are
+/// Sessions a person's identity provider ended (they signed out there):
+/// those named by `key` (e.g. `"<provider> sub <subject>"`) and started at
+/// or before `at` are void. Kept `until` every such session has expired
+/// anyway.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRevocation {
+    pub key: String,
+    pub at: DateTime<Utc>,
+    pub until: DateTime<Utc>,
+}
+
 /// `[subject, object, action]` (e.g. `["team-a", "dag/team_a_*",
 /// "trigger"]`), `g` rules are `[user, role]`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -1498,6 +1509,21 @@ pub trait MetadataStore: Clone + Send + Sync + 'static {
         &self,
         rule: &PolicyRule,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Voids the sessions `key` names started at or before `at`, until
+    /// `until`. Revoking a key again keeps the later `at` and the later
+    /// `until`; a revocation already past `until` isn't kept.
+    fn revoke_sessions(
+        &self,
+        key: &str,
+        at: DateTime<Utc>,
+        until: DateTime<Utc>,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// The revocations not yet past their `until`, by key.
+    fn session_revocations(
+        &self,
+    ) -> impl Future<Output = Result<Vec<SessionRevocation>, StoreError>> + Send;
 }
 
 #[cfg(test)]

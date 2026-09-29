@@ -48,6 +48,10 @@ pub(crate) struct Identity {
     pub groups: Vec<String>,
     /// The ID token, kept to sign out at the provider with.
     pub id_token: Option<String>,
+    /// Who they are at the provider (`sub`), and their session there
+    /// (`sid`): what a back-channel logout names.
+    pub sub: Option<String>,
+    pub sid: Option<String>,
 }
 
 #[cfg(feature = "sso")]
@@ -144,6 +148,45 @@ pub(crate) async fn callback(
     }
     let _ = (state, params, headers);
     crate::ApiError::not_found(format!("no single sign-on provider `{provider}`")).into_response()
+}
+
+/// A back-channel logout request.
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[cfg_attr(not(feature = "sso"), allow(dead_code))]
+pub(crate) struct LogoutRequest {
+    /// A JWT signed by the provider naming whose sessions end.
+    logout_token: String,
+}
+
+/// The provider ends sessions it signed people out of (OpenID Connect
+/// Back-Channel Logout): those of the token's `sid`, or else all of its
+/// `sub`'s started until now.
+#[utoipa::path(post, path = "/api/v1/auth/sso/{provider}/backchannel-logout", tag = "auth", security(()),
+    params(("provider" = String, Path, description = "Provider id")),
+    request_body(content = LogoutRequest, content_type = "application/x-www-form-urlencoded"),
+    responses((status = OK, description = "The sessions are ended"),
+        (status = BAD_REQUEST, description = "Not a valid logout token (`{\"error\": \"invalid_request\"}`)"),
+        (status = NOT_FOUND, body = crate::Problem)))]
+pub(crate) async fn backchannel_logout(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    axum::extract::Path(provider): axum::extract::Path<String>,
+    axum::extract::Form(request): axum::extract::Form<LogoutRequest>,
+) -> Response {
+    #[cfg(feature = "sso")]
+    if let Some(sso) = &state.sso {
+        return sso
+            .backchannel_logout(&state, &provider, &request.logout_token)
+            .await;
+    }
+    let _ = (state, request);
+    crate::ApiError::not_found(format!("no single sign-on provider `{provider}`")).into_response()
+}
+
+#[cfg(feature = "sso")]
+/// The key under which a provider ends sessions: `<provider> sid <sid>`
+/// or `<provider> sub <sub>`.
+fn revocation_key(provider: &str, kind: &str, value: &str) -> String {
+    format!("{provider} {kind} {value}")
 }
 
 #[cfg(feature = "sso")]
@@ -282,6 +325,56 @@ impl Sso {
         Ok(Self { config, providers })
     }
 
+    fn session_ttl(&self) -> chrono::TimeDelta {
+        chrono::TimeDelta::hours(i64::from(self.config.session_hours.unwrap_or(8)))
+    }
+
+    async fn backchannel_logout(&self, state: &AppState, provider: &str, token: &str) -> Response {
+        let Some(p) = self.providers.get(provider) else {
+            return crate::ApiError::not_found(format!("no single sign-on provider `{provider}`"))
+                .into_response();
+        };
+        let refuse = |why: String| {
+            tracing::info!(%provider, "back-channel logout refused: {why}");
+            (
+                StatusCode::BAD_REQUEST,
+                [(header::CACHE_CONTROL, "no-store")],
+                axum::Json(serde_json::json!({
+                    "error": "invalid_request", "error_description": why,
+                })),
+            )
+                .into_response()
+        };
+        let Provider::Oidc(o) = p else {
+            return refuse("this provider doesn't sign people out here".into());
+        };
+        let (sub, sid) = match o.verify_logout(token).await {
+            Ok(who) => who,
+            Err(e) => return refuse(e),
+        };
+        // A session id ends that session; else all of the person's so far.
+        let key = match (&sid, &sub) {
+            (Some(sid), _) => revocation_key(provider, "sid", sid),
+            (None, Some(sub)) => revocation_key(provider, "sub", sub),
+            (None, None) => unreachable!("verify_logout checks"),
+        };
+        let now = chrono::Utc::now();
+        if let Err(e) = state
+            .store
+            .revoke_sessions(&key, now, now + self.session_ttl())
+            .await
+        {
+            tracing::error!(%provider, "cannot record a back-channel logout: {e}");
+            return crate::ApiError::from(e).into_response();
+        }
+        // At once here; other instances within a second.
+        if let Err(e) = state.auth.refresh(true).await {
+            tracing::warn!(%provider, "cannot reload the access policy: {}", e.detail);
+        }
+        tracing::info!(%provider, sub = ?sub, sid = ?sid, "signed out by the provider");
+        (StatusCode::OK, [(header::CACHE_CONTROL, "no-store")]).into_response()
+    }
+
     fn redirect_uri(&self, provider: &str) -> String {
         format!("{}/api/v1/auth/sso/{provider}/callback", self.config.base())
     }
@@ -414,10 +507,23 @@ impl Sso {
             groups,
         };
         tracing::info!(%provider, who = %principal.name(), "signed in");
-        let ttl = chrono::TimeDelta::hours(i64::from(self.config.session_hours.unwrap_or(8)));
+        let ttl = self.session_ttl();
+        // Where the provider can end it: by session id, and by who.
+        let mut revoke = Vec::new();
+        if let Some(sid) = &identity.sid {
+            revoke.push(revocation_key(provider, "sid", sid));
+        }
+        if let Some(sub) = &identity.sub {
+            revoke.push(revocation_key(provider, "sub", sub));
+        }
+        let now = chrono::Utc::now();
+        let origin = crate::auth::Origin {
+            revoke,
+            iat: now.timestamp_micros(),
+        };
         let session = state
             .auth
-            .session_value(&principal, chrono::Utc::now() + ttl);
+            .person_session_value(&principal, &origin, now + ttl);
         let session = state.auth.set_cookie(&session, ttl.num_seconds());
         // Kept for signing out at the provider; any older one goes.
         let id_token = match identity.id_token {

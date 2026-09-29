@@ -81,7 +81,10 @@ to `next` (only a path on this server).
 ## Sessions
 
 Sessions stay stateless: the signed cookie names the person and their
-groups, for `session_hours` (default 8). A person's groups are read at
+groups, for `session_hours` (default 8). For OIDC providers it also
+names where the provider can end it (`<provider> sid <sid>` and
+`<provider> sub <sub>`) and when it started, for back-channel logout
+(below). A person's groups are read at
 sign-in, so a change at the provider applies at the next sign-in; to
 keep the cookie small, only groups some policy rule names are kept, so a
 rule for a new group also applies from the next sign-in. Rotating the
@@ -103,11 +106,27 @@ the provider ends the person's session in every application using it.
 Providers without an end session endpoint (Google, GitHub) sign out of
 sewers only.
 
+## The provider signing people out
+
+`POST /api/v1/auth/sso/{provider}/backchannel-logout` takes a logout
+token (OpenID Connect Back-Channel Logout 1.0): a JWT checked like an ID
+token (signature against the provider's keys, issuer, audience) that has
+an `iat`, the back-channel logout event, no `nonce`, and a `sub` or a
+`sid`. It records a revocation in the store (`revoke_sessions`): with a
+`sid`, that session; else every session of the `sub` started until now.
+Each API instance reads the revocations with the access policy (at most
+a second old; the one that got the request at once) and refuses the
+sessions they name. A revocation is kept for `session_hours`, after
+which the sessions it names have expired anyway.
+
+Front-channel logout (the provider loading a sewers page in a hidden
+frame) isn't offered: it needs the session cookie in a third-party
+frame, which `SameSite=Strict` (and browsers' third-party cookie
+blocking) prevents. Entra ID only offers front-channel logout.
+
 ## Not done
 
-- The provider signing people out of sewers (back-channel or
-  front-channel logout): sessions are stateless, so there is nothing to
-  end; they last `session_hours`.
+- Front-channel logout (above).
 - Nested Google groups (Cloud Identity's transitive search needs Google's
   premium editions).
 - Tokens for people (personal access tokens): people use service accounts

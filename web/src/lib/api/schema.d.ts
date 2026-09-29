@@ -120,6 +120,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/auth/sso/{provider}/backchannel-logout": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * The provider ends sessions it signed people out of (OpenID Connect
+         *     Back-Channel Logout): those of the token's `sid`, or else all of its
+         *     `sub`'s started until now.
+         */
+        post: operations["backchannel_logout"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/auth/sso/{provider}/callback": {
         parameters: {
             query?: never;
@@ -1123,6 +1144,11 @@ export interface components {
              */
             redirect?: string | null;
         };
+        /** @description A back-channel logout request. */
+        LogoutRequest: {
+            /** @description A JWT signed by the provider naming whose sessions end. */
+            logout_token: string;
+        };
         /** @description `POST /runs/{run}/tasks/{task}/mark`. */
         MarkTask: {
             /**
@@ -1680,6 +1706,46 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SsoProviders"];
+                };
+            };
+        };
+    };
+    backchannel_logout: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Provider id */
+                provider: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/x-www-form-urlencoded": components["schemas"]["LogoutRequest"];
+            };
+        };
+        responses: {
+            /** @description The sessions are ended */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not a valid logout token (`{"error": "invalid_request"}`) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
                 };
             };
         };

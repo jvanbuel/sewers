@@ -34,6 +34,8 @@ struct Inner {
     registry: BTreeMap<String, DagRecord>,
     /// Notification key -> when it was claimed.
     notification_claims: BTreeMap<String, chrono::DateTime<Utc>>,
+    /// Session key -> (revoked at, kept until).
+    session_revocations: BTreeMap<String, (chrono::DateTime<Utc>, chrono::DateTime<Utc>)>,
     /// Per DAG, its definitions, oldest first.
     versions: BTreeMap<String, Vec<crate::store::DagVersion>>,
     active: BTreeSet<String>,
@@ -794,6 +796,41 @@ impl MetadataStore for MemoryStore {
         let db = self.lock();
         let versions = db.versions.get(name).map(Vec::as_slice).unwrap_or_default();
         Ok(versions.iter().rev().take(limit).cloned().collect())
+    }
+    async fn revoke_sessions(
+        &self,
+        key: &str,
+        at: chrono::DateTime<chrono::Utc>,
+        until: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), StoreError> {
+        let now = Utc::now();
+        let mut db = self.lock();
+        db.session_revocations.retain(|_, (_, until)| *until > now);
+        if until <= now {
+            return Ok(());
+        }
+        let entry = db
+            .session_revocations
+            .entry(key.to_owned())
+            .or_insert((at, until));
+        *entry = (entry.0.max(at), entry.1.max(until));
+        Ok(())
+    }
+    async fn session_revocations(
+        &self,
+    ) -> Result<Vec<crate::store::SessionRevocation>, StoreError> {
+        let now = Utc::now();
+        let db = self.lock();
+        Ok(db
+            .session_revocations
+            .iter()
+            .filter(|(_, (_, until))| *until > now)
+            .map(|(key, (at, until))| crate::store::SessionRevocation {
+                key: key.clone(),
+                at: *at,
+                until: *until,
+            })
+            .collect())
     }
     async fn claim_notification(&self, key: &str) -> Result<bool, StoreError> {
         let mut db = self.lock();

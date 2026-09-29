@@ -1,5 +1,6 @@
 //! Signing in (and out) through a real Keycloak, with the realm in
-//! `fixtures/keycloak-realm.json`. Skipped unless `SEWERS_TEST_KEYCLOAK`
+//! `fixtures/keycloak-realm.json`, which sends back-channel logouts to
+//! sewers at 127.0.0.1:18095. Skipped unless `SEWERS_TEST_KEYCLOAK`
 //! is its URL (`scripts/keycloak-test.sh` starts one in Docker and runs
 //! this).
 #![cfg(feature = "sso")]
@@ -11,6 +12,7 @@ use serde_json::{Value, json};
 use sewers_api::sso::SsoConfig;
 use sewers_api::{ApiConfig, Auth};
 use sewers_core::{MemoryStore, MetadataStore, PolicyRule};
+use std::future::IntoFuture;
 use tower::ServiceExt;
 
 const PUBLIC: &str = "http://sewers.test";
@@ -60,6 +62,11 @@ async fn people_sign_in_and_out_through_keycloak_with_their_groups() {
         .with_sso(SsoConfig::from_yaml(&yaml).unwrap())
         .unwrap();
     let app = sewers_api::router(store, config);
+    // Where Keycloak sends back-channel logouts.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:18095")
+        .await
+        .unwrap();
+    tokio::spawn(axum::serve(listener, app.clone()).into_future());
     let call = |uri: String, cookie: Option<String>| request(&app, Method::GET, uri, cookie);
 
     // sewers sends the browser to Keycloak...
@@ -168,7 +175,87 @@ async fn people_sign_in_and_out_through_keycloak_with_their_groups() {
     // ...so signing in again asks for the password.
     let res = call("/api/v1/auth/sso/kc/login".into(), None).await;
     let to_keycloak = res.headers()[header::LOCATION].to_str().unwrap().to_owned();
+    let flow = res.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
     let page = browser.get(&to_keycloak).send().await.unwrap();
     assert!(page.status().is_success(), "{}", page.status());
-    assert!(page.text().await.unwrap().contains("kc-form-login"));
+    let action = form_action(&page.text().await.unwrap());
+
+    // Signed in again; then an admin signs them out at Keycloak, which
+    // tells sewers (back-channel logout), ending that session too.
+    let back = browser
+        .post(&action)
+        .form(&[("username", "alice"), ("password", "alice-password")])
+        .send()
+        .await
+        .unwrap();
+    let callback = back.headers()[header::LOCATION].to_str().unwrap();
+    let res = call(
+        callback.strip_prefix(PUBLIC).unwrap().to_owned(),
+        Some(flow),
+    )
+    .await;
+    let session = res
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|c| c.to_str().unwrap().split(';').next().unwrap().to_owned())
+        .find(|c| c.starts_with("sewers_session=") && c.len() > 16)
+        .expect("a session");
+    let me = call("/api/v1/me".into(), Some(session.clone())).await;
+    assert_eq!(me.status(), StatusCode::OK);
+
+    let admin = reqwest::Client::new();
+    let token: Value = admin
+        .post(format!(
+            "{keycloak}/realms/master/protocol/openid-connect/token"
+        ))
+        .form(&[
+            ("grant_type", "password"),
+            ("client_id", "admin-cli"),
+            ("username", "admin"),
+            ("password", "admin"),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = token["access_token"].as_str().unwrap();
+    let users: Value = admin
+        .get(format!(
+            "{keycloak}/admin/realms/sewers/users?username=alice&exact=true"
+        ))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = users[0]["id"].as_str().unwrap();
+    let out = admin
+        .post(format!("{keycloak}/admin/realms/sewers/users/{id}/logout"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert!(out.status().is_success(), "{}", out.status());
+    let mut status = StatusCode::OK;
+    for _ in 0..50 {
+        status = call("/api/v1/me".into(), Some(session.clone()))
+            .await
+            .status();
+        if status == StatusCode::UNAUTHORIZED {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "still signed in");
 }

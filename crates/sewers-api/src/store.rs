@@ -100,6 +100,14 @@ pub(crate) trait DynStore: Send + Sync + 'static {
     fn policy_rules(&self) -> StoreFuture<'_, Vec<PolicyRule>>;
     fn add_policy_rule<'a>(&'a self, rule: &'a PolicyRule) -> StoreFuture<'a, bool>;
     fn remove_policy_rule<'a>(&'a self, rule: &'a PolicyRule) -> StoreFuture<'a, bool>;
+    #[cfg(feature = "sso")]
+    fn revoke_sessions<'a>(
+        &'a self,
+        key: &'a str,
+        at: chrono::DateTime<chrono::Utc>,
+        until: chrono::DateTime<chrono::Utc>,
+    ) -> StoreFuture<'a, ()>;
+    fn session_revocations(&self) -> StoreFuture<'_, Vec<sewers_core::SessionRevocation>>;
     fn set_pool<'a>(&'a self, pool: &'a Pool) -> StoreFuture<'a, ()>;
     fn delete_pool<'a>(&'a self, name: &'a str) -> StoreFuture<'a, bool>;
     fn pools(&self) -> StoreFuture<'_, Vec<PoolStatus>>;
@@ -254,6 +262,18 @@ impl<S: MetadataStore> DynStore for S {
     }
     fn add_policy_rule<'a>(&'a self, rule: &'a PolicyRule) -> StoreFuture<'a, bool> {
         Box::pin(MetadataStore::add_policy_rule(self, rule))
+    }
+    #[cfg(feature = "sso")]
+    fn revoke_sessions<'a>(
+        &'a self,
+        key: &'a str,
+        at: chrono::DateTime<chrono::Utc>,
+        until: chrono::DateTime<chrono::Utc>,
+    ) -> StoreFuture<'a, ()> {
+        Box::pin(MetadataStore::revoke_sessions(self, key, at, until))
+    }
+    fn session_revocations(&self) -> StoreFuture<'_, Vec<sewers_core::SessionRevocation>> {
+        Box::pin(MetadataStore::session_revocations(self))
     }
     fn remove_policy_rule<'a>(&'a self, rule: &'a PolicyRule) -> StoreFuture<'a, bool> {
         Box::pin(MetadataStore::remove_policy_rule(self, rule))

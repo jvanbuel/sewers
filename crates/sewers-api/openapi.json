@@ -372,6 +372,56 @@
         ]
       }
     },
+    "/api/v1/auth/sso/{provider}/backchannel-logout": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "The provider ends sessions it signed people out of (OpenID Connect\nBack-Channel Logout): those of the token's `sid`, or else all of its\n`sub`'s started until now.",
+        "operationId": "backchannel_logout",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "description": "Provider id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "$ref": "#/components/schemas/LogoutRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The sessions are ended"
+          },
+          "400": {
+            "description": "Not a valid logout token (`{\"error\": \"invalid_request\"}`)"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
     "/api/v1/auth/sso/{provider}/callback": {
       "get": {
         "tags": [
@@ -3704,6 +3754,19 @@
               "null"
             ],
             "description": "Where to send the browser to sign out at the identity provider too\n(for people whose provider has `sign_out_at_provider`); it comes\nback to the UI."
+          }
+        }
+      },
+      "LogoutRequest": {
+        "type": "object",
+        "description": "A back-channel logout request.",
+        "required": [
+          "logout_token"
+        ],
+        "properties": {
+          "logout_token": {
+            "type": "string",
+            "description": "A JWT signed by the provider naming whose sessions end."
           }
         }
       },

@@ -1,6 +1,10 @@
 //! Conformance cases for users and access policy rules.
 
-use crate::store::{ChangeKind, MetadataStore, PolicyRule, StoreError, User, token_hash};
+use chrono::{TimeDelta, Utc};
+
+use crate::store::{
+    ChangeKind, MetadataStore, PolicyRule, SessionRevocation, StoreError, User, token_hash,
+};
 
 use super::{all_changes, kinds};
 
@@ -14,6 +18,7 @@ where
     creates_and_finds_users(fresh().await).await;
     deleting_a_user_removes_their_rules(fresh().await).await;
     adds_and_removes_policy_rules(fresh().await).await;
+    keeps_session_revocations_until_they_expire(fresh().await).await;
 }
 
 fn user(name: &str, token: &str) -> User {
@@ -131,4 +136,50 @@ async fn adds_and_removes_policy_rules(store: impl MetadataStore) {
         store.add_policy_rule(&rule("p", &[])).await,
         Err(StoreError::Invalid(_))
     ));
+}
+
+async fn keeps_session_revocations_until_they_expire(store: impl MetadataStore) {
+    // Stores keep microseconds.
+    let now = Utc::now();
+    let now = now - TimeDelta::nanoseconds(i64::from(now.timestamp_subsec_nanos() % 1000));
+    let hour = TimeDelta::hours(1);
+    assert!(store.session_revocations().await.unwrap().is_empty());
+    store
+        .revoke_sessions("kc sub alice", now, now + hour)
+        .await
+        .unwrap();
+    store
+        .revoke_sessions("kc sid s-1", now - hour, now + hour)
+        .await
+        .unwrap();
+    // Gone already: not kept.
+    store
+        .revoke_sessions("kc sub old", now - hour * 3, now - hour)
+        .await
+        .unwrap();
+    let revoked = |key: &str, at, until| SessionRevocation {
+        key: key.into(),
+        at,
+        until,
+    };
+    assert_eq!(
+        store.session_revocations().await.unwrap(),
+        [
+            revoked("kc sid s-1", now - hour, now + hour),
+            revoked("kc sub alice", now, now + hour),
+        ]
+    );
+    // Signing out again: the later time, and the later expiry, win.
+    store
+        .revoke_sessions("kc sub alice", now + hour, now + hour * 2)
+        .await
+        .unwrap();
+    store
+        .revoke_sessions("kc sub alice", now - hour, now)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.session_revocations().await.unwrap()[1],
+        revoked("kc sub alice", now + hour, now + hour * 2)
+    );
 }

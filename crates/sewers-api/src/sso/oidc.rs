@@ -378,19 +378,7 @@ impl Oidc {
     ) -> Result<Map<String, Value>, String> {
         let bad = |e: &dyn std::fmt::Display| format!("invalid ID token: {e}");
         let header = jsonwebtoken::decode_header(token).map_err(|e| bad(&e))?;
-        let asymmetric = matches!(
-            header.alg,
-            Algorithm::RS256
-                | Algorithm::RS384
-                | Algorithm::RS512
-                | Algorithm::PS256
-                | Algorithm::PS384
-                | Algorithm::PS512
-                | Algorithm::ES256
-                | Algorithm::ES384
-                | Algorithm::EdDSA
-        );
-        if !asymmetric {
+        if !asymmetric(header.alg) {
             return Err(bad(&format!(
                 "{:?} signatures are not accepted",
                 header.alg
@@ -409,6 +397,54 @@ impl Oidc {
             return Err("the ID token's nonce is not this sign-in's".into());
         }
         Ok(data.claims)
+    }
+
+    /// Whose sessions a back-channel logout token ends: its `sub` and
+    /// `sid`, once it checks out (OpenID Connect Back-Channel Logout 1.0,
+    /// 2.6).
+    pub(super) async fn verify_logout(
+        &self,
+        token: &str,
+    ) -> Result<(Option<String>, Option<String>), String> {
+        const EVENT: &str = "http://schemas.openid.net/event/backchannel-logout";
+        let meta = self.metadata().await?;
+        let bad = |e: &dyn std::fmt::Display| format!("invalid logout token: {e}");
+        let header = jsonwebtoken::decode_header(token).map_err(|e| bad(&e))?;
+        if !asymmetric(header.alg) {
+            return Err(bad(&format!(
+                "{:?} signatures are not accepted",
+                header.alg
+            )));
+        }
+        let jwk = self.key(&meta, header.kid.as_deref()).await?;
+        let key = DecodingKey::from_jwk(&jwk).map_err(|e| bad(&e))?;
+        let mut validation = Validation::new(header.alg);
+        validation.set_issuer(&[&meta.issuer]);
+        validation.set_audience(&[&self.config.client_id]);
+        validation.set_required_spec_claims(&["iss", "aud", "iat"]);
+        validation.leeway = 60;
+        let claims = jsonwebtoken::decode::<Map<String, Value>>(token, &key, &validation)
+            .map_err(|e| bad(&e))?
+            .claims;
+        if !claims.get("iat").is_some_and(Value::is_number) {
+            return Err(bad(&"no `iat`"));
+        }
+        if claims.contains_key("nonce") {
+            return Err(bad(&"it has a nonce (an ID token?)"));
+        }
+        if !claims
+            .get("events")
+            .and_then(Value::as_object)
+            .is_some_and(|e| e.get(EVENT).is_some_and(Value::is_object))
+        {
+            return Err(bad(&"not a logout event"));
+        }
+        let text = |c: &str| claims.get(c).and_then(Value::as_str).map(str::to_owned);
+        let (sub, sid) = (text("sub"), text("sid"));
+        if sub.is_none() && sid.is_none() {
+            return Err(bad(&"it names neither `sub` nor `sid`"));
+        }
+        Ok((sub, sid))
     }
 
     /// The provider's key `kid` (the only one, without a `kid`).
@@ -448,6 +484,23 @@ impl Oidc {
         *cache = Some((set, Instant::now()));
         key.ok_or_else(|| format!("invalid ID token: the provider has no key {kid:?}"))
     }
+}
+
+/// Whether `alg` is signed with a key pair (never a shared secret, which
+/// the client secret would be).
+fn asymmetric(alg: Algorithm) -> bool {
+    matches!(
+        alg,
+        Algorithm::RS256
+            | Algorithm::RS384
+            | Algorithm::RS512
+            | Algorithm::PS256
+            | Algorithm::PS384
+            | Algorithm::PS512
+            | Algorithm::ES256
+            | Algorithm::ES384
+            | Algorithm::EdDSA
+    )
 }
 
 /// Who `claims` name, as `config` says to read them.
@@ -503,10 +556,13 @@ fn identity(config: &OidcConfig, claims: &Map<String, Value>) -> Result<Identity
         Some(Value::String(s)) => vec![s.clone()],
         _ => Vec::new(),
     };
+    let text = |c: &str| claims.get(c).and_then(Value::as_str).map(str::to_owned);
     Ok(Identity {
         username,
         groups,
         id_token: None,
+        sub: text("sub"),
+        sid: text("sid"),
     })
 }
 

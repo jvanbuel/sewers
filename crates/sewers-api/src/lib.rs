@@ -148,7 +148,8 @@ fn api_routes() -> (OpenApiRouter<AppState>, OpenApiRouter<AppState>) {
         .routes(routes!(routes::login))
         .routes(routes!(sso::providers))
         .routes(routes!(sso::login))
-        .routes(routes!(sso::callback));
+        .routes(routes!(sso::callback))
+        .routes(routes!(sso::backchannel_logout));
     let protected = OpenApiRouter::new()
         .routes(routes!(routes::logout))
         .routes(routes!(routes::list_dags))

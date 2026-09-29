@@ -48,6 +48,14 @@ const LAST_COMMAND_ID: &str = "last_command_id";
 const REGISTRY: TableDefinition<&str, &str> = TableDefinition::new("dag_registry");
 /// Notification key -> when it was claimed (µs since the epoch).
 const NOTIFICATION_CLAIMS: TableDefinition<&str, i64> = TableDefinition::new("notification_claims");
+fn from_micros(micros: i64) -> Result<chrono::DateTime<Utc>, StoreError> {
+    chrono::DateTime::from_timestamp_micros(micros)
+        .ok_or_else(|| StoreError::Backend(format!("bad timestamp {micros}").into()))
+}
+
+/// Session key -> (revoked at, kept until), in microseconds.
+const SESSION_REVOCATIONS: TableDefinition<&str, (i64, i64)> =
+    TableDefinition::new("session_revocations");
 /// (DAG name, when it became current in µs) -> [`DagVersion`] (JSON).
 const DAG_VERSIONS: TableDefinition<(&str, i64), &str> = TableDefinition::new("dag_versions");
 /// id -> JSON [`Materialization`]
@@ -460,6 +468,7 @@ impl RedbStore {
         db!(txn.open_table(POOL_WAITERS))?;
         db!(txn.open_table(BREAKERS))?;
         db!(txn.open_table(NOTIFICATION_CLAIMS))?;
+        db!(txn.open_table(SESSION_REVOCATIONS))?;
         migrate_producers(&txn)?;
         migrate_versions(&txn)?;
         // Files written before the indexes existed: build them once.
@@ -747,6 +756,52 @@ impl MetadataStore for RedbStore {
     async fn dag_versions(&self, name: &str, limit: usize) -> Result<Vec<DagVersion>, StoreError> {
         let name = name.to_owned();
         self.blocking(move |db| db.dag_versions(&name, limit)).await
+    }
+    async fn revoke_sessions(
+        &self,
+        key: &str,
+        at: chrono::DateTime<chrono::Utc>,
+        until: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), StoreError> {
+        let key = key.to_owned();
+        let (at, until) = (at.timestamp_micros(), until.timestamp_micros());
+        self.blocking(move |db| {
+            let now = Utc::now().timestamp_micros();
+            let txn = db!(db.db.begin_write())?;
+            {
+                let mut table = db!(txn.open_table(SESSION_REVOCATIONS))?;
+                db!(table.retain(|_, (_, until)| until > now))?;
+                if until > now {
+                    let old = db!(table.get(key.as_str()))?.map(|v| v.value());
+                    let (at, until) = old.map_or((at, until), |(a, u)| (a.max(at), u.max(until)));
+                    db!(table.insert(key.as_str(), (at, until)))?;
+                }
+            }
+            db!(txn.commit())?;
+            Ok(())
+        })
+        .await
+    }
+    async fn session_revocations(&self) -> Result<Vec<sewers_core::SessionRevocation>, StoreError> {
+        self.blocking(|db| {
+            let now = Utc::now().timestamp_micros();
+            let txn = db!(db.db.begin_read())?;
+            let table = db!(txn.open_table(SESSION_REVOCATIONS))?;
+            let mut out = Vec::new();
+            for entry in db!(table.iter())? {
+                let (key, value) = db!(entry)?;
+                let (at, until) = value.value();
+                if until > now {
+                    out.push(sewers_core::SessionRevocation {
+                        key: key.value().to_owned(),
+                        at: from_micros(at)?,
+                        until: from_micros(until)?,
+                    });
+                }
+            }
+            Ok(out)
+        })
+        .await
     }
     async fn claim_notification(&self, key: &str) -> Result<bool, StoreError> {
         let key = key.to_owned();

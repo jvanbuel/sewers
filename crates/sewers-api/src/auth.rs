@@ -123,6 +123,21 @@ pub(crate) struct AuthState {
     rbac: Rbac,
     /// When the rules were last loaded.
     loaded: tokio::sync::Mutex<Option<Instant>>,
+    /// Sessions providers ended: key -> sessions started until then are void.
+    revocations:
+        std::sync::RwLock<std::collections::HashMap<String, chrono::DateTime<chrono::Utc>>>,
+}
+
+/// What a person's session says about where it came from.
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Origin {
+    /// Keys under which the provider may end it (see
+    /// [`sewers_core::SessionRevocation`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revoke: Vec<String>,
+    /// When it started, in microseconds.
+    #[serde(default)]
+    pub iat: i64,
 }
 
 impl AuthState {
@@ -143,6 +158,7 @@ impl AuthState {
             store,
             rbac: Rbac::new(),
             loaded: tokio::sync::Mutex::new(None),
+            revocations: std::sync::RwLock::default(),
         }
     }
 
@@ -161,12 +177,20 @@ impl AuthState {
             .into_iter()
             .map(|u| u.name)
             .collect();
+        let revocations = self
+            .store
+            .session_revocations()
+            .await?
+            .into_iter()
+            .map(|r| (r.key, r.at))
+            .collect();
         self.rbac.load(&rules, users).await.map_err(|e| {
             ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("cannot load the access policy: {e}"),
             )
         })?;
+        *self.revocations.write().expect("not poisoned") = revocations;
         *loaded = Some(Instant::now());
         Ok(())
     }
@@ -263,12 +287,26 @@ impl AuthState {
         principal: &Principal,
         expires: chrono::DateTime<chrono::Utc>,
     ) -> String {
+        self.person_session_value(principal, &Origin::default(), expires)
+    }
+
+    /// [`Self::session_value`], for a person with where it came from.
+    pub(crate) fn person_session_value(
+        &self,
+        principal: &Principal,
+        origin: &Origin,
+        expires: chrono::DateTime<chrono::Utc>,
+    ) -> String {
         let subject = match principal {
             Principal::User(name) => format!("user:{name}"),
-            Principal::Person { name, groups } => format!(
-                "person:{}",
-                serde_json::json!({ "name": name, "groups": groups })
-            ),
+            Principal::Person { name, groups } => {
+                let mut person = serde_json::json!({ "name": name, "groups": groups });
+                if !origin.revoke.is_empty() {
+                    person["revoke"] = serde_json::json!(origin.revoke);
+                    person["iat"] = serde_json::json!(origin.iat);
+                }
+                format!("person:{person}")
+            }
             Principal::Admin | Principal::Anonymous => "admin".to_owned(),
         };
         let expiry = expires.timestamp().to_string();
@@ -281,7 +319,24 @@ impl AuthState {
     }
 
     /// The principal a session value names, if it is genuine and current.
+    #[cfg(test)]
     fn session_principal(&self, value: &str) -> Option<Principal> {
+        self.session(value).map(|(p, _)| p)
+    }
+
+    /// Whether a provider ended the session `origin` describes.
+    fn revoked(&self, origin: &Origin) -> bool {
+        let revocations = self.revocations.read().expect("not poisoned");
+        origin.revoke.iter().any(|key| {
+            revocations
+                .get(key)
+                .is_some_and(|at| origin.iat <= at.timestamp_micros())
+        })
+    }
+
+    /// The principal a session value names, and where it came from, if it
+    /// is genuine and current.
+    fn session(&self, value: &str) -> Option<(Principal, Origin)> {
         let mut parts = value.split('.');
         let (subject, expiry, sig) = (parts.next()?, parts.next()?, parts.next()?);
         if parts.next().is_some() {
@@ -298,18 +353,22 @@ impl AuthState {
             struct Person {
                 name: String,
                 groups: Vec<String>,
+                #[serde(flatten)]
+                origin: Origin,
             }
             let p: Person = serde_json::from_str(person).ok()?;
-            return Some(Principal::Person {
+            let principal = Principal::Person {
                 name: p.name,
                 groups: p.groups,
-            });
+            };
+            return Some((principal, p.origin));
         }
-        match subject.strip_prefix("user:") {
-            Some(name) => Some(Principal::User(name.to_owned())),
-            None if subject == "admin" => Some(Principal::Admin),
-            None => None,
-        }
+        let principal = match subject.strip_prefix("user:") {
+            Some(name) => Principal::User(name.to_owned()),
+            None if subject == "admin" => Principal::Admin,
+            None => return None,
+        };
+        Some((principal, Origin::default()))
     }
 
     pub fn set_cookie(&self, value: &str, max_age: i64) -> String {
@@ -368,9 +427,15 @@ pub(crate) async fn authenticate(
                     .await?
                     .ok_or_else(ApiError::unauthorized)?
             } else if let Some(session) = session_cookie(headers) {
-                let principal = auth
-                    .session_principal(session)
-                    .ok_or_else(ApiError::unauthorized)?;
+                let (principal, origin) =
+                    auth.session(session).ok_or_else(ApiError::unauthorized)?;
+                if !origin.revoke.is_empty() {
+                    auth.refresh(false).await?;
+                    // Signed out at the provider.
+                    if auth.revoked(&origin) {
+                        return Err(ApiError::unauthorized());
+                    }
+                }
                 let reads = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
                 if !reads && !same_origin(headers) {
                     return Err(ApiError::new(

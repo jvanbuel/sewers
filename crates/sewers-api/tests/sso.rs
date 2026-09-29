@@ -541,3 +541,124 @@ async fn cloud_identity_is_only_asked_with_its_scope_and_for_google() {
     assert!(cookie_pair(&done.cookies, "sewers_session").is_some());
     assert_eq!(api.idp.cloud_identity_calls(), 0);
 }
+
+impl Api {
+    /// The provider's back-channel logout request.
+    async fn backchannel_logout(&self, token: &str) -> Reply {
+        let res = self
+            .app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/auth/sso/kc/backchannel-logout")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("logout_token={token}")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = res.status();
+        let cache = res.headers().get(header::CACHE_CONTROL).cloned();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        if status == StatusCode::OK {
+            assert_eq!(cache.unwrap(), "no-store");
+        }
+        Reply {
+            status,
+            location: None,
+            cookies: Vec::new(),
+            body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        }
+    }
+
+    /// Signs `claims` in; their session cookie.
+    async fn session_of(&self, claims: Value) -> String {
+        self.idp.sign_in_as(claims);
+        let done = self.sign_in("/").await;
+        cookie_pair(&done.cookies, "sewers_session").expect("signed in")
+    }
+
+    async fn status_of(&self, session: &str) -> StatusCode {
+        self.call(Method::GET, "/api/v1/me", Some(session))
+            .await
+            .status
+    }
+}
+
+fn alice_in(sid: &str) -> Value {
+    let mut claims = alice();
+    claims["sid"] = json!(sid);
+    claims
+}
+
+#[tokio::test]
+async fn the_provider_signs_people_out_of_sewers() {
+    let api = api("").await;
+    let laptop = api.session_of(alice_in("sid-laptop")).await;
+    let phone = api.session_of(alice_in("sid-phone")).await;
+    assert_eq!(api.status_of(&laptop).await, StatusCode::OK);
+
+    // Signed out on the laptop at the provider: that session ends.
+    let token = api
+        .idp
+        .logout_token(json!({ "sub": "f3a1", "sid": "sid-laptop" }));
+    assert_eq!(api.backchannel_logout(&token).await.status, StatusCode::OK);
+    assert_eq!(api.status_of(&laptop).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(api.status_of(&phone).await, StatusCode::OK);
+
+    // Without a session id: all of theirs started until now.
+    let token = api.idp.logout_token(json!({ "sub": "f3a1" }));
+    assert_eq!(api.backchannel_logout(&token).await.status, StatusCode::OK);
+    assert_eq!(api.status_of(&phone).await, StatusCode::UNAUTHORIZED);
+    // Signing in again works.
+    let again = api.session_of(alice_in("sid-laptop-2")).await;
+    assert_eq!(api.status_of(&again).await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn only_genuine_logout_tokens_sign_anyone_out() {
+    let api = api("").await;
+    let session = api.session_of(alice_in("sid-1")).await;
+    for (claims, why) in [
+        (json!({ "sub": "f3a1", "aud": "someone-else" }), "audience"),
+        (
+            json!({ "sub": "f3a1", "iss": "http://evil.test" }),
+            "issuer",
+        ),
+        (
+            json!({ "sub": "f3a1", "nonce": "n" }),
+            "a nonce: an ID token",
+        ),
+        (json!({ "sub": "f3a1", "events": null }), "no logout event"),
+        (
+            json!({ "sub": "f3a1", "events": { "other": {} } }),
+            "another event",
+        ),
+        (json!({ "iat": null, "sub": "f3a1" }), "no iat"),
+        (json!({}), "neither sub nor sid"),
+    ] {
+        let token = api.idp.logout_token(claims);
+        let reply = api.backchannel_logout(&token).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{why}");
+        assert_eq!(reply.body["error"], "invalid_request", "{why}");
+    }
+    // Not signed by the provider.
+    let token = api.idp.logout_token(json!({ "sub": "f3a1" }));
+    let (head, rest) = token.split_once('.').unwrap();
+    let (_, sig) = rest.split_once('.').unwrap();
+    let forged = format!(
+        "{head}.{}.{sig}",
+        base64::Engine::encode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            br#"{"sub":"f3a1","aud":"sewers","iss":"x","iat":1,"events":{"http://schemas.openid.net/event/backchannel-logout":{}}}"#
+        )
+    );
+    assert_eq!(
+        api.backchannel_logout(&forged).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        api.backchannel_logout("not-a-jwt").await.status,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(api.status_of(&session).await, StatusCode::OK);
+}

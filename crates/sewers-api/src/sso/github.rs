@@ -141,6 +141,8 @@ impl Github {
             username: user.login,
             groups,
             id_token: None,
+            sub: None,
+            sid: None,
         })
     }
 

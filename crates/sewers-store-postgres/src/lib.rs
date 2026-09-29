@@ -2162,6 +2162,48 @@ impl MetadataStore for PgStore {
             .collect()
     }
 
+    async fn revoke_sessions(
+        &self,
+        key: &str,
+        at: chrono::DateTime<chrono::Utc>,
+        until: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), StoreError> {
+        sqlx::query("DELETE FROM session_revocations WHERE until <= now()")
+            .execute(&self.pool)
+            .await
+            .map_err(backend)?;
+        sqlx::query(
+            "INSERT INTO session_revocations (key, at, until) SELECT $1, $2, $3 WHERE $3 > now()
+             ON CONFLICT (key) DO UPDATE SET
+                 at = GREATEST(session_revocations.at, EXCLUDED.at),
+                 until = GREATEST(session_revocations.until, EXCLUDED.until)",
+        )
+        .bind(key)
+        .bind(at)
+        .bind(until)
+        .execute(&self.pool)
+        .await
+        .map_err(backend)?;
+        Ok(())
+    }
+    async fn session_revocations(&self) -> Result<Vec<sewers_core::SessionRevocation>, StoreError> {
+        sqlx::query(
+            "SELECT key, at, until FROM session_revocations WHERE until > now()
+             ORDER BY key COLLATE \"C\"",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(backend)?
+        .into_iter()
+        .map(|row| {
+            Ok(sewers_core::SessionRevocation {
+                key: row.try_get("key").map_err(backend)?,
+                at: row.try_get("at").map_err(backend)?,
+                until: row.try_get("until").map_err(backend)?,
+            })
+        })
+        .collect()
+    }
     async fn claim_notification(&self, key: &str) -> Result<bool, StoreError> {
         let inserted = sqlx::query(
             "INSERT INTO notification_claims (key, claimed_at) VALUES ($1, now())

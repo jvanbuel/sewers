@@ -109,6 +109,31 @@ impl FakeIdp {
         self.inner.lock().unwrap().cloud_identity_calls
     }
 
+    /// A back-channel logout token for `claims` (`iss`, `aud`, `iat`,
+    /// `jti` and the logout event filled in; null removes one), signed with
+    /// the provider's key.
+    pub fn logout_token(&self, claims: Value) -> String {
+        let now = chrono::Utc::now().timestamp();
+        let mut token = json!({
+            "iss": self.issuer, "aud": CLIENT_ID, "iat": now, "exp": now + 120,
+            "jti": format!("jti-{now}"),
+            "events": { "http://schemas.openid.net/event/backchannel-logout": {} },
+        });
+        for (k, v) in claims.as_object().unwrap() {
+            if v.is_null() {
+                token.as_object_mut().unwrap().remove(k);
+            } else {
+                token[k] = v.clone();
+            }
+        }
+        let mut head = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+        head.kid = Some("test-key".into());
+        let key =
+            jsonwebtoken::EncodingKey::from_rsa_pem(include_bytes!("../fixtures/idp-key.pem"))
+                .unwrap();
+        jsonwebtoken::encode(&head, &token, &key).unwrap()
+    }
+
     /// Who signed out here (their `sub`), in order.
     pub fn signed_out(&self) -> Vec<String> {
         self.inner.lock().unwrap().signed_out.clone()

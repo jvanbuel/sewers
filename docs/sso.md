@@ -98,6 +98,10 @@ remove the account and add it again. The root token
    `username_claim: preferred_username`.
 4. For `sign_out_at_provider`: *Valid post logout redirect URIs*
    `https://sewers.example.com/`.
+5. So that signing out of Keycloak (or an admin ending the session) signs
+   out of sewers: *Backchannel logout URL*
+   `https://sewers.example.com/api/v1/auth/sso/keycloak/backchannel-logout`,
+   *Backchannel logout session required* on.
 
 `scripts/keycloak-test.sh` signs in through a real Keycloak (in Docker)
 with the realm in `crates/sewers-api/tests/fixtures/keycloak-realm.json`.
@@ -198,5 +202,11 @@ to `<public_url>/`: register that as a post-logout redirect URL (below).
 That ends their session in every application using the provider, so it
 is off by default. Google and GitHub don't offer it.
 
-The provider can't sign people out of sewers: a session lasts until it
-expires (`session_hours`).
+The provider can sign people out of sewers too, where it supports
+OpenID Connect back-channel logout (Keycloak, Auth0, Ping, among
+others): register
+`https://sewers.example.com/api/v1/auth/sso/<id>/backchannel-logout` as
+the client's back-channel logout URL (with the session required, so
+signing out on one device ends only that session). sewers then ends the
+session within a second. Entra ID, Okta, Google and GitHub don't offer
+it: there, a session lasts until it expires (`session_hours`).

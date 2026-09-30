@@ -6,7 +6,9 @@ tasks:
   - id: fix
     run:
       type: process
-      command: [sh, -c, 'm="${TMPDIR:-/tmp}/sewers-e2e-$SEWERS_RUN_ID"; if [ -f "$m" ]; then echo fixed; else touch "$m"; echo broken; exit 1; fi']
+      # The attempt number says whether this is the first attempt: no marker
+      # file, whose name every attempt would have to agree on.
+      command: [sh, -c, 'if [ "$SEWERS_TRY_NUMBER" -gt 1 ]; then echo fixed; else echo broken; exit 1; fi']
   - id: after
     depends_on: [fix]
     run: { type: process, command: [sh, -c, "echo after"] }

@@ -171,9 +171,10 @@ tasks:
   - id: extract
     run:
       type: process
-      command: [sh, -c, "echo extracting"]   # argv, no implicit shell
+      command: [sh, -c, "echo extracting"]   # argv, no implicit shell; a path (./x.sh) is relative to the YAML file
       env: { REGION: eu }
-      cwd: work                               # relative to the YAML file
+      inherit_env: [PATH]                     # the scheduler's variables it may see (default: none; see below)
+      cwd: work                               # relative to the YAML file (default: the attempt's scratch directory)
       kill_grace: 30s                         # on timeout/cancel: SIGTERM, then SIGKILL after this (default 10s)
 
   - id: transform
@@ -294,6 +295,16 @@ editing the environment file doesn't change any DAG's version. Loading a
 DAG still checks each task with the environment filled in (a task missing
 a setting the environment should give fails at once), and settings for a
 runner type that doesn't exist stop sewers at startup.
+
+The environment file is also where a deployment lets process tasks see
+some of the scheduler's own variables, which they otherwise don't (see
+[What a task sees](#what-a-task-sees)):
+
+```yaml
+runners:
+  process:
+    inherit_env: [PATH, LANG, TZ]
+```
 
 ### Trigger rules
 
@@ -464,7 +475,8 @@ the current version changes nothing.
   `materialize` on the assets the DAG writes), through the
   REST API, e.g. from CI, which needs neither database access nor, for DAG
   programs, Python or Node on the schedulers' hosts.
-- **Paths.** Relative paths in a DAG (`module:`, `cwd:`) are resolved by
+- **Paths.** Relative paths in a DAG (`module:`, `cwd:`, a program given
+  as a path in `command:`) are resolved by
   whoever stores it: the API against its `--dag-root` (env
   `SEWERS_DAG_ROOT`, default its working directory), which is where the
   schedulers find the files DAGs name; `push` to `--db` against each file's
@@ -835,6 +847,7 @@ business. Two variables make that easy:
 | `SEWERS_ATTEMPT_ID` | Names this attempt (`sewers-` and 16 hex digits); the same one a plugin names its Job or container after. |
 | `SEWERS_PARTITION`, `SEWERS_PARTITION_START`, `SEWERS_PARTITION_END` | For partitioned runs: the partition key, and for time partitions its window. |
 | `SEWERS_PARAM_<NAME>` | Each of the run's [params](#run-parameters), defaults filled in. |
+| `SEWERS_CONTEXT` | Process tasks: a JSON file with the same facts, typed (`run_id`, `task_id`, `try_number`, `attempt_id`, `logical_time`, `partition` with `key`, `start`, `end`, `params`), and the attempt's `scratch_dir`. |
 
 So:
 
@@ -845,6 +858,29 @@ So:
   the destination accept a write for `(run, task)` only if its
   `SEWERS_TRY_NUMBER` is at least the highest one seen, so a stale attempt
   can't overwrite a newer one.
+
+### What a task sees
+
+A process task starts with **none of the scheduler's environment**: not
+its `PATH` or `HOME`, not the database URL, API token or cloud
+credentials the scheduler itself runs with. It sees its DAG's `env:`, the
+`SEWERS_*` variables above, `TMPDIR`, and only those of the scheduler's
+variables its `inherit_env` names (set it in the [environment
+file](#environment-files-where-per-environment), for every task, or on a
+task). Programs named without a path are still found on the scheduler's
+`PATH`, and `sh` has its own default one; a task that runs tools from
+elsewhere, or needs `HOME`, says so with `inherit_env`.
+
+Each attempt gets its own **scratch directory**, readable only by the
+scheduler's user: its `TMPDIR`, its working directory unless `cwd` says
+otherwise, and where `$SEWERS_CONTEXT` is. It is created empty for the
+attempt and removed when the attempt ends, however it ends, so nothing an
+attempt leaves there reaches the next one: state that should outlive an
+attempt belongs somewhere the task owns (and whether this is a retry is
+`SEWERS_TRY_NUMBER`'s to say). Wasm tasks already see only what they are
+given (`env:`, `preopens:`), and Docker and Kubernetes tasks run in their
+own containers. See `docs/design/no-ghosts.md` for why, and what comes
+next.
 
 ### No orphaned task processes
 
@@ -913,10 +949,9 @@ to `run()` for each attempt. A store implementation should pass
 
 ## Not yet implemented
 
-- Closed task environments, asset locations and workload identity (a
-  signed token per attempt instead of inherited credentials): proposed
-  in docs/design/no-ghosts.md. Today process tasks and plugins inherit
-  the scheduler's environment.
+- Asset locations, workload identity (a signed token per attempt instead
+  of credentials), and the context file and scratch directory for Wasm,
+  Docker and Kubernetes tasks: proposed in docs/design/no-ghosts.md.
 - Killing task processes that both leave their process group and clear
   their environment (or change user), on a timeout or cancellation, or
   any on macOS; on scheduler death the service's control group or

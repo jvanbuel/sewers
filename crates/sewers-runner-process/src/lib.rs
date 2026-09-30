@@ -3,7 +3,8 @@
 //! ```yaml
 //! run:
 //!   type: process
-//!   command: [sh, -c, "echo hi"]   # argv; no implicit shell
+//!   command: [sh, -c, "echo hi"]   # argv; no implicit shell; a program
+//!                                  # given as a path is next to the DAG
 //!   env: { REGION: eu }
 //!   cwd: work                      # relative to the DAG file
 //!   kill_grace: 30s                # SIGTERM to SIGKILL (default 10s)
@@ -36,6 +37,11 @@ pub struct ProcessConfig {
     /// Environment variables, next to the `SEWERS_*` ones.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// Variables of the scheduler's own environment the task may see (say
+    /// `PATH`), by name; usually set in the environment file. A task sees
+    /// none of the scheduler's variables otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inherit_env: Vec<String>,
     /// Working directory, relative to the DAG file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<PathBuf>,
@@ -71,6 +77,14 @@ impl TaskRunner for ProcessRunner {
         if let Some(cwd) = &mut spec.cwd {
             resolve_path(cwd, base_dir);
         }
+        // A program given as a path is next to the DAG, like `cwd`; a bare
+        // name is looked up on PATH.
+        let program = &mut spec.command[0];
+        if program.contains('/') {
+            let mut path = PathBuf::from(&*program);
+            resolve_path(&mut path, base_dir);
+            *program = path.to_string_lossy().into_owned();
+        }
         *config = to_config(&spec);
         Ok(())
     }
@@ -97,21 +111,40 @@ async fn run_process(spec: &ProcessConfig, ctx: &TaskContext) -> TaskOutcome {
         Err(e) => return TaskOutcome::failed(format!("cannot open log file: {e}")),
     };
 
+    // Dropped after `attempt` (declared before it), so the processes are
+    // signalled before their directory goes.
+    let scratch = match Scratch::create(ctx) {
+        Ok(s) => s,
+        Err(e) => {
+            return TaskOutcome::failed(format!(
+                "cannot create scratch directory {}: {e}",
+                scratch_dir(ctx).display()
+            ));
+        }
+    };
+
     let (program, args) = spec
         .command
         .split_first()
         .expect("prepare() rejects empty commands");
     let mut cmd = Command::new(program);
+    // Nothing of the scheduler's environment but what `inherit_env` names.
+    cmd.env_clear();
+    for name in &spec.inherit_env {
+        if let Some(value) = std::env::var_os(name) {
+            cmd.env(name, value);
+        }
+    }
     cmd.args(args)
         .envs(&spec.env)
         .envs(ctx.env())
+        .env("TMPDIR", &scratch.0)
+        .env("SEWERS_CONTEXT", scratch.context_file())
         .stdin(Stdio::null())
         .stdout(log)
         .stderr(stderr)
         .kill_on_drop(true);
-    if let Some(cwd) = &spec.cwd {
-        cmd.current_dir(cwd);
-    }
+    cmd.current_dir(spec.cwd.as_deref().unwrap_or(&scratch.0));
     // Lead a new process group so timeouts and cancellation can take down
     // everything the task spawned, not just the direct child.
     #[cfg(unix)]
@@ -169,6 +202,54 @@ async fn run_process(spec: &ProcessConfig, ctx: &TaskContext) -> TaskOutcome {
             format!("process exited with {s}"),
         ),
         Err(e) => TaskOutcome::failed(format!("failed to wait for process: {e}")),
+    }
+}
+
+/// The attempt's own directory: its `TMPDIR`, its working directory
+/// unless `cwd` says otherwise, and where its `context.json` is. Created
+/// fresh for the attempt and removed when it ends.
+pub fn scratch_dir(ctx: &TaskContext) -> PathBuf {
+    std::env::temp_dir()
+        .join("sewers-scratch")
+        .join(ctx.attempt_id())
+}
+
+/// An attempt's scratch directory, removed when this is dropped: when the
+/// attempt ends, however it ends.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    /// Creates the directory (only the scheduler's user may enter it),
+    /// replacing what an earlier start of the same attempt may have left,
+    /// and writes `context.json` into it.
+    fn create(ctx: &TaskContext) -> std::io::Result<Self> {
+        let dir = scratch_dir(ctx);
+        if let Some(parent) = dir.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        match std::fs::remove_dir_all(&dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&dir)?;
+        let scratch = Self(dir);
+        let mut context = ctx.context();
+        context["scratch_dir"] = scratch.0.to_string_lossy().into_owned().into();
+        std::fs::write(scratch.context_file(), context.to_string())?;
+        Ok(scratch)
+    }
+
+    fn context_file(&self) -> PathBuf {
+        self.0.join("context.json")
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -423,6 +504,21 @@ mod tests {
     }
 
     #[test]
+    fn prepare_resolves_a_relative_program_but_not_one_found_on_path() {
+        let program = |yaml: &str| {
+            let mut c = cfg(yaml);
+            ProcessRunner.prepare(&mut c, Path::new("/dags")).unwrap();
+            parse_config::<ProcessConfig>(&c).unwrap().command[0].clone()
+        };
+        // A path: next to the DAG, not wherever the scheduler was started.
+        assert_eq!(program("command: [./load.sh]\n"), "/dags/./load.sh");
+        assert_eq!(program("command: [bin/load]\n"), "/dags/bin/load");
+        assert_eq!(program("command: [/usr/bin/env]\n"), "/usr/bin/env");
+        // A bare name is looked up on PATH, as before.
+        assert_eq!(program("command: [sh]\n"), "sh");
+    }
+
+    #[test]
     fn prepare_rejects_bad_configs() {
         for (yaml, needle) in [
             ("command: []\n", "empty"),
@@ -469,6 +565,7 @@ mod tests {
             command: vec!["sh".into(), "-c".into(), script.into()],
             env: [("GREETING".to_string(), "hi".to_string())].into(),
             cwd: None,
+            inherit_env: Vec::new(),
             kill_grace: None,
         }
     }
@@ -486,6 +583,106 @@ mod tests {
         let log = std::fs::read_to_string(&c.log_path).unwrap();
         assert!(log.contains("hi t 2"), "{log}");
         assert!(log.contains("oops"), "{log}");
+    }
+
+    /// The names of the variables a task saw, from `env` in its log.
+    fn seen(log: &str) -> BTreeMap<String, String> {
+        log.lines()
+            .filter_map(|l| l.split_once('='))
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_task_sees_none_of_the_schedulers_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx(dir.path(), None);
+        assert_eq!(run_process(&sh("env"), &c).await, TaskOutcome::Success);
+        let env = seen(&std::fs::read_to_string(&c.log_path).unwrap());
+        // The test runner has these; the task doesn't.
+        for name in ["PATH", "HOME", "CARGO"] {
+            assert!(!env.contains_key(name), "{name} leaked: {env:?}");
+        }
+        // Only what sewers and the DAG gave it (and what `sh` sets itself).
+        for name in env.keys() {
+            assert!(
+                name.starts_with("SEWERS_")
+                    || ["GREETING", "TMPDIR", "PWD", "OLDPWD", "SHLVL", "_"]
+                        .contains(&name.as_str()),
+                "unexpected {name}: {env:?}"
+            );
+        }
+        assert_eq!(env["GREETING"], "hi");
+        assert_eq!(env["SEWERS_TASK_ID"], "t");
+    }
+
+    #[tokio::test]
+    async fn inherit_env_lets_named_variables_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx(dir.path(), None);
+        let mut spec = sh("env");
+        spec.inherit_env = vec!["PATH".into(), "SEWERS_TEST_NOT_SET_ANYWHERE".into()];
+        assert_eq!(run_process(&spec, &c).await, TaskOutcome::Success);
+        let env = seen(&std::fs::read_to_string(&c.log_path).unwrap());
+        assert_eq!(env["PATH"], std::env::var("PATH").unwrap());
+        assert!(!env.contains_key("SEWERS_TEST_NOT_SET_ANYWHERE"));
+        assert!(!env.contains_key("HOME"));
+    }
+
+    #[tokio::test]
+    async fn each_attempt_works_in_its_own_scratch_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx(dir.path(), None);
+        let scratch = scratch_dir(&c);
+        let out = run_process(&sh("pwd; echo tmp=$TMPDIR; touch \"$TMPDIR/left\""), &c).await;
+        assert_eq!(out, TaskOutcome::Success);
+        let log = std::fs::read_to_string(&c.log_path).unwrap();
+        let mut lines = log.lines();
+        let pwd = lines.next().unwrap();
+        let tmp = lines.next().unwrap().strip_prefix("tmp=").unwrap();
+        assert_eq!(Path::new(tmp), scratch, "{log}");
+        assert_eq!(pwd, tmp, "works in it unless told otherwise: {log}");
+        assert!(!scratch.exists(), "removed when the attempt ends");
+
+        // Another attempt of the same task: another directory.
+        let mut next = c.clone();
+        next.try_number += 1;
+        assert_ne!(scratch_dir(&next), scratch);
+    }
+
+    #[tokio::test]
+    async fn a_given_cwd_wins_but_tmpdir_is_still_the_attempts() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx(dir.path(), None);
+        let mut spec = sh("pwd; echo $TMPDIR");
+        spec.cwd = Some(dir.path().to_owned());
+        assert_eq!(run_process(&spec, &c).await, TaskOutcome::Success);
+        let log = std::fs::read_to_string(&c.log_path).unwrap();
+        let mut lines = log.lines();
+        assert_eq!(Path::new(lines.next().unwrap()), dir.path());
+        assert_eq!(Path::new(lines.next().unwrap()), scratch_dir(&c));
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_attempts_scratch_directory_is_removed_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx(dir.path(), Some(Duration::from_millis(300)));
+        let out = run_process(&sh("sleep 30"), &c).await;
+        assert!(matches!(out, TaskOutcome::Failed(ref f) if f.kind == FailureKind::Timeout));
+        assert!(!scratch_dir(&c).exists());
+    }
+
+    #[tokio::test]
+    async fn the_context_file_says_what_the_attempt_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx(dir.path(), None);
+        let out = run_process(&sh("cat \"$SEWERS_CONTEXT\""), &c).await;
+        assert_eq!(out, TaskOutcome::Success);
+        let log = std::fs::read_to_string(&c.log_path).unwrap();
+        let context: serde_json::Value = serde_json::from_str(&log).unwrap();
+        let mut expected = c.context();
+        expected["scratch_dir"] = scratch_dir(&c).to_string_lossy().into_owned().into();
+        assert_eq!(context, expected);
     }
 
     #[tokio::test]
@@ -516,6 +713,7 @@ mod tests {
             command: vec!["/no/such/program".into()],
             env: Default::default(),
             cwd: None,
+            inherit_env: Vec::new(),
             kill_grace: None,
         };
         let out = run_process(&missing, &ctx(dir.path(), None)).await;
@@ -534,6 +732,7 @@ mod tests {
                 command: vec!["sleep".into(), "30".into()],
                 env: Default::default(),
                 cwd: None,
+                inherit_env: Vec::new(),
                 kill_grace: None,
             },
             &ctx(dir.path(), Some(Duration::from_millis(200))),
@@ -556,6 +755,7 @@ mod tests {
             ],
             env: Default::default(),
             cwd: Some(dir.to_owned()),
+            inherit_env: Vec::new(),
             kill_grace: Some(grace),
         }
     }
@@ -591,6 +791,7 @@ mod tests {
             ],
             env: Default::default(),
             cwd: None,
+            inherit_env: Vec::new(),
             kill_grace: Some(1),
         };
         let start = Instant::now();
@@ -667,6 +868,7 @@ mod tests {
             ],
             env: Default::default(),
             cwd: Some(dir.to_owned()),
+            inherit_env: Vec::new(),
             kill_grace: None,
         }
     }
@@ -711,6 +913,7 @@ mod tests {
             ],
             env: Default::default(),
             cwd: Some(dir.to_owned()),
+            inherit_env: Vec::new(),
             kill_grace: None,
         }
     }
@@ -774,6 +977,7 @@ mod tests {
             ],
             env: Default::default(),
             cwd: Some(dir.path().to_owned()),
+            inherit_env: Vec::new(),
             kill_grace: None,
         };
         assert_eq!(

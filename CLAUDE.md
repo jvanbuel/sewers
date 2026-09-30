@@ -200,5 +200,11 @@ Tests:
 - The UI's accessibility: `web/e2e/a11y.spec.ts` (axe, WCAG 2.2 AA, both
   themes; unverifiable contrast and endless motion fail too). Its look
   and rules: `web/DESIGN.md`.
+- What a process task sees (no ghosts; `docs/design/no-ghosts.md`): none
+  of the scheduler's environment but `inherit_env`'s, its own scratch
+  directory (`TMPDIR`, default working directory, removed afterwards),
+  `$SEWERS_CONTEXT`, and programs given as paths next to the DAG:
+  `crates/sewers-runner-process/src/lib.rs` tests; the context itself:
+  `TaskContext::context` in `crates/sewers-core/src/runner.rs`.
 - Real processes, Wasm and redb together: `crates/sewers/tests/end_to_end.rs`;
   the CLI binary: `crates/sewers/tests/cli.rs`.

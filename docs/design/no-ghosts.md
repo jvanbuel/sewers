@@ -1,8 +1,9 @@
 # No ghosts
 
-Proposal: what a task can reach, how it learns where things are, and who
-decides it may. Not built yet; the phases at the end are the order to
-build it in.
+What a task can reach, how it learns where things are, and who decides
+it may. Partly built: process tasks have a closed environment, a scratch
+directory and a context file (phase 1, first part); the phases at the
+end say what comes next.
 
 ## The idea
 
@@ -77,8 +78,9 @@ post warns about. Three roles, kept apart:
 
 ### A closed environment per attempt
 
-- Process tasks and plugins start from an **empty environment**, plus
-  what the environment file lets through:
+- Process tasks start from an **empty environment**, plus what
+  `inherit_env` names (by default nothing; usually set in the
+  environment file, for every task):
 
   ```yaml
   runners:
@@ -86,11 +88,20 @@ post warns about. Three roles, kept apart:
       inherit_env: [PATH, LANG, TZ]
   ```
 
-  A DAG's `env:` and the `SEWERS_*` variables come on top, as now.
-- Each attempt gets its own **scratch directory**, created before it
-  starts and deleted after it ends (kept on failure for a while, for
-  debugging; see open questions). It is the attempt's working directory
-  when the task names none, and its `TMPDIR`.
+  A DAG's `env:` and the `SEWERS_*` variables come on top, as before.
+  Programs named without a path are still found on the scheduler's
+  `PATH` (sewers resolves the name, the task doesn't get it), and `sh`
+  has its own default; a program given as a path is resolved next to the
+  DAG, like `cwd`, not against wherever the scheduler was started.
+- **Plugins keep the scheduler's environment.** They are part of the
+  deployment, installed by its operator, and need what it has (a
+  kubeconfig, `DOCKER_HOST`); the tasks they start run in containers
+  that don't inherit it.
+- Each attempt gets its own **scratch directory**
+  (`$TMPDIR/sewers-scratch/<attempt id>` of the scheduler, mode 0700),
+  created empty before it starts and removed when it ends, however it
+  ends (a failed attempt's too, for now; see open questions). It is the
+  attempt's working directory when the task names none, and its `TMPDIR`.
 - A **context file** in the scratch directory, `$SEWERS_CONTEXT` (JSON),
   holds everything sewers resolved for the attempt: ids, logical time,
   partition, params, inputs, outputs, the token file. The `SEWERS_*`
@@ -224,13 +235,15 @@ post warns about. Three roles, kept apart:
 
 Each test-first, as usual.
 
-1. **Closed environment, scratch directory, context file.** Tests: a
-   process task sees none of the scheduler's variables except
-   `inherit_env`; gets its own `TMPDIR` and working directory, gone after
-   the attempt; reads its ids and params from `$SEWERS_CONTEXT`. The same
-   for plugins (a scripted plugin in `sewers-runner-plugin/tests`), and
-   the SDKs' `context()`. Fix the e2e `fixable` DAG to keep its marker
-   somewhere it owns.
+1. **Closed environment, scratch directory, context file.** Done for
+   process tasks (`sewers-runner-process` tests: a task sees none of the
+   scheduler's variables but `inherit_env`'s; gets its own `TMPDIR` and
+   working directory, gone after the attempt, timed out or not; reads
+   `$SEWERS_CONTEXT`; a relative program is next to the DAG), and the
+   e2e `fixable` DAG asks `SEWERS_TRY_NUMBER` instead of a marker in
+   `/tmp`. Still to do: the scratch directory and context file for Wasm
+   (preopened), Docker (mounted) and Kubernetes (a volume), and the SDKs'
+   `context()`.
 2. **Push-time name checks and recorded dispatch settings.** Conformance
    and API tests for unknown pools and dangling asset schedules;
    scheduler tests that an attempt records what it was dispatched with.
@@ -248,9 +261,10 @@ Each test-first, as usual.
 
 - How long to keep a failed attempt's scratch directory, and whether its
   contents belong in the log store.
-- Whether `inherit_env` should default to `[PATH]` or to nothing, and
-  how to phase the change in for existing deployments (a release that
-  warns about tasks reading inherited variables first?).
+- Decided: `inherit_env` defaults to nothing. Deployments whose tasks
+  relied on the scheduler's variables list them in the environment file;
+  DAGs stored with a relative program (`./load.sh`) before programs were
+  resolved next to the DAG need pushing again.
 - Whether a location template needs more than `{partition}` (a run's
   logical date, say), or whether that is the partition's job.
 - Token audiences per target, or one audience for all.

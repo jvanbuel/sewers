@@ -129,6 +129,10 @@ class ProcessRun(TypedDict):
     cwd: NotRequired[str | None]
     #: Environment variables, next to the `SEWERS_*` ones.
     env: NotRequired[dict[str, str]]
+    #: Variables of the scheduler's own environment the task may see (say
+    #: `PATH`), by name; usually set in the environment file. A task sees
+    #: none of the scheduler's variables otherwise.
+    inherit_env: NotRequired[list[str]]
     #: On a timeout or cancellation, how long the task has between SIGTERM
     #: and SIGKILL to clean up (default 10s).
     kill_grace: NotRequired[int | str | None]
@@ -553,6 +557,7 @@ def process(
     *,
     cwd: str | None = None,
     env: dict[str, str] | None = None,
+    inherit_env: list[str] | None = None,
     kill_grace: int | str | None = None,
 ) -> ProcessRun:
     """Runs a program on the scheduler's host, in its own process group.
@@ -563,6 +568,9 @@ def process(
         command: Program followed by its arguments. Not interpreted by a shell.
         cwd: Working directory, relative to the DAG file.
         env: Environment variables, next to the `SEWERS_*` ones.
+        inherit_env: Variables of the scheduler's own environment the task may see (say
+            `PATH`), by name; usually set in the environment file. A task sees
+            none of the scheduler's variables otherwise.
         kill_grace: On a timeout or cancellation, how long the task has between SIGTERM
             and SIGKILL to clean up (default 10s).
     """
@@ -570,6 +578,7 @@ def process(
         "command": command,
         "cwd": cwd,
         "env": env,
+        "inherit_env": inherit_env,
         "kill_grace": kill_grace,
     }
     return cast(ProcessRun, _run("process", settings))

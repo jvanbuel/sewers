@@ -102,6 +102,32 @@ impl TaskContext {
         env
     }
 
+    /// What an attempt is, as JSON: the file a runner hands its task as
+    /// `$SEWERS_CONTEXT` (runners may add their own entries, such as the
+    /// scratch directory). The same facts as [`TaskContext::env`], typed.
+    pub fn context(&self) -> serde_json::Value {
+        let time = |t: &chrono::DateTime<chrono::Utc>| {
+            t.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
+        };
+        let partition = self.partition.as_ref().map(|p| {
+            let mut v = serde_json::json!({ "key": p.key });
+            if let Some(w) = &p.window {
+                v["start"] = time(&w.start).into();
+                v["end"] = time(&w.end).into();
+            }
+            v
+        });
+        serde_json::json!({
+            "run_id": self.run_id,
+            "task_id": self.task_id,
+            "try_number": self.try_number,
+            "attempt_id": self.attempt_id(),
+            "logical_time": time(&self.logical_time),
+            "partition": partition,
+            "params": self.params,
+        })
+    }
+
     /// Creates (truncating) the attempt's log file and its directory.
     pub fn create_log_file(&self) -> std::io::Result<File> {
         if let Some(dir) = self.log_path.parent() {
@@ -494,6 +520,37 @@ mod tests {
             partition: None,
             params: Default::default(),
         }
+    }
+
+    #[test]
+    fn the_context_says_what_the_attempt_is() {
+        let mut c = ctx();
+        c.params = [("days".to_owned(), "7".to_owned())].into();
+        c.partition = Some(crate::partition::Partition {
+            key: "2026-09-24".into(),
+            window: Some(crate::partition::Window {
+                start: "2026-09-24T00:00:00Z".parse().unwrap(),
+                end: "2026-09-25T00:00:00Z".parse().unwrap(),
+            }),
+        });
+        assert_eq!(
+            c.context(),
+            serde_json::json!({
+                "run_id": "r",
+                "task_id": "t",
+                "try_number": 1,
+                "attempt_id": c.attempt_id(),
+                "logical_time": "2026-09-24T12:00:00Z",
+                "partition": {
+                    "key": "2026-09-24",
+                    "start": "2026-09-24T00:00:00Z",
+                    "end": "2026-09-25T00:00:00Z",
+                },
+                "params": { "days": "7" },
+            })
+        );
+        // Unpartitioned: no partition, rather than a guess.
+        assert_eq!(ctx().context()["partition"], serde_json::Value::Null);
     }
 
     #[test]

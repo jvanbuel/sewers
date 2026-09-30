@@ -459,6 +459,13 @@
               "description": "Environment variables, next to the `SEWERS_*` ones.",
               "type": "object"
             },
+            "inherit_env": {
+              "description": "Variables of the scheduler's own environment the task may see (say\n`PATH`), by name; usually set in the environment file. A task sees\nnone of the scheduler's variables otherwise.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "kill_grace": {
               "anyOf": [
                 {

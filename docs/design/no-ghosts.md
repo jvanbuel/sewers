@@ -1,0 +1,259 @@
+# No ghosts
+
+Proposal: what a task can reach, how it learns where things are, and who
+decides it may. Not built yet; the phases at the end are the order to
+build it in.
+
+## The idea
+
+Dan Gohman's "No ghosts!" (blog.sunfishcode.online/no-ghosts, 2022) calls
+a resource referenced by plain data (a string, a number, where copies
+made independently are interchangeable) a *ghost*, and names what goes
+wrong with them:
+
+- **They leak.** Whoever has the string has the access.
+- **They drift.** The name outlives, or stops matching, what it named.
+- **They collide.** Two parts of a system pick the same name.
+
+The remedy is handles: pass exactly the resource that's needed, not a
+name to be looked up in some ambient namespace, and never a coarse
+handle ("root", "the whole environment") where a fine one would do.
+
+A scheduler can't give a Linux process a true handle to an S3 prefix. The
+rule sewers can follow: **names at the edges, checked once; handles
+inside.** A name is resolved by one owner, checked at push, and the task
+is given what was resolved and granted, never left to resolve it itself
+against whatever is around at run time.
+
+The Wasm runner already works this way: no inherited environment, no
+network, and only the directories preopened for it.
+
+## The ghosts today
+
+- **The whole environment.** The process runner doesn't clear the
+  environment (`crates/sewers-runner-process/src/lib.rs`), so every task
+  inherits the scheduler's: its API token, database URL, the log store's
+  cloud credentials. Plugins are spawned the same way. Tasks run in the
+  scheduler's working directory and share `/tmp` (the e2e `fixable` DAG
+  keeps a marker in `/tmp` named after the run id: a textbook ghost).
+- **Assets are names with nothing behind them.** `lake/orders` has no
+  location; each task hardcodes its paths, so key and data can drift
+  apart. A successful task's declared outputs are recorded as
+  materialized without anything checking they were written. An asset
+  schedule may name an asset nobody declares; nothing flags it, and the
+  DAG just never runs.
+- **No secrets.** Credentials reach tasks as plaintext in `env:`, or
+  inherited from the scheduler.
+- **Names checked late.** An unknown pool fails the task at dispatch.
+  Environment-file settings (Kubernetes context and namespace, Docker
+  network) are read afresh at each dispatch, so a retry can land
+  somewhere its first attempt didn't, and nothing records where an
+  attempt actually went.
+
+Not ghosts, or harmless ones: DAG ids, asset keys and pool names as
+*identifiers* people read and write in policies. Names are the right tool
+there, as long as one registry owns each and every boundary checks it.
+
+## Who owns what
+
+The scheduler owns nothing but its own state (runs, attempts, schedules,
+logs). If it resolved every location and handed out every credential it
+would be the ambient authority over everything, the coarse handle the
+post warns about. Three roles, kept apart:
+
+1. **Owning a resource.** Buckets, tables, clusters and secrets belong to
+   whoever provisions them, in their own tools (Terraform, cloud IAM,
+   Vault). sewers never creates them or holds standing credentials for
+   them.
+2. **Claiming an asset.** Who may produce an asset is a policy decision
+   made by people; sewers records and enforces it. This mostly exists: one
+   producer per asset, and pushing a DAG that writes an asset needs
+   `materialize` on it. Claims extend to locations (below).
+3. **Proving who is asking.** sewers attests *which attempt of which task
+   of which DAG* is calling, and the resource's owner decides, in their
+   own IAM, what that identity may do. sewers vouches; it doesn't grant.
+
+## Decisions
+
+### A closed environment per attempt
+
+- Process tasks and plugins start from an **empty environment**, plus
+  what the environment file lets through:
+
+  ```yaml
+  runners:
+    process:
+      inherit_env: [PATH, LANG, TZ]
+  ```
+
+  A DAG's `env:` and the `SEWERS_*` variables come on top, as now.
+- Each attempt gets its own **scratch directory**, created before it
+  starts and deleted after it ends (kept on failure for a while, for
+  debugging; see open questions). It is the attempt's working directory
+  when the task names none, and its `TMPDIR`.
+- A **context file** in the scratch directory, `$SEWERS_CONTEXT` (JSON),
+  holds everything sewers resolved for the attempt: ids, logical time,
+  partition, params, inputs, outputs, the token file. The `SEWERS_*`
+  variables stay, for scripts; the SDKs read the file
+  (`sewers.context()`, typed, generated from the schema like the DAG
+  types).
+- Docker and Kubernetes already don't inherit the host environment; the
+  change there is the scratch directory (a mounted volume) and the
+  context file.
+
+### Assets with locations, as claims
+
+- An asset may declare **where it lives**, in the producing DAG's
+  `outputs:` or an asset file:
+
+  ```yaml
+  outputs:
+    - key: lake/orders
+      location: s3://lake/orders/{partition}/
+  ```
+
+  A location is a URI template; `{partition}` is the only variable.
+  Assets without one keep working as today.
+- A location is part of the **claim**: registering a DAG (push) rejects
+  a location that overlaps another asset's (one a prefix of the other),
+  as it rejects a second producer today. This is the collision check.
+- The context file gives each attempt its inputs' and outputs' resolved
+  locations, so a task writes where its asset says, not where its code
+  happens to say. A Wasm task gets the output's local directory
+  preopened, which is a real handle.
+- A task may **report what it wrote** (a file next to the context), and a
+  DAG may require it (`outputs: {report: required}`): a success that
+  doesn't report an output fails. Without the requirement, success
+  implies materialization, as now.
+- Knowing where an asset is doesn't let a task write there: that is the
+  identity's job.
+
+### Workload identity: a token per attempt
+
+- sewers **issues** a short-lived signed token (an OIDC ID token, JWT)
+  per attempt, with claims `dag`, `task`, `run`, `attempt`, `try` and
+  `outputs`, and audiences from the environment file. Keys live in the
+  store (like the session secret) or in a KMS; rotation keeps the old
+  public key published until its tokens have expired.
+- The **issuer URL** serves the discovery document and the public keys
+  (JWKS). AWS and Azure fetch them over public HTTPS; the scheduler
+  needn't be public, as the two documents can be published as static
+  files (a bucket, a CDN), as self-managed Kubernetes clusters do for
+  service-account tokens. Vault takes the public keys directly. (Check
+  whether GCP workload identity federation accepts an uploaded JWKS.)
+- The token is written to a file in the scratch directory, and the
+  variables the cloud SDKs already read are set, so tasks need no code:
+
+  | Target | Variables |
+  |---|---|
+  | AWS | `AWS_WEB_IDENTITY_TOKEN_FILE`, `AWS_ROLE_ARN` (AssumeRoleWithWebIdentity) |
+  | GCP | `GOOGLE_APPLICATION_CREDENTIALS` → an external-account config reading the file |
+  | Azure | `AZURE_FEDERATED_TOKEN_FILE`, `AZURE_CLIENT_ID`, `AZURE_TENANT_ID` |
+  | Vault | JWT auth with the token; also the way to databases (short-lived credentials) |
+  | Your own services | verify against the JWKS |
+
+- **Refresh.** Tokens live minutes, tasks hours. sewers rewrites the file
+  (atomically, by rename, in a directory so bind mounts see it) before
+  it expires, for as long as the attempt runs; the SDKs re-read it when
+  their credentials expire. The kubelet does the same for pods.
+- **Configuration**, in the environment file; the resource owner's own
+  policy decides what each role may do:
+
+  ```yaml
+  identity:
+    issuer: https://oidc.example.com/sewers
+    ttl: 15m
+    aws:   { role: "arn:aws:iam::123456789012:role/sewers-{dag}" }
+    vault: { address: https://vault.internal, role: "sewers-{dag}" }
+  ```
+
+- **Only what the store knows.** sewers issues a token only for an
+  attempt it has started, with claims copied from the stored run and DAG
+  version, never from the request. Every issued token is logged
+  (attempt, claims, expiry), and shown on the attempt in the UI.
+- **Secret references** remain for systems that can't federate:
+  `secrets: {DB_PASSWORD: {k8s: db-creds/password}}` or `{vault: …}`,
+  resolved *at the target* (a `secretKeyRef` in the pod; the Vault
+  agent), so the value never passes through sewers. Plaintext in `env:`
+  keeps working, with a warning at push for names that look like
+  secrets.
+
+### Per runner
+
+| Runner | How the token and context arrive | What isolates them |
+|---|---|---|
+| process | files in the attempt's scratch directory | the Unix user (see below) |
+| docker | the scratch directory mounted into that container only | the container |
+| wasm | the scratch directory preopened | the sandbox (without network, tokens are mostly moot) |
+| Kubernetes | the same files in a volume, **or** the cluster's own workload identity with a service account per DAG | the pod |
+| remote workers (future) | the worker asks sewers for its attempt's token, as itself; sewers only issues for attempts it assigned to that worker | the worker's machine |
+
+### Names checked at push, and attempts that say where they went
+
+- Registering a DAG rejects an unknown pool, and an asset schedule on an
+  asset nobody produces or declares. (Pools created later: the push is
+  refused with the pool's name; `sewers pool set` first.)
+- Each attempt records the runner settings it was dispatched with, after
+  the environment file filled them in (context, namespace, image, role),
+  so where it ran is a fact, not a guess from today's file.
+
+## What this doesn't fix
+
+- **Plain processes on a shared host.** They run as one Unix user; a task
+  can read another's token file. On a shared host the host is the trust
+  boundary. Say so plainly; offer a user per DAG (systemd `DynamicUser`,
+  where the scheduler may switch users, with token files readable only
+  by that user); and point sensitive work at Docker or Wasm. Tokens are
+  still far better than what's there today: they expire in minutes, name
+  one attempt, and are logged.
+- **The signing key is the crown jewel.** Whoever holds it can speak as
+  any DAG. Something has to vouch that a process is task X; vouching is
+  narrower than holding every credential, and is bounded by claims only
+  from the store, owners trusting only the claims they choose, short
+  lifetimes, a KMS, and the log of issued tokens.
+- **Machine identity is too coarse.** An EC2 instance profile or GCE's
+  metadata server gives every task on the machine the same access, the
+  coarse handle again. Per-attempt tokens scope per DAG on the same
+  machine; nothing stops a task from calling the metadata server, short
+  of the network (containers, or blocking it on the host).
+- **Local development.** `sewers run` on a laptop has no public issuer:
+  tasks use Vault, or the developer's own credentials let through with
+  `inherit_env`, explicitly, never silently.
+
+## Phases
+
+Each test-first, as usual.
+
+1. **Closed environment, scratch directory, context file.** Tests: a
+   process task sees none of the scheduler's variables except
+   `inherit_env`; gets its own `TMPDIR` and working directory, gone after
+   the attempt; reads its ids and params from `$SEWERS_CONTEXT`. The same
+   for plugins (a scripted plugin in `sewers-runner-plugin/tests`), and
+   the SDKs' `context()`. Fix the e2e `fixable` DAG to keep its marker
+   somewhere it owns.
+2. **Push-time name checks and recorded dispatch settings.** Conformance
+   and API tests for unknown pools and dangling asset schedules;
+   scheduler tests that an attempt records what it was dispatched with.
+3. **Asset locations as claims.** Store conformance for overlapping
+   locations (all three backends); locations in the context file;
+   required output reports.
+4. **Tokens.** Issuer and JWKS (API tests verify a token against the
+   published keys, and that claims come from the store); refresh (a
+   long-running fake attempt sees its file replaced before expiry);
+   AWS and Vault configuration, then GCP and Azure; tokens on the
+   attempt in the UI.
+5. **Secret references** for Kubernetes and Vault.
+
+## Open questions
+
+- How long to keep a failed attempt's scratch directory, and whether its
+  contents belong in the log store.
+- Whether `inherit_env` should default to `[PATH]` or to nothing, and
+  how to phase the change in for existing deployments (a release that
+  warns about tasks reading inherited variables first?).
+- Whether a location template needs more than `{partition}` (a run's
+  logical date, say), or whether that is the partition's job.
+- Token audiences per target, or one audience for all.
+- Whether sewers should also verify its own tokens for task-to-sewers
+  calls (a task reporting outputs or artifacts over the API), replacing
+  files in the scratch directory for remote runners.

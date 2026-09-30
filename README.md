@@ -913,6 +913,10 @@ to `run()` for each attempt. A store implementation should pass
 
 ## Not yet implemented
 
+- Closed task environments, asset locations and workload identity (a
+  signed token per attempt instead of inherited credentials): proposed
+  in docs/design/no-ghosts.md. Today process tasks and plugins inherit
+  the scheduler's environment.
 - Killing task processes that both leave their process group and clear
   their environment (or change user), on a timeout or cancellation, or
   any on macOS; on scheduler death the service's control group or

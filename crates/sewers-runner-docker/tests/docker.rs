@@ -222,6 +222,49 @@ async fn a_task_runs_in_a_container_named_after_its_attempt() {
 }
 
 #[tokio::test]
+async fn a_container_gets_its_scratch_directory_and_context() {
+    let Some(d) = Docker::new("context", None) else {
+        return;
+    };
+    let ctx = d.ctx("t", Some(Duration::from_secs(120)));
+    let mut config = d.config(
+        "echo tmp=$TMPDIR; cat \"$SEWERS_CONTEXT\"; echo; touch \"$TMPDIR/left\" && echo wrote",
+    );
+    // Not root: the scratch directory is still the task's to write in.
+    config.insert("user".into(), "1234".into());
+    let out = d.plugin.run(&config, &ctx).await;
+    assert_eq!(out, TaskOutcome::Success, "{}", d.log(&ctx));
+    let log = d.log(&ctx);
+    let mut lines = log.lines();
+    assert_eq!(lines.next(), Some("tmp=/sewers/scratch"), "{log}");
+    let context: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    let mut expected = ctx.context();
+    expected["scratch_dir"] = "/sewers/scratch".into();
+    assert_eq!(context, expected);
+    assert_eq!(lines.next(), Some("wrote"), "{log}");
+}
+
+#[tokio::test]
+async fn a_container_created_but_never_started_is_filled_in_and_started() {
+    let Some(d) = Docker::new("created", None) else {
+        return;
+    };
+    let ctx = d.ctx("t", Some(Duration::from_secs(120)));
+    // What a submit that stopped between `create` and `start` leaves.
+    let created = Command::new("docker")
+        .args(["create", "--name", &ctx.attempt_id()])
+        .args(["--label", &format!("sewers.dev/run-id={}", d.run_id)])
+        .args([IMAGE, "cat", "/sewers/context/context.json"])
+        .output()
+        .unwrap();
+    assert!(created.status.success(), "{created:?}");
+    let out = d.plugin.run(&d.config("true"), &ctx).await;
+    assert_eq!(out, TaskOutcome::Success, "{}", d.log(&ctx));
+    let context: serde_json::Value = serde_json::from_str(d.log(&ctx).trim()).unwrap();
+    assert_eq!(context["attempt_id"], ctx.attempt_id());
+}
+
+#[tokio::test]
 async fn a_long_log_is_read_a_piece_at_a_time_each_line_once() {
     let Some(d) = Docker::new("long", None) else {
         return;

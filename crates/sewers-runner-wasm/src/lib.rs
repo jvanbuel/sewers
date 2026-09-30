@@ -32,7 +32,7 @@ use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use sewers_core::runner::{parse_config, resolve_path, to_config};
 use sewers_core::{
-    ConfigError, FailureKind, RunConfig, RunFuture, TaskContext, TaskOutcome, TaskRunner,
+    ConfigError, FailureKind, RunConfig, RunFuture, Scratch, TaskContext, TaskOutcome, TaskRunner,
 };
 use sha2::{Digest, Sha256};
 use wasmtime::{
@@ -323,6 +323,10 @@ impl Drop for WasmRunner {
     }
 }
 
+/// Where a guest sees its scratch directory (its first preopen, so file
+/// descriptor 3).
+const GUEST_SCRATCH: &str = "/sewers";
+
 fn execute(
     engine: &Engine,
     pre: &InstancePre<GuestState>,
@@ -331,6 +335,14 @@ fn execute(
     stop: Arc<AtomicBool>,
 ) -> anyhow::Result<TaskOutcome> {
     let log = OutputFile::new(ctx.create_log_file().context("cannot open log file")?);
+    // The attempt's own directory, the guest's first preopen; removed when
+    // this returns, however the guest ended.
+    let scratch = Scratch::create(ctx, Path::new(GUEST_SCRATCH)).with_context(|| {
+        format!(
+            "cannot create scratch directory {}",
+            ctx.scratch_dir().display()
+        )
+    })?;
 
     let program = spec
         .module
@@ -342,8 +354,18 @@ fn execute(
         .args(&spec.args)
         .envs(&spec.env.iter().collect::<Vec<_>>())
         .envs(&ctx.env())
+        .env("TMPDIR", GUEST_SCRATCH)
+        .env("SEWERS_CONTEXT", format!("{GUEST_SCRATCH}/context.json"))
         .stdout(log.clone())
         .stderr(log);
+    wasi.preopened_dir(
+        scratch.path(),
+        GUEST_SCRATCH,
+        DirPerms::all(),
+        FilePerms::all(),
+    )
+    .map_err(anyhow::Error::from)
+    .context("cannot preopen the scratch directory")?;
     for pre in &spec.preopens {
         let (dir_perms, file_perms) = if pre.read_only {
             (DirPerms::READ, FilePerms::READ)
@@ -520,7 +542,15 @@ mod tests {
 
         fn ctx(&self, timeout: Option<Duration>) -> TaskContext {
             TaskContext {
-                run_id: "r".into(),
+                // Unique per test, as attempts are: each gets its own
+                // scratch directory, and tests run side by side.
+                run_id: self
+                    .dir
+                    .path()
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
                 task_id: "t".into(),
                 try_number: 1,
                 started_at: chrono::Utc::now(),
@@ -549,6 +579,99 @@ mod tests {
             TaskOutcome::Success
         );
         assert_eq!(f.runner.stats().compiled_plain, 1);
+    }
+
+    /// A module that prints its environment, NUL-separated.
+    const ENV: &str = r#"(module
+  (import "wasi_snapshot_preview1" "environ_sizes_get"
+    (func $sizes (param i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "environ_get"
+    (func $get (param i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_write"
+    (func $fd_write (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (func (export "_start")
+    (drop (call $sizes (i32.const 0) (i32.const 4)))
+    (drop (call $get (i32.const 1024) (i32.const 4096)))
+    (i32.store (i32.const 8) (i32.const 4096))
+    (i32.store (i32.const 12) (i32.load (i32.const 4)))
+    (drop (call $fd_write (i32.const 1) (i32.const 8) (i32.const 1) (i32.const 16)))))"#;
+
+    /// A module that creates `left` in its first preopened directory
+    /// (exit 8 if it can't), then prints that directory's `context.json`
+    /// (exit 9 if it can't open it).
+    const CAT_CONTEXT: &str = r#"(module
+  (import "wasi_snapshot_preview1" "path_open"
+    (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_read"
+    (func $read (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_write"
+    (func $fd_write (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 100) "context.json")
+  (data (i32.const 120) "left")
+  (func (export "_start")
+    (if (call $open (i32.const 3) (i32.const 0) (i32.const 120) (i32.const 4)
+          (i32.const 1) (i64.const 64) (i64.const 0) (i32.const 0) (i32.const 204))
+      (then (call $exit (i32.const 8))))
+    (if (call $open (i32.const 3) (i32.const 0) (i32.const 100) (i32.const 12)
+          (i32.const 0) (i64.const 2) (i64.const 0) (i32.const 0) (i32.const 200))
+      (then (call $exit (i32.const 9))))
+    (i32.store (i32.const 8) (i32.const 4096))
+    (i32.store (i32.const 12) (i32.const 60000))
+    (drop (call $read (i32.load (i32.const 200)) (i32.const 8) (i32.const 1) (i32.const 16)))
+    (i32.store (i32.const 12) (i32.load (i32.const 16)))
+    (drop (call $fd_write (i32.const 1) (i32.const 8) (i32.const 1) (i32.const 20)))))"#;
+
+    #[tokio::test]
+    async fn a_guest_gets_its_scratch_directory_and_context() {
+        let f = Fixture::new();
+        let ctx = f.ctx(None);
+        let out = f.runner.run_config(&f.spec("env", ENV), &ctx).await;
+        assert_eq!(out, TaskOutcome::Success);
+        let log = std::fs::read_to_string(&ctx.log_path).unwrap();
+        let env: BTreeMap<&str, &str> = log
+            .split('\0')
+            .filter_map(|kv| kv.split_once('='))
+            .collect();
+        assert_eq!(env.get("TMPDIR"), Some(&"/sewers"), "{env:?}");
+        assert_eq!(env.get("SEWERS_CONTEXT"), Some(&"/sewers/context.json"));
+        assert_eq!(env.get("SEWERS_TASK_ID"), Some(&"t"));
+
+        let out = f.runner.run_config(&f.spec("cat", CAT_CONTEXT), &ctx).await;
+        assert_eq!(
+            out,
+            TaskOutcome::Success,
+            "{}",
+            std::fs::read_to_string(&ctx.log_path).unwrap()
+        );
+        let log = std::fs::read_to_string(&ctx.log_path).unwrap();
+        let context: serde_json::Value = serde_json::from_str(&log).unwrap();
+        let mut expected = ctx.context();
+        expected["scratch_dir"] = "/sewers".into();
+        assert_eq!(context, expected);
+        assert!(!ctx.scratch_dir().exists(), "removed when the attempt ends");
+    }
+
+    #[tokio::test]
+    async fn the_scratch_directory_comes_before_the_tasks_own_preopens() {
+        let f = Fixture::new();
+        let ctx = f.ctx(None);
+        let mut spec = f.spec("cat", CAT_CONTEXT);
+        let data = f.dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        spec.preopens.push(Preopen {
+            host: data.clone(),
+            guest: "/data".into(),
+            read_only: true,
+        });
+        let out = f.runner.run_config(&spec, &ctx).await;
+        assert_eq!(out, TaskOutcome::Success);
+        assert!(
+            !data.join("left").exists(),
+            "wrote to the scratch directory"
+        );
     }
 
     #[tokio::test]

@@ -62,7 +62,42 @@ pub fn outputs(schema: &Value) -> Vec<Output> {
             path: "sdk/typescript/src/types.ts".into(),
             contents: typescript(schema),
         },
+        Output {
+            path: "sdk/context-example.json".into(),
+            contents: context_example(),
+        },
     ]
+}
+
+/// A task's `$SEWERS_CONTEXT` file as sewers writes it
+/// (`TaskContext::context`, and the runner's `scratch_dir`), for the
+/// SDKs' tests of `context()`: a partitioned run with params, and a
+/// logical time with nanoseconds, as real ones have.
+pub fn context_example() -> String {
+    use sewers_core::partition::{Partition, Window};
+    let ctx = sewers_core::TaskContext {
+        run_id: "etl__2026-09-24".into(),
+        task_id: "load".into(),
+        try_number: 2,
+        started_at: "2026-09-24T12:00:05Z".parse().expect("a time"),
+        logical_time: "2026-09-24T12:00:00.123456789Z".parse().expect("a time"),
+        timeout: None,
+        log_path: "/dev/null".into(),
+        partition: Some(Partition {
+            key: "2026-09-24".into(),
+            window: Some(Window {
+                start: "2026-09-24T00:00:00Z".parse().expect("a time"),
+                end: "2026-09-25T00:00:00Z".parse().expect("a time"),
+            }),
+        }),
+        params: [("days", "7"), ("mode", "full")]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect(),
+    };
+    let mut context = ctx.context();
+    context["scratch_dir"] = "/sewers/scratch".into();
+    serde_json::to_string_pretty(&context).expect("a value") + "\n"
 }
 
 /// Records that also get a `{Name}Options` type of their optional fields,

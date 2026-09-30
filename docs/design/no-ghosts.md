@@ -1,9 +1,9 @@
 # No ghosts
 
 What a task can reach, how it learns where things are, and who decides
-it may. Partly built: process tasks have a closed environment, a scratch
-directory and a context file (phase 1, first part); the phases at the
-end say what comes next.
+it may. Partly built: every runner gives its tasks a scratch directory
+and a context file, and process tasks a closed environment (phase 1);
+the phases at the end say what comes next.
 
 ## The idea
 
@@ -194,9 +194,9 @@ post warns about. Three roles, kept apart:
 | Runner | How the token and context arrive | What isolates them |
 |---|---|---|
 | process | files in the attempt's scratch directory | the Unix user (see below) |
-| docker | the scratch directory mounted into that container only | the container |
+| docker | copied into that container only, before it starts, under `/sewers` | the container |
 | wasm | the scratch directory preopened | the sandbox (without network, tokens are mostly moot) |
-| Kubernetes | the same files in a volume, **or** the cluster's own workload identity with a service account per DAG | the pod |
+| Kubernetes | projected into the pod (the context from an annotation, as today), **or** the cluster's own workload identity with a service account per DAG | the pod |
 | remote workers (future) | the worker asks sewers for its attempt's token, as itself; sewers only issues for attempts it assigned to that worker | the worker's machine |
 
 ### Names checked at push, and attempts that say where they went
@@ -241,9 +241,14 @@ Each test-first, as usual.
    working directory, gone after the attempt, timed out or not; reads
    `$SEWERS_CONTEXT`; a relative program is next to the DAG), and the
    e2e `fixable` DAG asks `SEWERS_TRY_NUMBER` instead of a marker in
-   `/tmp`. Still to do: the scratch directory and context file for Wasm
-   (preopened), Docker (mounted) and Kubernetes (a volume), and the SDKs'
-   `context()`.
+   `/tmp`. Done for the other runners too: Wasm preopens the same host
+   directory as `/sewers`; the plugin protocol carries the context
+   (`sewers_context`); Docker copies `/sewers` into the container before
+   starting it (not a bind mount, so a remote daemon works); Kubernetes
+   projects it from a pod annotation with the downward API, next to an
+   `emptyDir`. The SDKs' `context()` read it, tested against
+   `sdk/context-example.json`, which `sewers-sdkgen` writes from
+   `TaskContext::context`.
 2. **Push-time name checks and recorded dispatch settings.** Conformance
    and API tests for unknown pools and dangling asset schedules;
    scheduler tests that an attempt records what it was dispatched with.

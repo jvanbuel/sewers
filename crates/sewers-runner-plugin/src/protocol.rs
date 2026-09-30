@@ -112,6 +112,12 @@ pub struct AttemptContext {
     /// `SEWERS_*` variables every task gets (run, task, try, logical time,
     /// partition); pass them on to the task.
     pub env: BTreeMap<String, String>,
+    /// The attempt as the task's `$SEWERS_CONTEXT` file has it
+    /// (`TaskContext::context`). Hand it to the task as that file, adding
+    /// `scratch_dir`: where the task sees its scratch directory, also its
+    /// `TMPDIR`. Null from a host that predates it.
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub sewers_context: serde_json::Value,
 }
 
 impl Attempt {
@@ -127,6 +133,7 @@ impl Attempt {
                 started_at: ctx.started_at,
                 timeout_secs: ctx.timeout.map(|t| t.as_secs()),
                 env: ctx.env().into_iter().collect(),
+                sewers_context: ctx.context(),
             },
         }
     }
@@ -270,6 +277,31 @@ pub fn answer<T: Serialize>(value: &T) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_attempt_carries_the_tasks_context_document() {
+        let ctx = TaskContext {
+            run_id: "r".into(),
+            task_id: "t".into(),
+            try_number: 2,
+            started_at: chrono::Utc::now(),
+            logical_time: "2026-09-24T12:00:00Z".parse().unwrap(),
+            timeout: None,
+            log_path: "/nonexistent".into(),
+            partition: None,
+            params: Default::default(),
+        };
+        let a = Attempt::new(&RunConfig::new(), &ctx);
+        assert_eq!(a.context.sewers_context, ctx.context());
+        // From a host that predates it: none, rather than a failure.
+        let mut json = serde_json::to_value(&a).unwrap();
+        json["context"]
+            .as_object_mut()
+            .unwrap()
+            .remove("sewers_context");
+        let old: Attempt = serde_json::from_value(json).unwrap();
+        assert_eq!(old.context.sewers_context, serde_json::Value::Null);
+    }
 
     #[test]
     fn results_read_as_the_protocol_writes_them() {

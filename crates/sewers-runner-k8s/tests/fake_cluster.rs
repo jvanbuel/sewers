@@ -189,6 +189,57 @@ async fn a_task_runs_as_a_job_named_after_its_attempt() {
 }
 
 #[tokio::test]
+async fn a_pod_gets_its_scratch_directory_and_context() {
+    let c = Cluster::new();
+    let ctx = c.ctx(Some(Duration::from_secs(600)));
+    let config = c.config(r#"{"image":"fake/ok"}"#);
+    assert_eq!(c.plugin.run(&config, &ctx).await, TaskOutcome::Success);
+    let job = c.job(&ctx).unwrap();
+    let template = &job["manifest"]["spec"]["template"];
+    let pod = &template["spec"];
+    let container = &pod["containers"][0];
+
+    // The context, as the pod's annotation, which the downward API turns
+    // into /sewers/context/context.json.
+    let annotation = template["metadata"]["annotations"]["sewers.dev/context"]
+        .as_str()
+        .expect("the context as an annotation");
+    let context: serde_json::Value = serde_json::from_str(annotation).unwrap();
+    let mut expected = ctx.context();
+    expected["scratch_dir"] = "/sewers/scratch".into();
+    assert_eq!(context, expected);
+    let volumes = pod["volumes"].as_array().unwrap();
+    let volume = |name: &str| volumes.iter().find(|v| v["name"] == name).unwrap();
+    assert_eq!(
+        volume("sewers-context")["downwardAPI"]["items"][0],
+        serde_json::json!({
+            "path": "context.json",
+            "fieldRef": { "fieldPath": "metadata.annotations['sewers.dev/context']" },
+        })
+    );
+    assert_eq!(volume("sewers-scratch")["emptyDir"], serde_json::json!({}));
+    let mounts = container["volumeMounts"].as_array().unwrap();
+    let mount = |name: &str| mounts.iter().find(|m| m["name"] == name).unwrap();
+    assert_eq!(mount("sewers-context")["mountPath"], "/sewers/context");
+    assert_eq!(mount("sewers-context")["readOnly"], true);
+    assert_eq!(mount("sewers-scratch")["mountPath"], "/sewers/scratch");
+
+    let env: std::collections::BTreeMap<String, String> = container["env"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e["name"].as_str().unwrap().to_owned(),
+                e["value"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(env["TMPDIR"], "/sewers/scratch");
+    assert_eq!(env["SEWERS_CONTEXT"], "/sewers/context/context.json");
+}
+
+#[tokio::test]
 async fn exit_codes_and_pod_trouble_become_failure_kinds() {
     let c = Cluster::new();
     let mut ctx = c.ctx(None);

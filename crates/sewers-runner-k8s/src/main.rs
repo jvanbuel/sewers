@@ -25,6 +25,11 @@
 //! `kubectl get jobs` and one `kubectl get pods` per poll (selecting the
 //! attempts by label), however many Jobs are running.
 //!
+//! The pod gets a scratch directory (`/sewers/scratch`, an `emptyDir`,
+//! its `TMPDIR`) and its `$SEWERS_CONTEXT` (`/sewers/context/context.json`,
+//! projected by the downward API from the pod's `sewers.dev/context`
+//! annotation).
+//!
 //! The Job is named after the attempt (`sewers-<16 hex>`), so submitting
 //! the same attempt again, from a scheduler that took the run over, finds
 //! it instead of starting another. Kubernetes doesn't retry (`backoffLimit:
@@ -148,6 +153,13 @@ fn prepare(req: PrepareRequest) -> PrepareResponse {
     }
 }
 
+/// Where a pod sees its scratch directory (an `emptyDir`, its `TMPDIR`)
+/// and its context file (`context.json`, projected from the pod's
+/// `sewers.dev/context` annotation by the downward API).
+const SCRATCH: &str = "/sewers/scratch";
+const CONTEXT_DIR: &str = "/sewers/context";
+const CONTEXT_ANNOTATION: &str = "sewers.dev/context";
+
 /// The Job for one attempt.
 fn manifest(c: &Config, attempt: &Attempt) -> Value {
     let ctx = &attempt.context;
@@ -164,6 +176,20 @@ fn manifest(c: &Config, attempt: &Attempt) -> Value {
     // The task's own variables, then sewers' (which it can rely on).
     let mut env = c.env.clone();
     env.extend(ctx.env.clone());
+    env.insert("TMPDIR".into(), SCRATCH.into());
+    // The context rides on the pod as an annotation, which the downward
+    // API projects into the task's $SEWERS_CONTEXT file.
+    let context = (!ctx.sewers_context.is_null()).then(|| {
+        let mut context = ctx.sewers_context.clone();
+        context["scratch_dir"] = SCRATCH.into();
+        context.to_string()
+    });
+    if context.is_some() {
+        env.insert(
+            "SEWERS_CONTEXT".into(),
+            format!("{CONTEXT_DIR}/context.json"),
+        );
+    }
     let env: Vec<Value> = env
         .into_iter()
         .map(|(name, value)| json!({ "name": name, "value": value }))
@@ -182,7 +208,29 @@ fn manifest(c: &Config, attempt: &Attempt) -> Value {
     if let Some(r) = &c.resources {
         container["resources"] = json!(r);
     }
-    let mut pod = json!({ "restartPolicy": "Never", "containers": [container] });
+    let mut volumes = vec![json!({ "name": "sewers-scratch", "emptyDir": {} })];
+    let mut mounts = vec![json!({ "name": "sewers-scratch", "mountPath": SCRATCH })];
+    let mut pod_annotations = json!({});
+    if let Some(context) = context {
+        pod_annotations[CONTEXT_ANNOTATION] = json!(context);
+        volumes.push(json!({
+            "name": "sewers-context",
+            "downwardAPI": { "items": [{
+                "path": "context.json",
+                "fieldRef": {
+                    "fieldPath": format!("metadata.annotations['{CONTEXT_ANNOTATION}']"),
+                },
+            }]},
+        }));
+        mounts
+            .push(json!({ "name": "sewers-context", "mountPath": CONTEXT_DIR, "readOnly": true }));
+    }
+    container["volumeMounts"] = json!(mounts);
+    let mut pod = json!({
+        "restartPolicy": "Never",
+        "containers": [container],
+        "volumes": volumes,
+    });
     if let Some(sa) = &c.service_account {
         pod["serviceAccountName"] = json!(sa);
     }
@@ -193,7 +241,10 @@ fn manifest(c: &Config, attempt: &Attempt) -> Value {
         // sewers decides about retries, by the kind of failure.
         "backoffLimit": 0,
         "ttlSecondsAfterFinished": c.ttl_secs.unwrap_or(DEFAULT_TTL_SECS),
-        "template": { "metadata": { "labels": labels }, "spec": pod },
+        "template": {
+            "metadata": { "labels": labels, "annotations": pod_annotations },
+            "spec": pod,
+        },
     });
     if let Some(t) = ctx.timeout_secs {
         // sewers cancels at the timeout; this also holds if nobody watches.

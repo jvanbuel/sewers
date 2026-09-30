@@ -31,6 +31,7 @@ from collections.abc import Iterable
 from datetime import timedelta
 from typing import IO, Unpack, cast, overload
 
+from .context import Context, Partition, context
 from .types import (
     AssetSchedule,
     CronPartitions,
@@ -52,8 +53,11 @@ from .types import (
 )
 
 __all__ = [
+    "Context",
     "DagBuilder",
+    "Partition",
     "TaskRef",
+    "context",
     "cron_windows",
     "dag",
     "daily",

@@ -24,7 +24,7 @@ use std::process::Stdio;
 use serde::{Deserialize, Serialize};
 use sewers_core::runner::{parse_config, resolve_path, to_config};
 use sewers_core::{
-    ConfigError, FailureKind, RunConfig, RunFuture, TaskContext, TaskOutcome, TaskRunner,
+    ConfigError, FailureKind, RunConfig, RunFuture, Scratch, TaskContext, TaskOutcome, TaskRunner,
 };
 use tokio::process::Command;
 
@@ -113,12 +113,12 @@ async fn run_process(spec: &ProcessConfig, ctx: &TaskContext) -> TaskOutcome {
 
     // Dropped after `attempt` (declared before it), so the processes are
     // signalled before their directory goes.
-    let scratch = match Scratch::create(ctx) {
+    let scratch = match Scratch::create(ctx, &ctx.scratch_dir()) {
         Ok(s) => s,
         Err(e) => {
             return TaskOutcome::failed(format!(
                 "cannot create scratch directory {}: {e}",
-                scratch_dir(ctx).display()
+                ctx.scratch_dir().display()
             ));
         }
     };
@@ -138,13 +138,13 @@ async fn run_process(spec: &ProcessConfig, ctx: &TaskContext) -> TaskOutcome {
     cmd.args(args)
         .envs(&spec.env)
         .envs(ctx.env())
-        .env("TMPDIR", &scratch.0)
+        .env("TMPDIR", scratch.path())
         .env("SEWERS_CONTEXT", scratch.context_file())
         .stdin(Stdio::null())
         .stdout(log)
         .stderr(stderr)
         .kill_on_drop(true);
-    cmd.current_dir(spec.cwd.as_deref().unwrap_or(&scratch.0));
+    cmd.current_dir(spec.cwd.as_deref().unwrap_or(scratch.path()));
     // Lead a new process group so timeouts and cancellation can take down
     // everything the task spawned, not just the direct child.
     #[cfg(unix)]
@@ -202,54 +202,6 @@ async fn run_process(spec: &ProcessConfig, ctx: &TaskContext) -> TaskOutcome {
             format!("process exited with {s}"),
         ),
         Err(e) => TaskOutcome::failed(format!("failed to wait for process: {e}")),
-    }
-}
-
-/// The attempt's own directory: its `TMPDIR`, its working directory
-/// unless `cwd` says otherwise, and where its `context.json` is. Created
-/// fresh for the attempt and removed when it ends.
-pub fn scratch_dir(ctx: &TaskContext) -> PathBuf {
-    std::env::temp_dir()
-        .join("sewers-scratch")
-        .join(ctx.attempt_id())
-}
-
-/// An attempt's scratch directory, removed when this is dropped: when the
-/// attempt ends, however it ends.
-struct Scratch(PathBuf);
-
-impl Scratch {
-    /// Creates the directory (only the scheduler's user may enter it),
-    /// replacing what an earlier start of the same attempt may have left,
-    /// and writes `context.json` into it.
-    fn create(ctx: &TaskContext) -> std::io::Result<Self> {
-        let dir = scratch_dir(ctx);
-        if let Some(parent) = dir.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        match std::fs::remove_dir_all(&dir) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(&dir)?;
-        let scratch = Self(dir);
-        let mut context = ctx.context();
-        context["scratch_dir"] = scratch.0.to_string_lossy().into_owned().into();
-        std::fs::write(scratch.context_file(), context.to_string())?;
-        Ok(scratch)
-    }
-
-    fn context_file(&self) -> PathBuf {
-        self.0.join("context.json")
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -633,7 +585,7 @@ mod tests {
     async fn each_attempt_works_in_its_own_scratch_directory() {
         let dir = tempfile::tempdir().unwrap();
         let c = ctx(dir.path(), None);
-        let scratch = scratch_dir(&c);
+        let scratch = c.scratch_dir();
         let out = run_process(&sh("pwd; echo tmp=$TMPDIR; touch \"$TMPDIR/left\""), &c).await;
         assert_eq!(out, TaskOutcome::Success);
         let log = std::fs::read_to_string(&c.log_path).unwrap();
@@ -647,7 +599,7 @@ mod tests {
         // Another attempt of the same task: another directory.
         let mut next = c.clone();
         next.try_number += 1;
-        assert_ne!(scratch_dir(&next), scratch);
+        assert_ne!(next.scratch_dir(), scratch);
     }
 
     #[tokio::test]
@@ -660,7 +612,7 @@ mod tests {
         let log = std::fs::read_to_string(&c.log_path).unwrap();
         let mut lines = log.lines();
         assert_eq!(Path::new(lines.next().unwrap()), dir.path());
-        assert_eq!(Path::new(lines.next().unwrap()), scratch_dir(&c));
+        assert_eq!(Path::new(lines.next().unwrap()), c.scratch_dir());
     }
 
     #[tokio::test]
@@ -669,7 +621,7 @@ mod tests {
         let c = ctx(dir.path(), Some(Duration::from_millis(300)));
         let out = run_process(&sh("sleep 30"), &c).await;
         assert!(matches!(out, TaskOutcome::Failed(ref f) if f.kind == FailureKind::Timeout));
-        assert!(!scratch_dir(&c).exists());
+        assert!(!c.scratch_dir().exists());
     }
 
     #[tokio::test]
@@ -681,7 +633,7 @@ mod tests {
         let log = std::fs::read_to_string(&c.log_path).unwrap();
         let context: serde_json::Value = serde_json::from_str(&log).unwrap();
         let mut expected = c.context();
-        expected["scratch_dir"] = scratch_dir(&c).to_string_lossy().into_owned().into();
+        expected["scratch_dir"] = c.scratch_dir().to_string_lossy().into_owned().into();
         assert_eq!(context, expected);
     }
 

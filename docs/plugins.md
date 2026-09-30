@@ -92,13 +92,22 @@ Executes one attempt and exits when it has finished. Request:
     "timeout_secs": 600,
     "env": {"SEWERS_RUN_ID": "…", "SEWERS_TASK_ID": "load", "SEWERS_TRY_NUMBER": "2",
             "SEWERS_LOGICAL_TIME": "2026-09-26T03:00:00Z",
-            "SEWERS_ATTEMPT_ID": "sewers-9f86d081884c7d65"}
+            "SEWERS_ATTEMPT_ID": "sewers-9f86d081884c7d65"},
+    "sewers_context": {"run_id": "…", "task_id": "load", "try_number": 2,
+                       "attempt_id": "sewers-9f86d081884c7d65",
+                       "logical_time": "2026-09-26T03:00:00Z",
+                       "partition": null, "params": {}}
   }
 }
 ```
 
 Pass `env` on to the task: they are the variables every sewers task gets
-(and partitioned runs add `SEWERS_PARTITION…`). Everything written to
+(and partitioned runs add `SEWERS_PARTITION…`). Give the task
+`sewers_context` as a file, with `scratch_dir` added (where the task sees
+a directory of its own, empty for the attempt), and set `SEWERS_CONTEXT`
+to the file's path and `TMPDIR` to the scratch directory: the Docker
+plugin copies both into the container under `/sewers`, the Kubernetes
+plugin mounts them. A host that predates it sends no `sewers_context`. Everything written to
 **stderr** is the attempt's log, shown by `sewers logs`, the API and the
 UI. Answer:
 

@@ -1,0 +1,17 @@
+{
+  "attempt_id": "sewers-22692070de3cc27e",
+  "logical_time": "2026-09-24T12:00:00.123456789Z",
+  "params": {
+    "days": "7",
+    "mode": "full"
+  },
+  "partition": {
+    "end": "2026-09-25T00:00:00Z",
+    "key": "2026-09-24",
+    "start": "2026-09-24T00:00:00Z"
+  },
+  "run_id": "etl__2026-09-24",
+  "scratch_dir": "/sewers/scratch",
+  "task_id": "load",
+  "try_number": 2
+}

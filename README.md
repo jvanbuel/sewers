@@ -847,7 +847,7 @@ business. Two variables make that easy:
 | `SEWERS_ATTEMPT_ID` | Names this attempt (`sewers-` and 16 hex digits); the same one a plugin names its Job or container after. |
 | `SEWERS_PARTITION`, `SEWERS_PARTITION_START`, `SEWERS_PARTITION_END` | For partitioned runs: the partition key, and for time partitions its window. |
 | `SEWERS_PARAM_<NAME>` | Each of the run's [params](#run-parameters), defaults filled in. |
-| `SEWERS_CONTEXT` | Process tasks: a JSON file with the same facts, typed (`run_id`, `task_id`, `try_number`, `attempt_id`, `logical_time`, `partition` with `key`, `start`, `end`, `params`), and the attempt's `scratch_dir`. |
+| `SEWERS_CONTEXT` | A JSON file with the same facts, typed (`run_id`, `task_id`, `try_number`, `attempt_id`, `logical_time`, `partition` with `key`, `start`, `end`, `params`), and the attempt's `scratch_dir`; the SDKs read it with `context()`. |
 
 So:
 
@@ -877,9 +877,22 @@ otherwise, and where `$SEWERS_CONTEXT` is. It is created empty for the
 attempt and removed when the attempt ends, however it ends, so nothing an
 attempt leaves there reaches the next one: state that should outlive an
 attempt belongs somewhere the task owns (and whether this is a retry is
-`SEWERS_TRY_NUMBER`'s to say). Wasm tasks already see only what they are
-given (`env:`, `preopens:`), and Docker and Kubernetes tasks run in their
-own containers. See `docs/design/no-ghosts.md` for why, and what comes
+`SEWERS_TRY_NUMBER`'s to say).
+
+Every runner gives its tasks a scratch directory (`TMPDIR`) and
+`$SEWERS_CONTEXT`, each in its own way:
+
+| Runner | Scratch directory | `$SEWERS_CONTEXT` |
+| --- | --- | --- |
+| `process` | a fresh directory on the scheduler's host, also the working directory | `context.json` in it |
+| `wasm` | the same, preopened as `/sewers` (the guest's first preopen, before its own `preopens:`) | `/sewers/context.json` |
+| `docker` | `/sewers/scratch`, copied into the container before it starts (so a remote daemon works), writable by any user | `/sewers/context/context.json` |
+| `k8s` | `/sewers/scratch`, an `emptyDir` | `/sewers/context/context.json`, projected from the pod's `sewers.dev/context` annotation |
+
+Wasm, Docker and Kubernetes tasks don't see the scheduler's environment
+either: only `env:` and what sewers gives them. The SDKs read the file
+with `context()` (`from sewers import context`; `import { context } from
+"@sewers/sdk"`). See `docs/design/no-ghosts.md` for why, and what comes
 next.
 
 ### No orphaned task processes
@@ -949,9 +962,8 @@ to `run()` for each attempt. A store implementation should pass
 
 ## Not yet implemented
 
-- Asset locations, workload identity (a signed token per attempt instead
-  of credentials), and the context file and scratch directory for Wasm,
-  Docker and Kubernetes tasks: proposed in docs/design/no-ghosts.md.
+- Asset locations and workload identity (a signed token per attempt
+  instead of credentials): proposed in docs/design/no-ghosts.md.
 - Killing task processes that both leave their process group and clear
   their environment (or change user), on a timeout or cancellation, or
   any on macOS; on scheduler death the service's control group or

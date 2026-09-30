@@ -19,7 +19,11 @@
 //!
 //! The container is named after the attempt, so submitting the same attempt
 //! again (a scheduler that took the run over) finds it instead of starting
-//! another. The scheduler polls all running attempts with one `docker
+//! another. Before it starts, the plugin copies in `/sewers`: the task's
+//! `$SEWERS_CONTEXT` (`/sewers/context/context.json`) and its scratch
+//! directory (`/sewers/scratch`, its `TMPDIR`, writable by any user, as
+//! `/tmp` is). Copied, not mounted, so a remote daemon (`DOCKER_HOST`)
+//! works too. The scheduler polls all running attempts with one `docker
 //! inspect`; logs are read from a timestamp cursor, stdout and stderr merged
 //! in order. Finished containers are kept for `SEWERS_DOCKER_KEEP_SECS`
 //! (default 3600) for `docker logs`, then removed when another attempt is
@@ -138,15 +142,14 @@ fn prepare(req: PrepareRequest) -> PrepareResponse {
     }
 }
 
-/// `docker run -d` arguments for the attempt.
-fn run_args(c: &Config, a: &Attempt) -> Vec<String> {
+/// Where a container sees its context file and scratch directory.
+const CONTEXT_FILE: &str = "/sewers/context/context.json";
+const SCRATCH: &str = "/sewers/scratch";
+
+/// `docker create` arguments for the attempt.
+fn create_args(c: &Config, a: &Attempt) -> Vec<String> {
     let ctx = &a.context;
-    let mut args: Vec<String> = vec![
-        "run".into(),
-        "-d".into(),
-        "--name".into(),
-        ctx.attempt_id.clone(),
-    ];
+    let mut args: Vec<String> = vec!["create".into(), "--name".into(), ctx.attempt_id.clone()];
     for label in [
         MANAGED.to_owned(),
         format!("sewers.dev/attempt={}", ctx.attempt_id),
@@ -159,6 +162,10 @@ fn run_args(c: &Config, a: &Attempt) -> Vec<String> {
     // The task's own variables, then sewers' (which it can rely on).
     let mut env = c.env.clone();
     env.extend(ctx.env.clone());
+    env.insert("TMPDIR".into(), SCRATCH.into());
+    if !ctx.sewers_context.is_null() {
+        env.insert("SEWERS_CONTEXT".into(), CONTEXT_FILE.into());
+    }
     for (k, v) in env {
         args.extend(["-e".into(), format!("{k}={v}")]);
     }
@@ -192,21 +199,69 @@ fn submit(attempt: Attempt) -> SubmitResult {
         Err(e) => return refused(FailureKind::User, format!("invalid docker settings: {e}")),
     };
     sweep();
-    let args = run_args(&c, &attempt);
+    let name = &attempt.context.attempt_id;
+    let args = create_args(&c, &attempt);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let out = match docker(&args) {
         Ok(out) => out,
         Err(e) => return refused(FailureKind::External, e),
     };
-    if out.status.success() {
-        return SubmitResult::Submitted { existed: false };
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        if !err.contains("is already in use") {
+            // A container that was created but refused leaves its name
+            // taken; free it, so the retry can use it.
+            let _ = remove(name);
+            return refused(
+                kind_of(&err),
+                format!("docker create failed: {}", err.trim()),
+            );
+        }
+        // Submitted before: started already, or created by a submit that
+        // stopped short of starting it (then it is filled in again below).
+        match docker(&["inspect", "-f", "{{.State.Status}}", name]) {
+            Ok(o)
+                if o.status.success() && String::from_utf8_lossy(&o.stdout).trim() != "created" =>
+            {
+                return SubmitResult::Submitted { existed: true };
+            }
+            Ok(o) if o.status.success() => {}
+            Ok(o) => {
+                return refused(
+                    FailureKind::External,
+                    format!(
+                        "cannot inspect {name}: {}",
+                        String::from_utf8_lossy(&o.stderr).trim()
+                    ),
+                );
+            }
+            Err(e) => return refused(FailureKind::External, e),
+        }
     }
-    let err = String::from_utf8_lossy(&out.stderr);
-    if err.contains("is already in use") {
-        return SubmitResult::Submitted { existed: true };
+    if let Err(e) = copy_in(&attempt) {
+        let _ = remove(name);
+        return refused(FailureKind::External, e);
     }
-    // An image that doesn't exist, or settings docker refuses, won't work
-    // on retry; a daemon or registry that is down might.
+    match docker(&["start", name]) {
+        Ok(o) if o.status.success() => SubmitResult::Submitted { existed: false },
+        Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stderr);
+            let _ = remove(name);
+            refused(
+                kind_of(&err),
+                format!("docker start failed: {}", err.trim()),
+            )
+        }
+        Err(e) => {
+            let _ = remove(name);
+            refused(FailureKind::External, e)
+        }
+    }
+}
+
+/// An image that doesn't exist, or settings or a command docker refuses,
+/// won't work on retry; a daemon or registry that is down might.
+fn kind_of(err: &str) -> FailureKind {
     let user = [
         "pull access denied",
         "manifest unknown",
@@ -217,17 +272,59 @@ fn submit(attempt: Attempt) -> SubmitResult {
     ]
     .iter()
     .any(|s| err.contains(s));
-    // A container that was created but couldn't start leaves its name
-    // taken; free it, so the retry can use it.
-    let _ = remove(&attempt.context.attempt_id);
-    refused(
-        if user {
-            FailureKind::User
+    if user {
+        FailureKind::User
+    } else {
+        FailureKind::External
+    }
+}
+
+/// Copies `/sewers` into the created container: the context file (when the
+/// host sent one) and an empty scratch directory anyone may write in (the
+/// sticky bit keeping each user's files their own, as in `/tmp`).
+fn copy_in(attempt: &Attempt) -> Result<(), String> {
+    let ctx = &attempt.context;
+    let root = std::env::temp_dir().join(format!(
+        "sewers-docker-{}-{}",
+        ctx.attempt_id,
+        std::process::id()
+    ));
+    let result = (|| {
+        let io = |what: &str, e: std::io::Error| format!("cannot prepare {what}: {e}");
+        let _ = std::fs::remove_dir_all(&root);
+        let scratch = root.join("scratch");
+        std::fs::create_dir_all(&scratch).map_err(|e| io("the scratch directory", e))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o1777))
+                .map_err(|e| io("the scratch directory", e))?;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| io("the scratch directory", e))?;
+        }
+        if !ctx.sewers_context.is_null() {
+            let mut context = ctx.sewers_context.clone();
+            context["scratch_dir"] = SCRATCH.into();
+            let dir = root.join("context");
+            std::fs::create_dir(&dir).map_err(|e| io("the context file", e))?;
+            std::fs::write(dir.join("context.json"), context.to_string())
+                .map_err(|e| io("the context file", e))?;
+        }
+        let source = format!("{}/.", root.display());
+        let target = format!("{}:/sewers", ctx.attempt_id);
+        let out = docker(&["cp", &source, &target])?;
+        if out.status.success() {
+            Ok(())
         } else {
-            FailureKind::External
-        },
-        format!("docker run failed: {}", err.trim()),
-    )
+            Err(format!(
+                "cannot copy /sewers into {}: {}",
+                ctx.attempt_id,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))
+        }
+    })();
+    let _ = std::fs::remove_dir_all(&root);
+    result
 }
 
 /// Removes this plugin's containers that finished more than the keep time

@@ -128,12 +128,72 @@ impl TaskContext {
         })
     }
 
+    /// Where this attempt's scratch directory is on the scheduler's host
+    /// (see [`Scratch`]): under the scheduler's temporary directory, named
+    /// after the attempt.
+    pub fn scratch_dir(&self) -> PathBuf {
+        std::env::temp_dir()
+            .join("sewers-scratch")
+            .join(self.attempt_id())
+    }
+
     /// Creates (truncating) the attempt's log file and its directory.
     pub fn create_log_file(&self) -> std::io::Result<File> {
         if let Some(dir) = self.log_path.parent() {
             std::fs::create_dir_all(dir)?;
         }
         File::create(&self.log_path)
+    }
+}
+
+/// An attempt's own directory on the scheduler's host, for runners that
+/// run tasks there (process, Wasm): the task's `TMPDIR`, and where its
+/// `context.json` ([`TaskContext::context`]) is. Created empty for the
+/// attempt, readable only by the scheduler's user, and removed when this
+/// is dropped: when the attempt ends, however it ends.
+#[derive(Debug)]
+pub struct Scratch {
+    dir: PathBuf,
+}
+
+impl Scratch {
+    /// Creates [`TaskContext::scratch_dir`], replacing what an earlier
+    /// start of the same attempt may have left, and writes `context.json`
+    /// into it, with `scratch_dir` set to `seen_as`: where the task sees
+    /// the directory (the same path for a process, a guest path for Wasm).
+    pub fn create(ctx: &TaskContext, seen_as: &Path) -> std::io::Result<Self> {
+        let dir = ctx.scratch_dir();
+        if let Some(parent) = dir.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        match std::fs::remove_dir_all(&dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&dir)?;
+        let scratch = Self { dir };
+        let mut context = ctx.context();
+        context["scratch_dir"] = seen_as.to_string_lossy().into_owned().into();
+        std::fs::write(scratch.context_file(), context.to_string())?;
+        Ok(scratch)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.dir
+    }
+
+    /// `context.json`, on the host.
+    pub fn context_file(&self) -> PathBuf {
+        self.dir.join("context.json")
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 

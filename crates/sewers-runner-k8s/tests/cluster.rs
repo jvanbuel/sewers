@@ -103,6 +103,28 @@ async fn runs_logs_and_classifies_on_a_real_cluster() {
 }
 
 #[tokio::test]
+async fn a_pod_gets_its_scratch_directory_and_context_on_a_real_cluster() {
+    let Some((dir, plugin)) = cluster() else {
+        return;
+    };
+    let ctx = ctx(dir.path(), "context", Some(Duration::from_secs(300)));
+    let c = config(
+        &plugin,
+        dir.path(),
+        "echo tmp=$TMPDIR; cat \"$SEWERS_CONTEXT\"; echo; touch \"$TMPDIR/left\" && echo wrote",
+    );
+    assert_eq!(plugin.run(&c, &ctx).await, TaskOutcome::Success);
+    let log = std::fs::read_to_string(&ctx.log_path).unwrap();
+    let mut lines = log.lines();
+    assert_eq!(lines.next(), Some("tmp=/sewers/scratch"), "{log}");
+    let context: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    let mut expected = ctx.context();
+    expected["scratch_dir"] = "/sewers/scratch".into();
+    assert_eq!(context, expected);
+    assert_eq!(lines.next(), Some("wrote"), "{log}");
+}
+
+#[tokio::test]
 async fn reattaches_to_and_cancels_jobs_on_a_real_cluster() {
     let Some((dir, plugin)) = cluster() else {
         return;

@@ -44,7 +44,7 @@ pub use memory::MemoryStore;
 pub use partition::{Partition, PartitionError, Partitions, PartitionsDef, Window};
 pub use runner::{
     CancelFuture, ConfigError, EmptyRunner, Failure, FailureKind, RunConfig, RunFuture,
-    RunnerRegistry, TaskContext, TaskOutcome, TaskRunner,
+    RunnerRegistry, Scratch, TaskContext, TaskOutcome, TaskRunner,
 };
 pub use signal::ChangeSignal;
 pub use state::{RunState, TaskState};

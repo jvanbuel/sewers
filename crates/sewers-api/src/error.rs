@@ -66,6 +66,7 @@ impl From<StoreError> for ApiError {
             | StoreError::NotArchived(_)
             | StoreError::UnknownPool(_)
             | StoreError::UnknownInput(_)
+            | StoreError::LocationTaken { .. }
             | StoreError::AssetProducedElsewhere { .. } => StatusCode::CONFLICT,
             _ => {
                 tracing::error!("store error: {e}");

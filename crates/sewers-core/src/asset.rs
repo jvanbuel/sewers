@@ -29,6 +29,9 @@ pub struct AssetDef {
     pub partitions: Option<PartitionsDef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// Where it lives (see [`crate::location`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -110,6 +113,24 @@ pub fn check_assets(defs: &[AssetDef]) -> Result<(), DagError> {
         if let Some(p) = &def.partitions {
             Partitions::new(p).map_err(|e| invalid(&def.key, e.to_string()))?;
         }
+        if let Some(location) = &def.location {
+            crate::location::check(location, def.partitions.is_some())
+                .map_err(|reason| invalid(&def.key, reason))?;
+        }
+    }
+    for (i, a) in defs.iter().enumerate() {
+        let Some(la) = &a.location else { continue };
+        for b in &defs[i + 1..] {
+            if b.location
+                .as_deref()
+                .is_some_and(|lb| crate::location::overlap(la, lb))
+            {
+                return Err(DagError::OverlappingLocations {
+                    first: a.key.clone(),
+                    second: b.key.clone(),
+                });
+            }
+        }
     }
     Ok(())
 }
@@ -181,6 +202,20 @@ mod tests {
     }
 
     #[test]
+    fn asset_files_may_say_where_assets_live() {
+        match load(
+            "assets:\n  - { key: lake/fx, partitions: { daily: { start: 2026-01-01 } }, location: \"s3://treasury/fx/{partition}/\" }\n",
+        )
+        .unwrap()
+        {
+            Definition::Assets(defs) => {
+                assert_eq!(defs[0].location.as_deref(), Some("s3://treasury/fx/{partition}/"));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
     fn rejects_bad_asset_files() {
         for bad in [
             "assets:\n  - { key: Bad Key }\n",
@@ -188,6 +223,9 @@ mod tests {
             "assets:\n  - { key: a, partitions: { daily: { start: someday } } }\n",
             "assets:\n  - { key: a, owner: me }\n",
             "assets: []\n",
+            "assets:\n  - { key: a, location: \"relative/path\" }\n",
+            "assets:\n  - { key: a, location: \"s3://x/{partition}/\" }\n",
+            "assets:\n  - { key: a, location: \"s3://x/\" }\n  - { key: b, location: \"s3://x/b/\" }\n",
         ] {
             assert!(load(bad).is_err(), "{bad} was accepted");
         }

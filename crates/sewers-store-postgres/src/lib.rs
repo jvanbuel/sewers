@@ -20,7 +20,8 @@ use sewers_core::{
     Lease, Materialization, MaterializationQuery, MetadataStore, NewMaterialization, NewRun,
     PartitionsDef, PolicyRule, Pool, PoolStatus, Producer, PurgeReport, RunCommand, RunPage,
     RunQuery, RunRecord, RunState, RunTrigger, SlotGrant, SlotRequest, StoreError, TaskInstance,
-    TaskProducer, TaskState, User, check_materializations, dag_inputs, dag_outputs, dag_pools,
+    TaskProducer, TaskState, User, check_location_claims, check_materializations, dag_inputs,
+    dag_locations, dag_outputs, dag_pools,
 };
 use sqlx::postgres::{PgPoolOptions, PgRow};
 use sqlx::types::Json;
@@ -492,7 +493,7 @@ fn materialization_from_row(row: PgRow) -> Result<Materialization, StoreError> {
     })
 }
 
-const ASSET_COLUMNS: &str = "asset, dag_name, partitions, description";
+const ASSET_COLUMNS: &str = "asset, dag_name, partitions, description, location";
 
 fn asset_from_row(row: PgRow) -> Result<AssetRecord, StoreError> {
     Ok(AssetRecord {
@@ -503,7 +504,35 @@ fn asset_from_row(row: PgRow) -> Result<AssetRecord, StoreError> {
             .map_err(backend)?
             .map(|j| j.0),
         description: row.try_get("description").map_err(backend)?,
+        location: row.try_get("location").map_err(backend)?,
     })
+}
+
+/// Checks `claims` against the locations of the assets `others` selects
+/// (a `WHERE` condition on `assets`, with `$1` bound to `param`), under a
+/// lock every claiming registration takes, so two can't claim overlapping
+/// locations at once. Nothing to do without claims.
+async fn check_claims(
+    tx: &mut sqlx::PgConnection,
+    claims: &[(&str, &str)],
+    others: &str,
+    param: Vec<String>,
+) -> Result<(), StoreError> {
+    if claims.is_empty() {
+        return Ok(());
+    }
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('sewers-locations'))")
+        .execute(&mut *tx)
+        .await
+        .map_err(backend)?;
+    let taken: Vec<(String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT asset, location FROM assets WHERE location IS NOT NULL AND {others}"
+    )))
+    .bind(param)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(backend)?;
+    check_location_claims(claims, &taken)
 }
 
 fn change_from_row(row: PgRow) -> Result<Change, StoreError> {
@@ -1555,6 +1584,19 @@ impl MetadataStore for PgStore {
         // the same asset, then look for any held by another DAG or
         // declared external.
         let outputs = dag_outputs(dag);
+        let claims = dag_locations(dag);
+        // Its claims, against every asset it doesn't write.
+        check_claims(
+            &mut tx,
+            &claims,
+            "dag_name IS DISTINCT FROM ($1::text[])[1]",
+            vec![dag.name.clone()],
+        )
+        .await?;
+        let locations: Vec<Option<&str>> = outputs
+            .iter()
+            .map(|a| claims.iter().find(|(k, _)| k == a).map(|(_, l)| *l))
+            .collect();
         sqlx::query("DELETE FROM assets WHERE dag_name = $1 AND asset <> ALL($2)")
             .bind(&dag.name)
             .bind(&outputs)
@@ -1562,14 +1604,16 @@ impl MetadataStore for PgStore {
             .await
             .map_err(backend)?;
         sqlx::query(
-            "INSERT INTO assets (asset, dag_name, partitions)
-             SELECT a, $1, $3 FROM unnest($2::text[]) AS a
-             ON CONFLICT (asset) DO UPDATE SET partitions = EXCLUDED.partitions
+            "INSERT INTO assets (asset, dag_name, partitions, location)
+             SELECT a, $1, $3, l FROM unnest($2::text[], $4::text[]) AS u(a, l)
+             ON CONFLICT (asset) DO UPDATE
+                 SET partitions = EXCLUDED.partitions, location = EXCLUDED.location
              WHERE assets.dag_name = EXCLUDED.dag_name",
         )
         .bind(&dag.name)
         .bind(&outputs)
         .bind(dag.partitions.as_ref().map(Json))
+        .bind(&locations)
         .execute(&mut *tx)
         .await
         .map_err(backend)?;
@@ -1719,17 +1763,32 @@ impl MetadataStore for PgStore {
             .collect();
         let descriptions: Vec<Option<&str>> =
             defs.iter().map(|d| d.description.as_deref()).collect();
+        let locations: Vec<Option<&str>> = defs.iter().map(|d| d.location.as_deref()).collect();
+        let claims: Vec<(&str, &str)> = defs
+            .iter()
+            .filter_map(|d| Some((d.key.as_str(), d.location.as_deref()?)))
+            .collect();
         let mut tx = self.pool.begin().await.map_err(backend)?;
+        check_claims(
+            &mut tx,
+            &claims,
+            "asset <> ALL($1::text[])",
+            keys.iter().map(|k| (*k).to_owned()).collect(),
+        )
+        .await?;
         sqlx::query(
-            "INSERT INTO assets (asset, dag_name, partitions, description)
-             SELECT a, NULL, p, d FROM unnest($1::text[], $2::jsonb[], $3::text[]) AS u(a, p, d)
+            "INSERT INTO assets (asset, dag_name, partitions, description, location)
+             SELECT a, NULL, p, d, l
+             FROM unnest($1::text[], $2::jsonb[], $3::text[], $4::text[]) AS u(a, p, d, l)
              ON CONFLICT (asset) DO UPDATE
-                 SET partitions = EXCLUDED.partitions, description = EXCLUDED.description
+                 SET partitions = EXCLUDED.partitions, description = EXCLUDED.description,
+                     location = EXCLUDED.location
                  WHERE assets.dag_name IS NULL",
         )
         .bind(&keys)
         .bind(&partitions)
         .bind(&descriptions)
+        .bind(&locations)
         .execute(&mut *tx)
         .await
         .map_err(backend)?;

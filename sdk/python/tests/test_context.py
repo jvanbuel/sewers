@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
-from sewers import Context, Partition, context
+from sewers import AssetLocation, Context, Partition, context
 
 # Written by sewers-sdkgen from TaskContext::context, so this checks the
 # SDK against what sewers actually writes.
@@ -43,6 +43,31 @@ class ContextTest(unittest.TestCase):
         )
         self.assertEqual(c.params, {"days": "7", "mode": "full"})
         self.assertEqual(c.scratch_dir, "/sewers/scratch")
+        # Where its outputs go and its inputs are, for this run.
+        self.assertEqual(
+            c.outputs,
+            [
+                AssetLocation(
+                    key="marts/revenue",
+                    partition="2026-09-24",
+                    location="s3://marts/revenue/2026-09-24/",
+                )
+            ],
+        )
+        self.assertEqual(
+            c.inputs,
+            [
+                AssetLocation(
+                    key="lake/orders",
+                    partition="2026-09-24",
+                    location="s3://lake/orders/2026-09-24/",
+                ),
+                AssetLocation(key="ref/countries", partition=None, location=None),
+            ],
+        )
+        self.assertEqual(c.output("marts/revenue").location, "s3://marts/revenue/2026-09-24/")
+        with self.assertRaisesRegex(KeyError, "marts/nope"):
+            c.output("marts/nope")
 
     def test_a_path_can_be_given(self) -> None:
         self.assertEqual(context(EXAMPLE).task_id, "load")

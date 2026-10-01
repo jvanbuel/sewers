@@ -430,6 +430,7 @@ async fn users_see_only_the_assets_they_may_read() {
         key: key.into(),
         partitions: None,
         description: None,
+        location: None,
     };
     api.store
         .register_external_assets(&[def("lake/team_a/fx"), def("lake/team_b/fx")])

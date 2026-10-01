@@ -12,10 +12,11 @@ use std::time::Duration;
 
 use chrono::Utc;
 use sewers_core::{
-    AttemptRef, BreakerState, ChangeCursor, ChangeKind, Dag, Failure, FailureKind, Fence, LogStore,
-    MetadataStore, NewMaterialization, NewRun, Partition, Readiness, RunCommand, RunConfig,
-    RunQuery, RunRecord, RunState, RunTrigger, RunnerRegistry, SlotGrant, SlotRequest, StoreError,
-    TaskContext, TaskInstance, TaskOutcome, TaskRunner, TaskState, UpstreamCounts,
+    AssetLocation, AttemptAssets, AttemptRef, BreakerState, ChangeCursor, ChangeKind, Dag, Failure,
+    FailureKind, Fence, LogStore, MetadataStore, NewMaterialization, NewRun, Partition, Readiness,
+    RunCommand, RunConfig, RunQuery, RunRecord, RunState, RunTrigger, RunnerRegistry, SlotGrant,
+    SlotRequest, StoreError, TaskContext, TaskInstance, TaskOutcome, TaskRunner, TaskState,
+    UpstreamCounts,
 };
 use tokio::sync::mpsc;
 
@@ -443,7 +444,16 @@ impl<S: MetadataStore> Scheduler<S> {
             }),
         };
         let instances = self.store.task_instances(run_id).await?;
-        let mut run = RunDriver::new(self.clone(), &record, dag, fence, instances, partition)?;
+        let inputs = self.input_locations(&record).await?;
+        let mut run = RunDriver::new(
+            self.clone(),
+            &record,
+            dag,
+            fence,
+            instances,
+            partition,
+            inputs,
+        )?;
         run.recover()?;
         // Commands that arrived while the run was queued or undriven.
         run.apply_commands().await?;
@@ -452,6 +462,37 @@ impl<S: MetadataStore> Scheduler<S> {
             state,
             stats: run.stats,
         })
+    }
+}
+
+impl<S: MetadataStore> Scheduler<S> {
+    /// What `run` consumed, with where each input lives (as its producer
+    /// declared it now), resolved for the input's partition.
+    async fn input_locations(&self, run: &RunRecord) -> Result<Vec<AssetLocation>, SchedulerError> {
+        if run.inputs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut keys: Vec<String> = run.inputs.iter().map(|i| i.asset.clone()).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let located: HashMap<String, String> = self
+            .store
+            .assets(&keys)
+            .await?
+            .into_iter()
+            .filter_map(|a| Some((a.key, a.location?)))
+            .collect();
+        Ok(run
+            .inputs
+            .iter()
+            .map(|i| AssetLocation {
+                key: i.asset.clone(),
+                partition: i.partition.clone(),
+                location: located
+                    .get(&i.asset)
+                    .map(|l| sewers_core::location::resolve(l, i.partition.as_deref())),
+            })
+            .collect())
     }
 }
 
@@ -502,6 +543,8 @@ struct RunDriver<S> {
     logical_time: chrono::DateTime<Utc>,
     partition: Option<Partition>,
     params: std::collections::BTreeMap<String, String>,
+    /// What the run consumed, with where each input lives.
+    inputs: Vec<AssetLocation>,
     /// Outputs of tasks that succeeded since the last commit.
     materialized: Vec<NewMaterialization>,
     /// Every write carries it, so none lands once the run changed hands.
@@ -553,6 +596,7 @@ impl<S: MetadataStore> RunDriver<S> {
         fence: Fence,
         mut persisted: BTreeMap<String, TaskInstance>,
         partition: Option<Partition>,
+        inputs: Vec<AssetLocation>,
     ) -> Result<Self, SchedulerError> {
         let run_id = record.run_id.clone();
         let instances = dag
@@ -588,6 +632,7 @@ impl<S: MetadataStore> RunDriver<S> {
             logical_time: record.logical_time,
             partition,
             params: record.params.clone(),
+            inputs,
             materialized: Vec::new(),
             fence,
             dag,
@@ -1195,6 +1240,24 @@ impl<S: MetadataStore> RunDriver<S> {
                 .join(format!("attempt-{try_number}.log")),
             partition: self.partition.clone(),
             params: self.params.clone(),
+            assets: AttemptAssets {
+                inputs: self.inputs.clone(),
+                outputs: spec
+                    .outputs
+                    .iter()
+                    .map(|o| {
+                        let partition = self.partition.as_ref().map(|p| p.key.as_str());
+                        AssetLocation {
+                            key: o.key.clone(),
+                            partition: partition.map(str::to_owned),
+                            location: o
+                                .location
+                                .as_deref()
+                                .map(|l| sewers_core::location::resolve(l, partition)),
+                        }
+                    })
+                    .collect(),
+            },
         }
     }
 
@@ -1311,7 +1374,7 @@ impl<S: MetadataStore> RunDriver<S> {
                 self.materialized
                     .extend(spec.outputs.iter().map(|asset| NewMaterialization {
                         task_id: spec.id.clone(),
-                        asset: asset.clone(),
+                        asset: asset.key.clone(),
                     }));
                 Ok(())
             }

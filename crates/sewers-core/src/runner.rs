@@ -44,6 +44,30 @@ pub struct TaskContext {
     pub partition: Option<crate::partition::Partition>,
     /// The run's params (see `RunRecord::params`).
     pub params: std::collections::BTreeMap<String, String>,
+    /// The assets the task writes, and those its run consumed, with where
+    /// each lives (see [`crate::location`]).
+    pub assets: AttemptAssets,
+}
+
+/// The assets an attempt deals with, each with where it lives for the
+/// partition concerned.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AttemptAssets {
+    /// What the run consumed (asset-triggered runs): each materialization
+    /// it was created for.
+    pub inputs: Vec<AssetLocation>,
+    /// What the task writes, for the run's partition.
+    pub outputs: Vec<AssetLocation>,
+}
+
+/// An asset, a partition of it, and where that partition lives, if its
+/// producer said.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct AssetLocation {
+    pub key: String,
+    pub partition: Option<String>,
+    /// Resolved for `partition`.
+    pub location: Option<String>,
 }
 
 impl TaskContext {
@@ -125,6 +149,8 @@ impl TaskContext {
             "logical_time": time(&self.logical_time),
             "partition": partition,
             "params": self.params,
+            "inputs": self.assets.inputs,
+            "outputs": self.assets.outputs,
         })
     }
 
@@ -600,6 +626,7 @@ mod tests {
             log_path: PathBuf::from("/nonexistent/t.log"),
             partition: None,
             params: Default::default(),
+            assets: Default::default(),
         }
     }
 
@@ -642,6 +669,16 @@ mod tests {
                 end: "2026-09-25T00:00:00Z".parse().unwrap(),
             }),
         });
+        c.assets.outputs = vec![AssetLocation {
+            key: "marts/revenue".into(),
+            partition: Some("2026-09-24".into()),
+            location: Some("s3://marts/revenue/2026-09-24/".into()),
+        }];
+        c.assets.inputs = vec![AssetLocation {
+            key: "lake/orders".into(),
+            partition: Some("2026-09-24".into()),
+            location: None,
+        }];
         assert_eq!(
             c.context(),
             serde_json::json!({
@@ -656,6 +693,16 @@ mod tests {
                     "end": "2026-09-25T00:00:00Z",
                 },
                 "params": { "days": "7" },
+                "inputs": [
+                    { "key": "lake/orders", "partition": "2026-09-24", "location": null },
+                ],
+                "outputs": [
+                    {
+                        "key": "marts/revenue",
+                        "partition": "2026-09-24",
+                        "location": "s3://marts/revenue/2026-09-24/",
+                    },
+                ],
             })
         );
         // Unpartitioned: no partition, rather than a guess.

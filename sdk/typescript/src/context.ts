@@ -7,6 +7,7 @@
  * const c = context();
  * const day = c.partition?.key ?? c.logicalTime.toISOString().slice(0, 10);
  * const scratch = c.scratchDir; // also $TMPDIR; removed when the attempt ends
+ * const target = c.output("lake/orders").location; // where to write it, this run
  * ```
  *
  * Every runner gives a task the file `$SEWERS_CONTEXT` names: the same
@@ -22,6 +23,9 @@ declare const process: {
 /** The run's partition: its key, and for time partitions its window `[start, end)`. */
 export type Partition = { key: string; start?: Date; end?: Date };
 
+/** An asset, a partition of it, and where that partition lives, if its producer said. */
+export type AssetLocation = { key: string; partition: string | null; location: string | null };
+
 /** One attempt of one task. */
 export type Context = {
   runId: string;
@@ -36,6 +40,12 @@ export type Context = {
   scratchDir: string;
   partition: Partition | null;
   params: Record<string, string>;
+  /** What the run consumed (asset-triggered runs), with where each is. */
+  inputs: AssetLocation[];
+  /** What the task writes, with where each goes for this run. */
+  outputs: AssetLocation[];
+  /** The output `key`; throws if the task doesn't write it. */
+  output(key: string): AssetLocation;
 };
 
 /**
@@ -48,6 +58,7 @@ export function context(path?: string): Context {
     throw new Error("SEWERS_CONTEXT is not set: context() is for tasks sewers runs");
   }
   const raw = JSON.parse(process.getBuiltinModule("node:fs").readFileSync(file, "utf8"));
+  const outputs: AssetLocation[] = (raw.outputs ?? []).map(asset);
   const p = raw.partition;
   const partition: Partition | null =
     p == null
@@ -66,7 +77,18 @@ export function context(path?: string): Context {
     scratchDir: raw.scratch_dir,
     partition,
     params: { ...(raw.params ?? {}) },
+    inputs: (raw.inputs ?? []).map(asset),
+    outputs,
+    output(key: string): AssetLocation {
+      const found = outputs.find((o) => o.key === key);
+      if (!found) throw new Error(`the task doesn't write ${key}`);
+      return found;
+    },
   };
+}
+
+function asset(raw: { key: string; partition?: string | null; location?: string | null }): AssetLocation {
+  return { key: raw.key, partition: raw.partition ?? null, location: raw.location ?? null };
 }
 
 /** RFC 3339, as sewers writes it: UTC, with up to nine fractional digits

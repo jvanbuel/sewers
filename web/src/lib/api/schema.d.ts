@@ -753,6 +753,11 @@ export interface components {
         Asset: {
             description?: string | null;
             key: string;
+            /**
+             * @description Where it lives, as its producer declared it (`{partition}` stands
+             *     for a partition's key); no other asset's location overlaps it.
+             */
+            location?: string | null;
             /** @description How it's partitioned, e.g. `daily from 2026-01-01`. */
             partitions?: string | null;
             producer?: string | null;
@@ -764,6 +769,8 @@ export interface components {
             description?: string | null;
             key: string;
             latest?: components["schemas"]["Materialization"] | null;
+            /** @description Where it lives, as its producer declared it. */
+            location?: string | null;
             partitions?: string | null;
             /** @description The DAG that writes it; null for an asset written outside sewers. */
             producer?: string | null;
@@ -1996,7 +2003,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description One of its outputs is written by another DAG, a pool it names doesn't exist, or it is scheduled on an asset no DAG writes and no asset file declares */
+            /** @description One of its outputs is written by another DAG or claims a location overlapping another asset's, a pool it names doesn't exist, or it is scheduled on an asset no DAG writes and no asset file declares */
             409: {
                 headers: {
                     [name: string]: unknown;

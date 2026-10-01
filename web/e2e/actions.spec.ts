@@ -139,6 +139,8 @@ test("a backfill fills in partitions, and triggers what reads them", async ({
   await page.getByRole("link", { name: "Assets" }).click();
   await expect(page.getByRole("link", { name: "lake/orders" })).toBeVisible();
   await page.getByRole("link", { name: "lake/orders" }).click();
+  // Where it lives, as its producer declared it.
+  await expect(page.getByText("s3://e2e/orders/{partition}/")).toBeVisible();
   await page.getByLabel("From").fill("2026-08-31");
   await page.getByLabel("To").fill("2026-09-03");
   await page.getByRole("button", { name: "Show" }).click();

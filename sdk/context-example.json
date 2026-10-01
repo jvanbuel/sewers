@@ -1,6 +1,25 @@
 {
   "attempt_id": "sewers-22692070de3cc27e",
+  "inputs": [
+    {
+      "key": "lake/orders",
+      "location": "s3://lake/orders/2026-09-24/",
+      "partition": "2026-09-24"
+    },
+    {
+      "key": "ref/countries",
+      "location": null,
+      "partition": null
+    }
+  ],
   "logical_time": "2026-09-24T12:00:00.123456789Z",
+  "outputs": [
+    {
+      "key": "marts/revenue",
+      "location": "s3://marts/revenue/2026-09-24/",
+      "partition": "2026-09-24"
+    }
+  ],
   "params": {
     "days": "7",
     "mode": "full"

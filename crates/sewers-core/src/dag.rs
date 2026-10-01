@@ -98,6 +98,70 @@ pub struct DagSpec {
     pub tasks: Vec<TaskSpec>,
 }
 
+/// An asset a task writes: its key, and where it lives if the DAG says
+/// (see [`crate::location`]). Written as a plain key when it has no
+/// location.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "OutputRepr", into = "OutputRepr")]
+pub struct Output {
+    pub key: String,
+    pub location: Option<String>,
+}
+
+impl Output {
+    /// An output without a location.
+    pub fn new(key: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            location: None,
+        }
+    }
+}
+
+/// How an output is written in a DAG file.
+#[derive(Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
+#[schemars(rename = "Output")]
+pub(crate) enum OutputRepr {
+    /// An asset key, like `lake/orders`.
+    Key(String),
+    /// An asset key and where the asset lives.
+    Located(LocatedOutput),
+}
+
+#[derive(Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LocatedOutput {
+    /// An asset key, like `lake/orders`.
+    key: String,
+    /// Where the asset lives: a URI (`s3://lake/orders/{partition}/`) or
+    /// an absolute path; `{partition}` is the only variable. No other
+    /// asset may claim an overlapping location.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    location: Option<String>,
+}
+
+impl From<OutputRepr> for Output {
+    fn from(r: OutputRepr) -> Self {
+        match r {
+            OutputRepr::Key(key) => Output::new(key),
+            OutputRepr::Located(LocatedOutput { key, location }) => Output { key, location },
+        }
+    }
+}
+
+impl From<Output> for OutputRepr {
+    fn from(o: Output) -> Self {
+        match o.location {
+            None => OutputRepr::Key(o.key),
+            location => OutputRepr::Located(LocatedOutput {
+                key: o.key,
+                location,
+            }),
+        }
+    }
+}
+
 /// A DAG's `schedule`: a cron expression, `partitions`, or the assets
 /// whose new materializations trigger a run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -250,10 +314,12 @@ pub struct TaskSpec {
     /// When the task may run given its upstreams' outcomes.
     #[serde(default, skip_serializing_if = "is_default")]
     pub trigger_rule: TriggerRule,
-    /// Assets this task writes (keys like `lake/orders`). When it succeeds,
-    /// each is recorded as materialised for the run's partition.
+    /// Assets this task writes: keys like `lake/orders`, or `{ key,
+    /// location }` to say where the asset lives. When it succeeds, each is
+    /// recorded as materialised for the run's partition.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub outputs: Vec<String>,
+    #[schemars(with = "Vec<OutputRepr>")]
+    pub outputs: Vec<Output>,
     /// A pool (see `sewers pool`) whose slots limit how many of its tasks
     /// run at once, across every run and scheduler.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -440,6 +506,10 @@ pub enum DagError {
         first: String,
         second: String,
     },
+    #[error("asset `{asset}` has an invalid location: {reason}")]
+    InvalidLocation { asset: String, reason: String },
+    #[error("assets `{first}` and `{second}` claim overlapping locations")]
+    OverlappingLocations { first: String, second: String },
 }
 
 /// A topological order of an acyclic `graph` that, among tasks ready at
@@ -653,7 +723,7 @@ impl Dag {
         }
         let mut producers: HashMap<&str, &str> = HashMap::new();
         for task in &spec.tasks {
-            for key in &task.outputs {
+            for Output { key, .. } in &task.outputs {
                 if !is_valid_asset_key(key) {
                     return Err(DagError::InvalidAssetKey {
                         task: task.id.clone(),
@@ -667,6 +737,31 @@ impl Dag {
                         second: task.id.clone(),
                     });
                 }
+            }
+        }
+        // Where its outputs live: valid, and no two the same data.
+        let mut located: Vec<(&str, &str)> = spec
+            .tasks
+            .iter()
+            .flat_map(|t| &t.outputs)
+            .filter_map(|o| Some((o.key.as_str(), o.location.as_deref()?)))
+            .collect();
+        located.sort_unstable();
+        for (i, (key, location)) in located.iter().enumerate() {
+            crate::location::check(location, partitions.is_some()).map_err(|reason| {
+                DagError::InvalidLocation {
+                    asset: (*key).to_owned(),
+                    reason,
+                }
+            })?;
+            if let Some((other, _)) = located[i + 1..]
+                .iter()
+                .find(|(_, l)| crate::location::overlap(location, l))
+            {
+                return Err(DagError::OverlappingLocations {
+                    first: (*key).to_owned(),
+                    second: (*other).to_owned(),
+                });
             }
         }
 
@@ -686,7 +781,11 @@ impl Dag {
                 if !seen.insert(key) {
                     return Err(invalid(format!("`{key}` is listed twice")));
                 }
-                if spec.tasks.iter().any(|t| t.outputs.contains(key)) {
+                if spec
+                    .tasks
+                    .iter()
+                    .any(|t| t.outputs.iter().any(|o| o.key == *key))
+                {
                     return Err(invalid(format!(
                         "`{key}` is also an output of this DAG, so it would trigger itself"
                     )));
@@ -994,6 +1093,74 @@ mod tests {
 
     fn parse(yaml: &str) -> Result<Dag, DagError> {
         Dag::from_yaml_str(yaml, Path::new("/base"), &registry())
+    }
+
+    #[test]
+    fn outputs_are_keys_or_keys_with_locations() {
+        let dag = parse(
+            "name: o\npartitions: { daily: { start: 2026-01-01 } }\ntasks:\n  - id: t\n    outputs:\n      - lake/plain\n      - { key: lake/orders, location: \"s3://lake/orders/{partition}/\" }\n    run: { type: empty }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            dag.spec().tasks[0].outputs,
+            [
+                Output::new("lake/plain"),
+                Output {
+                    key: "lake/orders".into(),
+                    location: Some("s3://lake/orders/{partition}/".into()),
+                },
+            ]
+        );
+        // Without a location, an output is written as before, so the
+        // versions of DAGs that don't use locations don't change.
+        assert_eq!(
+            serde_json::to_value(&dag.spec().tasks[0].outputs).unwrap(),
+            serde_json::json!([
+                "lake/plain",
+                { "key": "lake/orders", "location": "s3://lake/orders/{partition}/" },
+            ])
+        );
+    }
+
+    #[test]
+    fn locations_are_checked_when_a_dag_is_loaded() {
+        let with = |partitions: &str, outputs: &str| {
+            parse(&format!(
+                "name: o\n{partitions}tasks:\n  - {{ id: a, outputs: {outputs}, run: {{ type: empty }} }}\n  - {{ id: b, outputs: [{{ key: lake/b, location: \"s3://lake/b/\" }}], run: {{ type: empty }} }}\n"
+            ))
+        };
+        let daily = "partitions: { daily: { start: 2026-01-01 } }\n";
+        assert!(
+            with(
+                daily,
+                "[{ key: lake/a, location: \"s3://lake/a/{partition}/\" }]"
+            )
+            .is_ok()
+        );
+        match with(
+            daily,
+            "[{ key: lake/a, location: \"s3://lake/a/{date}/\" }]",
+        ) {
+            Err(DagError::InvalidLocation { asset, reason }) => {
+                assert_eq!(asset, "lake/a");
+                assert!(reason.contains("{date}"), "{reason}");
+            }
+            other => panic!("expected InvalidLocation, got {other:?}"),
+        }
+        assert!(matches!(
+            with(
+                "",
+                "[{ key: lake/a, location: \"s3://lake/a/{partition}/\" }]"
+            ),
+            Err(DagError::InvalidLocation { .. })
+        ));
+        // Two of its own outputs can't claim the same data either.
+        match with("", "[{ key: lake/a, location: \"s3://lake/b/a/\" }]") {
+            Err(DagError::OverlappingLocations { first, second }) => {
+                assert_eq!((first.as_str(), second.as_str()), ("lake/a", "lake/b"));
+            }
+            other => panic!("expected OverlappingLocations, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1499,7 +1666,7 @@ tasks:
         assert!(spec.catchup);
         assert_eq!(
             dag.task("load").unwrap().outputs,
-            ["lake/orders", "lake/order_lines"]
+            [Output::new("lake/orders"), Output::new("lake/order_lines")]
         );
         assert!(dag.task("extract").unwrap().outputs.is_empty());
         assert!(dag.schedules_partitions());

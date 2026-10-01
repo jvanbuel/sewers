@@ -33,6 +33,7 @@ where
     registers_what_dags_write(fresh().await).await;
     registers_external_assets(fresh().await).await;
     refuses_dags_scheduled_on_assets_nobody_declares(fresh().await).await;
+    asset_locations_are_claims(fresh().await).await;
     records_external_materializations(fresh().await).await;
 }
 
@@ -422,6 +423,7 @@ async fn registers_what_dags_write(store: impl MetadataStore) {
             producer: Some("orders".into()),
             partitions: Some(daily()),
             description: None,
+            location: None,
         }]
     );
     assert_eq!(
@@ -447,6 +449,7 @@ fn external(key: &str, description: &str) -> AssetDef {
         key: key.into(),
         partitions: Some(daily()),
         description: Some(description.into()),
+        location: None,
     }
 }
 
@@ -487,6 +490,80 @@ async fn refuses_dags_scheduled_on_assets_nobody_declares(store: impl MetadataSt
     store.register_dag(&report, "s").await.unwrap();
 }
 
+async fn asset_locations_are_claims(store: impl MetadataStore) {
+    let writes = |name: &str, key: &str, location: &str| {
+        Dag::from_yaml_str(
+            &format!(
+                "name: {name}\npartitions: {{ daily: {{ start: 2026-01-01 }} }}\ntasks:\n  - {{ id: t, outputs: [{{ key: {key}, location: \"{location}\" }}], run: {{ type: empty }} }}\n"
+            ),
+            Path::new("/"),
+            &RunnerRegistry::new(),
+        )
+        .expect("valid DAG")
+        .spec()
+        .clone()
+    };
+    let orders = writes("orders", "lake/orders", "s3://lake/orders/{partition}/");
+    store.register_dag(&orders, "s").await.unwrap();
+    assert_eq!(
+        store.assets(&["lake/orders".into()]).await.unwrap()[0]
+            .location
+            .as_deref(),
+        Some("s3://lake/orders/{partition}/")
+    );
+    // Registering it again keeps its own claim.
+    store.register_dag(&orders, "s").await.unwrap();
+
+    // Another asset can't claim data inside it; nothing is registered.
+    let daily = writes("daily", "lake/orders_daily", "s3://lake/orders/daily/");
+    match store.register_dag(&daily, "s").await {
+        Err(StoreError::LocationTaken {
+            asset,
+            location,
+            other,
+        }) => {
+            assert_eq!(
+                (asset.as_str(), location.as_str(), other.as_str()),
+                (
+                    "lake/orders_daily",
+                    "s3://lake/orders/daily/",
+                    "lake/orders"
+                )
+            );
+        }
+        other => panic!("expected LocationTaken, got {other:?}"),
+    }
+    assert!(store.get_dag("daily").await.unwrap().is_none());
+    assert!(
+        store
+            .assets(&["lake/orders_daily".into()])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Once `orders` moves, the location is free.
+    let moved = writes("orders", "lake/orders", "s3://lake/orders_v2/{partition}/");
+    store.register_dag(&moved, "s").await.unwrap();
+    store.register_dag(&daily, "s").await.unwrap();
+
+    // Asset files claim too, against DAGs and each other.
+    let mut fx = external("lake/fx", "treasury");
+    fx.location = Some("s3://lake/orders/daily/fx/".into());
+    assert!(matches!(
+        store.register_external_assets(&[fx.clone()]).await,
+        Err(StoreError::LocationTaken { ref other, .. }) if other == "lake/orders_daily"
+    ));
+    fx.location = Some("s3://treasury/fx/{partition}/".into());
+    store.register_external_assets(&[fx.clone()]).await.unwrap();
+    store.register_external_assets(&[fx]).await.unwrap();
+    let rates = writes("rates", "lake/rates", "s3://treasury/");
+    assert!(matches!(
+        store.register_dag(&rates, "s").await,
+        Err(StoreError::LocationTaken { ref other, .. }) if other == "lake/fx"
+    ));
+}
+
 async fn registers_external_assets(store: impl MetadataStore) {
     store
         .register_external_assets(&[external("lake/fx", "treasury")])
@@ -504,6 +581,7 @@ async fn registers_external_assets(store: impl MetadataStore) {
             producer: None,
             partitions: Some(daily()),
             description: Some("treasury v2".into()),
+            location: None,
         }]
     );
 

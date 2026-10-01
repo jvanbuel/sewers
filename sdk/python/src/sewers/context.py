@@ -7,6 +7,7 @@
     c = context()
     day = c.partition.key if c.partition else c.logical_time.date()
     scratch = c.scratch_dir  # also $TMPDIR; removed when the attempt ends
+    target = c.output("lake/orders").location  # where to write it, this run
 
 Every runner gives a task the file ``$SEWERS_CONTEXT`` names: the same
 facts as the ``SEWERS_*`` variables, typed.
@@ -34,6 +35,16 @@ class Partition:
 
 
 @dataclass(frozen=True)
+class AssetLocation:
+    """An asset, a partition of it, and where that partition lives, if its
+    producer said."""
+
+    key: str
+    partition: str | None = None
+    location: str | None = None
+
+
+@dataclass(frozen=True)
 class Context:
     """One attempt of one task."""
 
@@ -49,6 +60,17 @@ class Context:
     scratch_dir: str
     partition: Partition | None = None
     params: dict[str, str] = field(default_factory=dict)
+    #: What the run consumed (asset-triggered runs), with where each is.
+    inputs: list[AssetLocation] = field(default_factory=list)
+    #: What the task writes, with where each goes for this run.
+    outputs: list[AssetLocation] = field(default_factory=list)
+
+    def output(self, key: str) -> AssetLocation:
+        """The output `key`; a KeyError if the task doesn't write it."""
+        for o in self.outputs:
+            if o.key == key:
+                return o
+        raise KeyError(f"the task doesn't write {key}")
 
 
 def context(path: str | os.PathLike[str] | None = None) -> Context:
@@ -78,6 +100,14 @@ def context(path: str | os.PathLike[str] | None = None) -> Context:
             end=_time(partition["end"]) if "end" in partition else None,
         ),
         params=dict(raw.get("params") or {}),
+        inputs=[_asset(a) for a in raw.get("inputs") or []],
+        outputs=[_asset(a) for a in raw.get("outputs") or []],
+    )
+
+
+def _asset(raw: dict[str, Any]) -> AssetLocation:
+    return AssetLocation(
+        key=raw["key"], partition=raw.get("partition"), location=raw.get("location")
     )
 
 

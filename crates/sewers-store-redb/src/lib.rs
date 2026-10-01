@@ -5,7 +5,7 @@
 //! redb is synchronous; each trait method runs its transaction on tokio's
 //! blocking pool, so it must be called from within a tokio runtime.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -20,7 +20,8 @@ use sewers_core::{
     Lease, Materialization, MaterializationQuery, MetadataStore, NewMaterialization, NewRun,
     PolicyRule, Pool, PoolStatus, Producer, PurgeReport, RunCommand, RunPage, RunQuery, RunRecord,
     RunState, SlotGrant, SlotRequest, StoreError, TaskInstance, TaskProducer, TaskState, User,
-    check_materializations, dag_inputs, dag_outputs, dag_pools, lease_expiry,
+    check_location_claims, check_materializations, dag_inputs, dag_locations, dag_outputs,
+    dag_pools, lease_expiry,
 };
 
 /// run_id -> JSON [`RunRecord`]
@@ -531,6 +532,7 @@ fn migrate_producers(txn: &redb::WriteTransaction) -> Result<(), StoreError> {
                 producer: Some(dag),
                 partitions,
                 description: None,
+                location: None,
             };
             db!(assets.insert(asset.as_str(), ser(&record)?.as_str()))?;
         }
@@ -1437,12 +1439,19 @@ impl Inner {
                     });
                 }
             }
+            let claims: Vec<(&str, &str)> = defs
+                .iter()
+                .filter_map(|d| Some((d.key.as_str(), d.location.as_deref()?)))
+                .collect();
+            let others = location_claims(&assets, |a| !defs.iter().any(|d| d.key == a.key))?;
+            check_location_claims(&claims, &others)?;
             for def in defs {
                 let record = AssetRecord {
                     key: def.key.clone(),
                     producer: None,
                     partitions: def.partitions.clone(),
                     description: def.description.clone(),
+                    location: def.location.clone(),
                 };
                 db!(assets.insert(def.key.as_str(), ser(&record)?.as_str()))?;
             }
@@ -2253,6 +2262,11 @@ impl Inner {
                 }
             }
             let outputs = dag_outputs(dag);
+            // Its claims, against every asset it doesn't write.
+            let others = location_claims(&assets, |a| {
+                a.producer.as_deref() != Some(dag.name.as_str())
+            })?;
+            check_location_claims(&dag_locations(dag), &others)?;
             for asset in &outputs {
                 if let Some(raw) = db!(assets.get(*asset))? {
                     match de::<AssetRecord>(raw.value())?.producer {
@@ -2281,12 +2295,14 @@ impl Inner {
                     db!(assets.remove(asset))?;
                 }
             }
+            let locations: HashMap<&str, &str> = dag_locations(dag).into_iter().collect();
             for asset in outputs {
                 let record = AssetRecord {
                     key: asset.to_owned(),
                     producer: Some(dag.name.clone()),
                     partitions: dag.partitions.clone(),
                     description: None,
+                    location: locations.get(asset).map(|l| (*l).to_owned()),
                 };
                 db!(assets.insert(asset, ser(&record)?.as_str()))?;
             }
@@ -2595,6 +2611,24 @@ impl Inner {
         }
         db!(txn.commit())
     }
+}
+
+/// The location claims of the assets in `assets` that `keep` selects.
+fn location_claims<T: redb::ReadableTable<&'static str, &'static str>>(
+    assets: &T,
+    keep: impl Fn(&AssetRecord) -> bool,
+) -> Result<Vec<(String, String)>, StoreError> {
+    let mut out = Vec::new();
+    for row in db!(assets.iter())? {
+        let (_, raw) = db!(row)?;
+        let a = de::<AssetRecord>(raw.value())?;
+        if keep(&a)
+            && let Some(location) = a.location
+        {
+            out.push((a.key, location));
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

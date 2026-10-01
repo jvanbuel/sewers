@@ -17,6 +17,7 @@ pub mod dag;
 pub mod diff;
 pub mod duration;
 pub mod environment;
+pub mod location;
 pub mod logs;
 mod memory;
 pub mod ops;
@@ -43,8 +44,9 @@ pub use logs::{AttemptRef, LogError, LogFuture, LogStore, MemoryLogs};
 pub use memory::MemoryStore;
 pub use partition::{Partition, PartitionError, Partitions, PartitionsDef, Window};
 pub use runner::{
-    CancelFuture, ConfigError, EmptyRunner, Failure, FailureKind, RunConfig, RunFuture,
-    RunnerRegistry, Scratch, TaskContext, TaskOutcome, TaskRunner, dispatch_record,
+    AssetLocation, AttemptAssets, CancelFuture, ConfigError, EmptyRunner, Failure, FailureKind,
+    RunConfig, RunFuture, RunnerRegistry, Scratch, TaskContext, TaskOutcome, TaskRunner,
+    dispatch_record,
 };
 pub use signal::ChangeSignal;
 pub use state::{RunState, TaskState};
@@ -54,7 +56,8 @@ pub use store::{
     Materialization, MaterializationQuery, MetadataStore, NewMaterialization, NewRun, PolicyRule,
     Pool, PoolStatus, Producer, PurgeReport, RunCommand, RunCursor, RunPage, RunQuery, RunRecord,
     RunTrigger, SessionRevocation, SlotGrant, SlotRequest, StoreError, TaskInstance, TaskProducer,
-    User, check_materializations, check_pool, check_pool_name, check_user_name, dag_hash,
-    dag_inputs, dag_outputs, dag_pools, lease_expiry, registration_order, token_hash,
+    User, check_location_claims, check_materializations, check_pool, check_pool_name,
+    check_user_name, dag_hash, dag_inputs, dag_locations, dag_outputs, dag_pools, lease_expiry,
+    registration_order, token_hash,
 };
 pub use trigger::{Readiness, TriggerRule, UpstreamCounts};

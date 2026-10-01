@@ -33,6 +33,26 @@
       ],
       "description": "Whole seconds (`90`), or amounts with units `d`, `h`, `m`, `s` (`\"5m\"`, `\"1h30m\"`)."
     },
+    "LocatedOutput": {
+      "additionalProperties": false,
+      "properties": {
+        "key": {
+          "description": "An asset key, like `lake/orders`.",
+          "type": "string"
+        },
+        "location": {
+          "description": "Where the asset lives: a URI (`s3://lake/orders/{partition}/`) or\nan absolute path; `{partition}` is the only variable. No other\nasset may claim an overlapping location.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "key"
+      ],
+      "type": "object"
+    },
     "Mapping": {
       "description": "Which input partitions a partition of an asset-triggered DAG needs.",
       "oneOf": [
@@ -47,6 +67,19 @@
           "type": "string"
         }
       ]
+    },
+    "Output": {
+      "anyOf": [
+        {
+          "description": "An asset key, like `lake/orders`.",
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/LocatedOutput",
+          "description": "An asset key and where the asset lives."
+        }
+      ],
+      "description": "How an output is written in a DAG file."
     },
     "Param": {
       "additionalProperties": false,
@@ -617,9 +650,9 @@
           "description": "Upper bound on a backed-off retry delay (default one day)."
         },
         "outputs": {
-          "description": "Assets this task writes (keys like `lake/orders`). When it succeeds,\neach is recorded as materialised for the run's partition.",
+          "description": "Assets this task writes: keys like `lake/orders`, or `{ key,\nlocation }` to say where the asset lives. When it succeeds, each is\nrecorded as materialised for the run's partition.",
           "items": {
-            "type": "string"
+            "$ref": "#/$defs/Output"
           },
           "type": "array"
         },

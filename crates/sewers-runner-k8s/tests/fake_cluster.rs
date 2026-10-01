@@ -54,6 +54,7 @@ impl Cluster {
             log_path: self.dir.path().join("logs/attempt-1.log"),
             partition: None,
             params: Default::default(),
+            assets: Default::default(),
         }
     }
 

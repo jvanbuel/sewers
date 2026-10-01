@@ -509,6 +509,7 @@ mod tests {
             log_path: dir.join("t.log"),
             partition: None,
             params: Default::default(),
+            assets: Default::default(),
         }
     }
 

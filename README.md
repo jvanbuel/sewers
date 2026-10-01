@@ -432,6 +432,25 @@ tasks:
   window instead (a daily DAG over hourly inputs waits for all 24 hours).
   An unpartitioned DAG runs when each input has something new. Writing an
   input again (a rerun, a backfill) runs the affected partitions again.
+- **Where an asset lives**: an output may say where its data goes, and
+  an asset file where an external asset is, as a URI or absolute path
+  whose only variable is `{partition}`:
+
+  ```yaml
+  outputs:
+    - lake/plain                     # a key alone, as before
+    - { key: lake/orders, location: "s3://lake/orders/dt={partition}/" }
+  ```
+
+  A location is a claim: pushing a DAG (or loading an asset file) whose
+  location overlaps another asset's (one contains the other, path segment
+  by path segment) is refused, so two assets can't quietly write the same
+  data. Each task gets its outputs, and the inputs its run consumed, with
+  their locations resolved for the partition, in `$SEWERS_CONTEXT`
+  (`context().output("lake/orders").location` in the SDKs), so it writes
+  where the asset says rather than where its code happens to say. The
+  asset page shows it. Knowing where doesn't grant access: that is the
+  task's credentials' job.
 - **Inputs must be known**: pushing a DAG scheduled on an asset that no
   registered DAG writes and no asset file declares is refused (a typo
   would otherwise wait forever). `push` and `serve` register a batch's
@@ -861,7 +880,7 @@ business. Two variables make that easy:
 | `SEWERS_ATTEMPT_ID` | Names this attempt (`sewers-` and 16 hex digits); the same one a plugin names its Job or container after. |
 | `SEWERS_PARTITION`, `SEWERS_PARTITION_START`, `SEWERS_PARTITION_END` | For partitioned runs: the partition key, and for time partitions its window. |
 | `SEWERS_PARAM_<NAME>` | Each of the run's [params](#run-parameters), defaults filled in. |
-| `SEWERS_CONTEXT` | A JSON file with the same facts, typed (`run_id`, `task_id`, `try_number`, `attempt_id`, `logical_time`, `partition` with `key`, `start`, `end`, `params`), and the attempt's `scratch_dir`; the SDKs read it with `context()`. |
+| `SEWERS_CONTEXT` | A JSON file with the same facts, typed (`run_id`, `task_id`, `try_number`, `attempt_id`, `logical_time`, `partition` with `key`, `start`, `end`, `params`), the attempt's `scratch_dir`, and its `inputs` and `outputs` (each `key`, `partition` and `location`, resolved); the SDKs read it with `context()`. |
 
 So:
 

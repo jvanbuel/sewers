@@ -505,7 +505,8 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 }
                 let outputs = &dag.task(task).expect("listed task").outputs;
                 if !outputs.is_empty() {
-                    line += &format!("  -> {}", outputs.join(", "));
+                    let keys: Vec<&str> = outputs.iter().map(|o| o.key.as_str()).collect();
+                    line += &format!("  -> {}", keys.join(", "));
                 }
                 println!("{line}");
             }

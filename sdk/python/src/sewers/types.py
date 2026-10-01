@@ -17,6 +17,8 @@ __all__ = [
     "WasmRun",
     "Run",
     "Duration",
+    "LocatedOutput",
+    "Output",
     "TriggerRule",
     "Task",
     "TaskOptions",
@@ -172,6 +174,19 @@ Duration: TypeAlias = int | str | timedelta
 """Whole seconds (`90`), or amounts with units `d`, `h`, `m`, `s` (`"5m"`, `"1h30m"`)."""
 
 
+class LocatedOutput(TypedDict):
+    #: An asset key, like `lake/orders`.
+    key: str
+    #: Where the asset lives: a URI (`s3://lake/orders/{partition}/`) or
+    #: an absolute path; `{partition}` is the only variable. No other
+    #: asset may claim an overlapping location.
+    location: NotRequired[str | None]
+
+
+Output: TypeAlias = str | LocatedOutput
+"""How an output is written in a DAG file."""
+
+
 TriggerRule: TypeAlias = Literal[
     "all_success",
     "all_done",
@@ -202,9 +217,10 @@ class Task(TypedDict):
     depends_on: NotRequired[list[str]]
     #: Upper bound on a backed-off retry delay (default one day).
     max_retry_delay: NotRequired[Duration | None]
-    #: Assets this task writes (keys like `lake/orders`). When it succeeds,
-    #: each is recorded as materialised for the run's partition.
-    outputs: NotRequired[list[str]]
+    #: Assets this task writes: keys like `lake/orders`, or `{ key,
+    #: location }` to say where the asset lives. When it succeeds, each is
+    #: recorded as materialised for the run's partition.
+    outputs: NotRequired[list[Output]]
     #: A pool (see `sewers pool`) whose slots limit how many of its tasks
     #: run at once, across every run and scheduler.
     pool: NotRequired[str | None]
@@ -230,9 +246,10 @@ class TaskOptions(TypedDict):
     depends_on: NotRequired[list[str]]
     #: Upper bound on a backed-off retry delay (default one day).
     max_retry_delay: NotRequired[Duration | None]
-    #: Assets this task writes (keys like `lake/orders`). When it succeeds,
-    #: each is recorded as materialised for the run's partition.
-    outputs: NotRequired[list[str]]
+    #: Assets this task writes: keys like `lake/orders`, or `{ key,
+    #: location }` to say where the asset lives. When it succeeds, each is
+    #: recorded as materialised for the run's partition.
+    outputs: NotRequired[list[Output]]
     #: A pool (see `sewers pool`) whose slots limit how many of its tasks
     #: run at once, across every run and scheduler.
     pool: NotRequired[str | None]

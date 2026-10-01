@@ -1556,7 +1556,7 @@ async fn materialization_ids_are_never_reused(store: impl MetadataStore) {
         let mut a = TaskInstance::new("a");
         a.state = TaskState::Success;
         a.try_number = 1;
-        let asset = dag.tasks[0].outputs[0].clone();
+        let asset = dag.tasks[0].outputs[0].key.clone();
         store
             .commit_tasks(
                 run,

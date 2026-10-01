@@ -53,6 +53,7 @@ impl Fake {
             log_path: self.dir.path().join(format!("logs/{task}.log")),
             partition: None,
             params: Default::default(),
+            assets: Default::default(),
         }
     }
 

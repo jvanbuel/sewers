@@ -65,6 +65,7 @@
 		{#if asset.producer}<a href="/dags/{encodeURIComponent(asset.producer)}">{asset.producer}</a>
 		{:else}a system outside sewers{/if}.
 		{asset.partitions ? `Partitioned ${asset.partitions}.` : 'Not partitioned.'}
+		{#if asset.location}Lives at <code>{asset.location}</code>.{/if}
 		{#if asset.consumers.length}
 			Triggers
 			{#each asset.consumers as dag, i (dag)}{i ? ', ' : ''}<a href="/dags/{encodeURIComponent(dag)}"

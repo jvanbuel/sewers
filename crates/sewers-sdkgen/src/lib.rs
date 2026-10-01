@@ -71,8 +71,8 @@ pub fn outputs(schema: &Value) -> Vec<Output> {
 
 /// A task's `$SEWERS_CONTEXT` file as sewers writes it
 /// (`TaskContext::context`, and the runner's `scratch_dir`), for the
-/// SDKs' tests of `context()`: a partitioned run with params, and a
-/// logical time with nanoseconds, as real ones have.
+/// SDKs' tests of `context()`: a partitioned run with params and assets,
+/// and a logical time with nanoseconds, as real ones have.
 pub fn context_example() -> String {
     use sewers_core::partition::{Partition, Window};
     let ctx = sewers_core::TaskContext {
@@ -94,6 +94,25 @@ pub fn context_example() -> String {
             .into_iter()
             .map(|(k, v)| (k.to_owned(), v.to_owned()))
             .collect(),
+        assets: sewers_core::AttemptAssets {
+            inputs: vec![
+                sewers_core::AssetLocation {
+                    key: "lake/orders".into(),
+                    partition: Some("2026-09-24".into()),
+                    location: Some("s3://lake/orders/2026-09-24/".into()),
+                },
+                sewers_core::AssetLocation {
+                    key: "ref/countries".into(),
+                    partition: None,
+                    location: None,
+                },
+            ],
+            outputs: vec![sewers_core::AssetLocation {
+                key: "marts/revenue".into(),
+                partition: Some("2026-09-24".into()),
+                location: Some("s3://marts/revenue/2026-09-24/".into()),
+            }],
+        },
     };
     let mut context = ctx.context();
     context["scratch_dir"] = "/sewers/scratch".into();

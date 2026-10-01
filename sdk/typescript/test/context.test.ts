@@ -28,6 +28,16 @@ test("reads the file sewers writes", () => {
     });
     assert.deepEqual(c.params, { days: "7", mode: "full" });
     assert.equal(c.scratchDir, "/sewers/scratch");
+    // Where its outputs go and its inputs are, for this run.
+    assert.deepEqual(c.outputs, [
+      { key: "marts/revenue", partition: "2026-09-24", location: "s3://marts/revenue/2026-09-24/" },
+    ]);
+    assert.deepEqual(c.inputs, [
+      { key: "lake/orders", partition: "2026-09-24", location: "s3://lake/orders/2026-09-24/" },
+      { key: "ref/countries", partition: null, location: null },
+    ]);
+    assert.equal(c.output("marts/revenue").location, "s3://marts/revenue/2026-09-24/");
+    assert.throws(() => c.output("marts/nope"), /marts\/nope/);
   } finally {
     delete process.env.SEWERS_CONTEXT;
   }

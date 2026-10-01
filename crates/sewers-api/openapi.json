@@ -754,7 +754,7 @@
             }
           },
           "409": {
-            "description": "One of its outputs is written by another DAG, a pool it names doesn't exist, or it is scheduled on an asset no DAG writes and no asset file declares",
+            "description": "One of its outputs is written by another DAG or claims a location overlapping another asset's, a pool it names doesn't exist, or it is scheduled on an asset no DAG writes and no asset file declares",
             "content": {
               "application/json": {
                 "schema": {
@@ -2505,6 +2505,13 @@
           "key": {
             "type": "string"
           },
+          "location": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where it lives, as its producer declared it (`{partition}` stands\nfor a partition's key); no other asset's location overlaps it."
+          },
           "partitions": {
             "type": [
               "string",
@@ -2553,6 +2560,13 @@
                 "type": "null"
               }
             ]
+          },
+          "location": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where it lives, as its producer declared it."
           },
           "partitions": {
             "type": [

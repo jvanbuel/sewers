@@ -303,7 +303,7 @@ impl DagDetail {
                     retries: t.effective_retries(&spec.defaults),
                     retry_delay_secs: t.effective_retry_delay_secs(&spec.defaults),
                     timeout_secs: t.effective_timeout_secs(&spec.defaults),
-                    outputs: t.outputs.clone(),
+                    outputs: t.outputs.iter().map(|o| o.key.clone()).collect(),
                 }
             })
             .collect();
@@ -464,6 +464,9 @@ pub struct Asset {
     /// How it's partitioned, e.g. `daily from 2026-01-01`.
     pub partitions: Option<String>,
     pub description: Option<String>,
+    /// Where it lives, as its producer declared it (`{partition}` stands
+    /// for a partition's key); no other asset's location overlaps it.
+    pub location: Option<String>,
 }
 
 impl From<sewers_core::AssetRecord> for Asset {
@@ -473,6 +476,7 @@ impl From<sewers_core::AssetRecord> for Asset {
             producer: a.producer,
             partitions: a.partitions.map(|p| p.to_string()),
             description: a.description,
+            location: a.location,
         }
     }
 }
@@ -829,6 +833,8 @@ pub struct AssetDetail {
     pub producer: Option<String>,
     pub partitions: Option<String>,
     pub description: Option<String>,
+    /// Where it lives, as its producer declared it.
+    pub location: Option<String>,
     /// DAGs triggered by it (`schedule: { assets }`).
     pub consumers: Vec<String>,
     pub latest: Option<Materialization>,

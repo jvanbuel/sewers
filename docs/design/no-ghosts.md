@@ -264,9 +264,18 @@ Each test-first, as usual.
    `each_task_records_what_it_was_dispatched_with`); the API returns it,
    the run page shows it. A reattached attempt keeps its record. Only the
    latest attempt's is kept, as a task instance holds one attempt.
-3. **Asset locations as claims.** Store conformance for overlapping
-   locations (all three backends); locations in the context file;
-   required output reports.
+3. **Asset locations as claims.** Done, but for output reports:
+   `sewers_core::location` (checking, resolving, overlap path segment by
+   path segment); outputs are `key` or `{ key, location }` (written back
+   as a plain key without one, so existing DAGs keep their versions),
+   asset files may give a location, both checked at load; registering
+   refuses a location overlapping another asset's (`LocationTaken`; all
+   three stores, conformance's `asset_locations_are_claims`; Postgres
+   takes one advisory lock for claims); the context gives each task its
+   outputs and its run's consumed inputs with resolved locations, read
+   by the SDKs' `context()`; the API and the asset page show locations.
+   Not done: a Wasm task's output preopened as a directory (a location
+   is rarely a local path), and output reports (next).
 4. **Tokens.** Issuer and JWKS (API tests verify a token against the
    published keys, and that claims come from the store); refresh (a
    long-running fake attempt sees its file replaced before expiry);

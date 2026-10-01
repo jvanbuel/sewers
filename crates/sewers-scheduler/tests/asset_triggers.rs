@@ -5,7 +5,7 @@ mod common;
 
 use common::Env;
 use sewers_core::{
-    AssetDef, ConsumedInput, Dag, MetadataStore, PartitionsDef, RunState, RunTrigger,
+    AssetDef, AssetLocation, ConsumedInput, Dag, MetadataStore, PartitionsDef, RunState, RunTrigger,
 };
 use sewers_scheduler::{Evaluation, PartitionStatus};
 
@@ -342,6 +342,7 @@ async fn external_materializations_count_as_inputs() {
                 start: "2026-01-01".into(),
             }),
             description: None,
+            location: None,
         }])
         .await
         .unwrap();
@@ -459,5 +460,65 @@ async fn reconciling_catches_up_on_materializations_since_the_last_run() {
             .await
             .unwrap()
             .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_task_learns_where_its_inputs_and_outputs_live() {
+    let env = Env::new();
+    let located = |name: &str, asset: &str, location: &str| {
+        env.dag(&format!(
+            "name: {name}\npartitions: {{ daily: {{ start: 2026-01-01 }} }}\ntasks:\n  - {{ id: t, outputs: [{{ key: {asset}, location: \"{location}\" }}], run: {{ type: fake }} }}\n"
+        ))
+    };
+    let orders = located("orders", "lake/orders", "s3://lake/orders/dt={partition}/");
+    // `fx` says nowhere: its input comes without a location.
+    let fx = env.producer("fx", "lake/fx");
+    let revenue = env.dag(
+        "name: revenue\npartitions: { daily: { start: 2026-01-01 } }\nschedule: { assets: [lake/orders, lake/fx] }\ntasks:\n  - { id: t, outputs: [{ key: marts/revenue, location: \"s3://marts/revenue/{partition}/\" }], run: { type: fake } }\n",
+    );
+    env.register(&[&orders, &fx, &revenue]).await;
+    env.build(&orders, "2026-09-23").await;
+    env.build(&fx, "2026-09-23").await;
+    let run_id = queued(
+        env.sched
+            .evaluate_asset_trigger(&revenue, Some("2026-09-23"))
+            .await
+            .unwrap(),
+    );
+    env.store().start_queued_runs("revenue").await.unwrap();
+    env.sched.drive(&run_id).await.unwrap();
+
+    let ctx = env
+        .probe
+        .contexts()
+        .into_iter()
+        .find(|c| c.run_id == run_id)
+        .expect("the revenue task ran");
+    let day = Some("2026-09-23".to_owned());
+    assert_eq!(
+        ctx.assets.outputs,
+        [AssetLocation {
+            key: "marts/revenue".into(),
+            partition: day.clone(),
+            location: Some("s3://marts/revenue/2026-09-23/".into()),
+        }]
+    );
+    let mut inputs = ctx.assets.inputs.clone();
+    inputs.sort_by(|a, b| a.key.cmp(&b.key));
+    assert_eq!(
+        inputs,
+        [
+            AssetLocation {
+                key: "lake/fx".into(),
+                partition: day.clone(),
+                location: None,
+            },
+            AssetLocation {
+                key: "lake/orders".into(),
+                partition: day,
+                location: Some("s3://lake/orders/dt=2026-09-23/".into()),
+            },
+        ]
     );
 }

@@ -228,5 +228,15 @@ Tests:
   `each_task_records_what_it_was_dispatched_with`
   (`tests/environment.rs`), the API's `shows_a_run_and_its_tasks`, the
   UI's `DispatchedWith` (unit, and the clear flow in `e2e/actions.spec.ts`).
+- Asset locations (claims; `crates/sewers-core/src/location.rs` and its
+  tests): outputs as `{ key, location }` and the load-time checks in
+  `dag.rs` (`outputs_are_keys_or_keys_with_locations`,
+  `locations_are_checked_when_a_dag_is_loaded`) and `asset.rs`; the
+  conformance suite's `asset_locations_are_claims`; the run loop's
+  `a_task_learns_where_its_inputs_and_outputs_live`
+  (`tests/asset_triggers.rs`); the API's
+  `an_asset_cant_claim_another_assets_location` (409) and
+  `lists_assets_with_their_producers`; the SDKs' `context()` tests; the
+  asset page in `e2e/actions.spec.ts`.
 - Real processes, Wasm and redb together: `crates/sewers/tests/end_to_end.rs`;
   the CLI binary: `crates/sewers/tests/cli.rs`.

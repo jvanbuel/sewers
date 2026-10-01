@@ -253,6 +253,33 @@ async fn relative_paths_are_resolved_against_the_dag_root() {
 }
 
 #[tokio::test]
+async fn an_asset_cant_claim_another_assets_location() {
+    let api = Api::new().await;
+    let writes = |name: &str, key: &str, location: &str| json!({ "name": name, "tasks": [{ "id": "t", "outputs": [{ "key": key, "location": location }], "run": { "type": "empty" } }] });
+    let (status, body) = api
+        .push(
+            ROOT,
+            "orders",
+            writes("orders", "lake/orders", "s3://lake/orders/"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = api
+        .push(
+            ROOT,
+            "daily",
+            writes("daily", "lake/daily", "s3://lake/orders/daily/"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let detail = body["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("lake/daily") && detail.contains("lake/orders"),
+        "{detail}"
+    );
+}
+
+#[tokio::test]
 async fn a_dag_must_name_pools_and_inputs_that_exist() {
     let api = Api::new().await;
     let pooled = json!({ "name": "p", "tasks": [{ "id": "t", "pool": "warehouse", "run": { "type": "empty" } }] });

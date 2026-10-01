@@ -471,6 +471,7 @@ mod tests {
             log_path: dir.join("t.log"),
             partition: None,
             params: Default::default(),
+            assets: Default::default(),
         }
     }
 
@@ -519,6 +520,7 @@ mod tests {
             log_path: dir.path().join("t.log"),
             partition: None,
             params: Default::default(),
+            assets: Default::default(),
         };
         let config = RunConfig::new();
         let slow = runner.backend();

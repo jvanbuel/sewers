@@ -39,11 +39,13 @@ impl Api {
                         start: "2026-01-01".into(),
                     }),
                     description: Some("Treasury rates".into()),
+                    location: Some("s3://treasury/fx/{partition}/".into()),
                 },
                 AssetDef {
                     key: "ref/countries".into(),
                     partitions: None,
                     description: None,
+                    location: None,
                 },
             ])
             .await
@@ -91,9 +93,9 @@ async fn lists_assets_with_their_producers() {
     assert_eq!(
         body,
         json!({ "assets": [
-            { "key": "lake/fx", "producer": null, "partitions": "daily from 2026-01-01", "description": "Treasury rates" },
-            { "key": "lake/orders", "producer": "orders", "partitions": "daily from 2026-01-01", "description": null },
-            { "key": "ref/countries", "producer": null, "partitions": null, "description": null },
+            { "key": "lake/fx", "producer": null, "partitions": "daily from 2026-01-01", "description": "Treasury rates", "location": "s3://treasury/fx/{partition}/" },
+            { "key": "lake/orders", "producer": "orders", "partitions": "daily from 2026-01-01", "description": null, "location": null },
+            { "key": "ref/countries", "producer": null, "partitions": null, "description": null, "location": null },
         ]})
     );
 }

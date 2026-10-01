@@ -38,7 +38,7 @@ import type {
 import { toWire } from "./types.ts";
 
 export * from "./types.ts";
-export { context, type Context, type Partition } from "./context.ts";
+export { context, type AssetLocation, type Context, type Partition } from "./context.ts";
 
 /** Starts a DAG named `name`; add tasks with {@link DagBuilder.task}. */
 export function dag(name: string, options: DagOptions = {}): DagBuilder {

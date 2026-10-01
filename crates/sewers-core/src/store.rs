@@ -624,6 +624,10 @@ pub struct AssetRecord {
     /// Its partitions: the producing DAG's, or as declared.
     pub partitions: Option<PartitionsDef>,
     pub description: Option<String>,
+    /// Where it lives, as its producer (or asset file) declared it: its
+    /// claim (see [`crate::location`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
 }
 
 /// An asset a task wrote, to record with the commit that makes the task
@@ -697,6 +701,45 @@ pub fn check_materializations(
         .collect()
 }
 
+/// Checks new location claims (`(asset, location)`) against the claims of
+/// the assets this registration doesn't replace (`others`): fails with
+/// [`StoreError::LocationTaken`] for the first new claim, by asset key,
+/// that overlaps one of them (see [`crate::location::overlap`]).
+pub fn check_location_claims(
+    new: &[(&str, &str)],
+    others: &[(String, String)],
+) -> Result<(), StoreError> {
+    let mut others: Vec<&(String, String)> = others.iter().collect();
+    others.sort_unstable();
+    let mut new = new.to_vec();
+    new.sort_unstable();
+    for (asset, location) in new {
+        if let Some((other, _)) = others
+            .iter()
+            .find(|(_, l)| crate::location::overlap(location, l))
+        {
+            return Err(StoreError::LocationTaken {
+                asset: asset.to_owned(),
+                location: location.to_owned(),
+                other: other.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// An asset's claims from a DAG: its outputs with a location, by key.
+pub fn dag_locations(dag: &DagSpec) -> Vec<(&str, &str)> {
+    let mut out: Vec<(&str, &str)> = dag
+        .tasks
+        .iter()
+        .flat_map(|t| &t.outputs)
+        .filter_map(|o| Some((o.key.as_str(), o.location.as_deref()?)))
+        .collect();
+    out.sort_unstable();
+    out
+}
+
 /// The pools `dag`'s tasks run in (their own, or the DAG's default),
 /// each once, sorted.
 pub fn dag_pools(dag: &DagSpec) -> Vec<&str> {
@@ -762,7 +805,7 @@ pub fn dag_outputs(dag: &DagSpec) -> Vec<&str> {
     let mut out: Vec<&str> = dag
         .tasks
         .iter()
-        .flat_map(|t| t.outputs.iter().map(String::as_str))
+        .flat_map(|t| t.outputs.iter().map(|o| o.key.as_str()))
         .collect();
     out.sort_unstable();
     out.dedup();
@@ -1146,6 +1189,14 @@ pub enum StoreError {
     ExternalAsset(String),
     #[error("asset `{0}` is not known")]
     UnknownAsset(String),
+    #[error(
+        "asset `{asset}` can't claim `{location}`: it overlaps the location of asset `{other}`"
+    )]
+    LocationTaken {
+        asset: String,
+        location: String,
+        other: String,
+    },
     #[error("pool `{0}` doesn't exist: create it first (`sewers pool set`)")]
     UnknownPool(String),
     #[error(

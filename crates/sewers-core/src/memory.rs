@@ -758,6 +758,14 @@ impl MetadataStore for MemoryStore {
             return Err(StoreError::UnknownInput(input.to_owned()));
         }
         let outputs = crate::store::dag_outputs(dag);
+        // Its claims, against every asset it doesn't write.
+        let others: Vec<(String, String)> = db
+            .assets
+            .values()
+            .filter(|a| a.producer.as_deref() != Some(dag.name.as_str()))
+            .filter_map(|a| Some((a.key.clone(), a.location.clone()?)))
+            .collect();
+        crate::store::check_location_claims(&crate::store::dag_locations(dag), &others)?;
         for asset in &outputs {
             match db.assets.get(*asset).map(|a| &a.producer) {
                 Some(None) => return Err(StoreError::ExternalAsset((*asset).to_owned())),
@@ -772,6 +780,8 @@ impl MetadataStore for MemoryStore {
         }
         db.assets
             .retain(|_, a| a.producer.as_deref() != Some(dag.name.as_str()));
+        let locations: std::collections::HashMap<&str, &str> =
+            crate::store::dag_locations(dag).into_iter().collect();
         for asset in outputs {
             db.assets.insert(
                 asset.to_owned(),
@@ -780,6 +790,7 @@ impl MetadataStore for MemoryStore {
                     producer: Some(dag.name.clone()),
                     partitions: dag.partitions.clone(),
                     description: None,
+                    location: locations.get(asset).map(|l| (*l).to_owned()),
                 },
             );
         }
@@ -1012,6 +1023,17 @@ impl MetadataStore for MemoryStore {
                 });
             }
         }
+        let claims: Vec<(&str, &str)> = defs
+            .iter()
+            .filter_map(|d| Some((d.key.as_str(), d.location.as_deref()?)))
+            .collect();
+        let others: Vec<(String, String)> = db
+            .assets
+            .values()
+            .filter(|a| !defs.iter().any(|d| d.key == a.key))
+            .filter_map(|a| Some((a.key.clone(), a.location.clone()?)))
+            .collect();
+        crate::store::check_location_claims(&claims, &others)?;
         for def in defs {
             db.assets.insert(
                 def.key.clone(),
@@ -1020,6 +1042,7 @@ impl MetadataStore for MemoryStore {
                     producer: None,
                     partitions: def.partitions.clone(),
                     description: def.description.clone(),
+                    location: def.location.clone(),
                 },
             );
         }

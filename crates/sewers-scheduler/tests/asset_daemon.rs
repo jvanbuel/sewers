@@ -187,6 +187,7 @@ async fn external_materializations_trigger_consumers() {
             key: "lake/fx".into(),
             partitions: None,
             description: None,
+            location: None,
         }])
         .await
         .unwrap();

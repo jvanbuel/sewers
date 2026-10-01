@@ -128,6 +128,20 @@ export type Run = DockerRun | EmptyRun | K8sRun | ProcessRun | WasmRun;
 /** Whole seconds (`90`), or amounts with units `d`, `h`, `m`, `s` (`"5m"`, `"1h30m"`). */
 export type Duration = number | string;
 
+export interface LocatedOutput {
+  /** An asset key, like `lake/orders`. */
+  key: string;
+  /**
+   * Where the asset lives: a URI (`s3://lake/orders/{partition}/`) or
+   * an absolute path; `{partition}` is the only variable. No other
+   * asset may claim an overlapping location.
+   */
+  location?: string | null;
+}
+
+/** How an output is written in a DAG file. */
+export type Output = string | LocatedOutput;
+
 /** When a task may run, given how its upstreams ended. */
 export type TriggerRule =
   /** Every upstream succeeded (the default). */
@@ -154,10 +168,11 @@ export interface Task {
   /** Upper bound on a backed-off retry delay (default one day). */
   maxRetryDelay?: Duration | null;
   /**
-   * Assets this task writes (keys like `lake/orders`). When it succeeds,
-   * each is recorded as materialised for the run's partition.
+   * Assets this task writes: keys like `lake/orders`, or `{ key,
+   * location }` to say where the asset lives. When it succeeds, each is
+   * recorded as materialised for the run's partition.
    */
-  outputs?: string[];
+  outputs?: Output[];
   /**
    * A pool (see `sewers pool`) whose slots limit how many of its tasks
    * run at once, across every run and scheduler.
@@ -397,7 +412,8 @@ const RECORDS: Record<string, RecordShape> = {
   ProcessRun: { fields: { type: ["type", null], command: ["command", null], cwd: ["cwd", null], env: ["env", null], inheritEnv: ["inherit_env", null], killGrace: ["kill_grace", null] }, tag: ["type", "process"] },
   WasmRunPreopen: { fields: { host: ["host", null], guest: ["guest", null], readOnly: ["read_only", null] } },
   WasmRun: { fields: { type: ["type", null], module: ["module", null], args: ["args", null], env: ["env", null], fuel: ["fuel", null], maxMemoryMb: ["max_memory_mb", null], preopens: ["preopens", { list: "WasmRunPreopen" }] }, tag: ["type", "wasm"] },
-  Task: { fields: { id: ["id", null], run: ["run", "Run"], dependsOn: ["depends_on", null], maxRetryDelay: ["max_retry_delay", null], outputs: ["outputs", null], pool: ["pool", null], priority: ["priority", null], retries: ["retries", null], retryDelay: ["retry_delay", null], retryExponentialBackoff: ["retry_exponential_backoff", null], timeout: ["timeout", null], triggerRule: ["trigger_rule", null] } },
+  LocatedOutput: { fields: { key: ["key", null], location: ["location", null] } },
+  Task: { fields: { id: ["id", null], run: ["run", "Run"], dependsOn: ["depends_on", null], maxRetryDelay: ["max_retry_delay", null], outputs: ["outputs", { list: "Output" }], pool: ["pool", null], priority: ["priority", null], retries: ["retries", null], retryDelay: ["retry_delay", null], retryExponentialBackoff: ["retry_exponential_backoff", null], timeout: ["timeout", null], triggerRule: ["trigger_rule", null] } },
   TaskDefaults: { fields: { maxRetryDelay: ["max_retry_delay", null], pool: ["pool", null], retries: ["retries", null], retryDelay: ["retry_delay", null], retryExponentialBackoff: ["retry_exponential_backoff", null], timeout: ["timeout", null] } },
   Param: { fields: { allowed: ["allowed", null], default: ["default", null], description: ["description", null] } },
   Daily: { fields: { start: ["start", null] } },
@@ -412,12 +428,13 @@ const RECORDS: Record<string, RecordShape> = {
 };
 const ALIASES: Record<string, Shape> = {
   Run: { union: ["DockerRun", "EmptyRun", "K8sRun", "ProcessRun", "WasmRun"] },
+  Output: { union: [null, "LocatedOutput"] },
   Partitions: { union: ["DailyPartitions", "HourlyPartitions", "CronPartitions", "StaticPartitions"] },
   Schedule: { union: [null, "AssetSchedule"] },
 };
 
 /** The types `toWire` knows. */
-export type TypeName = "DockerRun" | "EmptyRun" | "K8sRunResources" | "K8sRun" | "ProcessRun" | "WasmRunPreopen" | "WasmRun" | "Task" | "TaskDefaults" | "Param" | "Daily" | "DailyPartitions" | "Hourly" | "HourlyPartitions" | "Cron" | "CronPartitions" | "StaticPartitions" | "AssetSchedule" | "Dag" | "Run" | "Partitions" | "Schedule";
+export type TypeName = "DockerRun" | "EmptyRun" | "K8sRunResources" | "K8sRun" | "ProcessRun" | "WasmRunPreopen" | "WasmRun" | "LocatedOutput" | "Task" | "TaskDefaults" | "Param" | "Daily" | "DailyPartitions" | "Hourly" | "HourlyPartitions" | "Cron" | "CronPartitions" | "StaticPartitions" | "AssetSchedule" | "Dag" | "Run" | "Output" | "Partitions" | "Schedule";
 
 const isObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);

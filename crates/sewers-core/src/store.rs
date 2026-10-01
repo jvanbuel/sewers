@@ -226,6 +226,11 @@ pub struct TaskInstance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<crate::runner::FailureKind>,
     pub log_path: Option<PathBuf>,
+    /// What the latest attempt was dispatched with: its runner (`type`)
+    /// and settings, the environment file's filled in as they were then
+    /// (see [`crate::runner::dispatch_record`]). Where it ran, as a fact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatched_with: Option<serde_json::Value>,
 }
 
 impl TaskInstance {
@@ -239,6 +244,7 @@ impl TaskInstance {
             last_error: None,
             failure: None,
             log_path: None,
+            dispatched_with: None,
         }
     }
 }

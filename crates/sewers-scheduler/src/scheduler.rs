@@ -13,8 +13,8 @@ use std::time::Duration;
 use chrono::Utc;
 use sewers_core::{
     AttemptRef, BreakerState, ChangeCursor, ChangeKind, Dag, Failure, FailureKind, Fence, LogStore,
-    MetadataStore, NewMaterialization, NewRun, Partition, Readiness, RunCommand, RunQuery,
-    RunRecord, RunState, RunTrigger, RunnerRegistry, SlotGrant, SlotRequest, StoreError,
+    MetadataStore, NewMaterialization, NewRun, Partition, Readiness, RunCommand, RunConfig,
+    RunQuery, RunRecord, RunState, RunTrigger, RunnerRegistry, SlotGrant, SlotRequest, StoreError,
     TaskContext, TaskInstance, TaskOutcome, TaskRunner, TaskState, UpstreamCounts,
 };
 use tokio::sync::mpsc;
@@ -529,7 +529,9 @@ struct RunDriver<S> {
     /// (read once, when the run first asks for a slot).
     expected_secs: Option<HashMap<String, u64>>,
     /// Tasks marked running in the current pass; dispatched after the commit.
-    to_dispatch: Vec<(usize, TaskContext)>,
+    /// Tasks to hand to their runners after the next commit, with the
+    /// settings to run them with (the environment's filled in).
+    to_dispatch: Vec<(usize, TaskContext, RunConfig)>,
     unfinished: usize,
     running: usize,
     retries_pending: usize,
@@ -628,8 +630,10 @@ impl<S: MetadataStore> RunDriver<S> {
                         "task was running when the scheduler stopped; reattaching to its attempt");
                     let started_at = ti.started_at.unwrap_or_else(Utc::now);
                     let ctx = self.context(pos, ti.try_number, started_at);
+                    // Not a new attempt: its record stays as it was.
+                    let config = self.resolved(pos);
                     self.running += 1;
-                    self.to_dispatch.push((pos, ctx));
+                    self.to_dispatch.push((pos, ctx, config));
                 }
                 TaskState::Running => {
                     tracing::warn!(run = %self.run_id, task = %self.id(pos),
@@ -1194,19 +1198,32 @@ impl<S: MetadataStore> RunDriver<S> {
         }
     }
 
+    /// The task's settings with the environment's filled in, as they are
+    /// now.
+    fn resolved(&self, pos: usize) -> RunConfig {
+        let spec = &self.dag.spec().tasks[pos].run;
+        self.sched.runners.resolve(&spec.kind, &spec.config)
+    }
+
     fn start(&mut self, pos: usize) -> Result<(), SchedulerError> {
         let try_number = self.instances[pos].try_number + 1;
         let now = Utc::now();
         let ctx = self.context(pos, try_number, now);
         let lp = ctx.log_path.clone();
+        // What the attempt runs with, recorded with the commit that starts
+        // it: where it ran is then a fact, whatever the environment file
+        // says later.
+        let config = self.resolved(pos);
+        let record = sewers_core::dispatch_record(&self.dag.spec().tasks[pos].run.kind, &config);
         self.transition(pos, TaskState::Running, move |ti| {
             ti.try_number = try_number;
             ti.started_at = Some(now);
             ti.ended_at = None;
             ti.log_path = Some(lp);
+            ti.dispatched_with = Some(record);
         })?;
         self.running += 1;
-        self.to_dispatch.push((pos, ctx));
+        self.to_dispatch.push((pos, ctx, config));
         Ok(())
     }
 
@@ -1232,12 +1249,9 @@ impl<S: MetadataStore> RunDriver<S> {
 
     /// Hands tasks marked `running` by the last commit to their runners.
     fn dispatch(&mut self) {
-        for (pos, ctx) in std::mem::take(&mut self.to_dispatch) {
+        for (pos, ctx, config) in std::mem::take(&mut self.to_dispatch) {
             let try_number = ctx.try_number;
             tracing::info!(run = %ctx.run_id, task = %ctx.task_id, try_number = ctx.try_number, "task started");
-            let spec = self.dag.spec().tasks[pos].run.clone();
-            // The environment's settings as they are now.
-            let config = self.sched.runners.resolve(&spec.kind, &spec.config);
             let runner = self.runner(pos).clone();
             let context = ctx.clone();
             let tx = self.tx.clone();

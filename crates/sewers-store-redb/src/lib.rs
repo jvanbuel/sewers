@@ -2148,6 +2148,7 @@ impl Inner {
                         ti.ended_at = None;
                         ti.last_error = None;
                         ti.failure = None;
+                        ti.dispatched_with = None;
                     }
                 }
                 db!(table.insert((run_id, task.as_str()), ser(&ti)?.as_str()))?;

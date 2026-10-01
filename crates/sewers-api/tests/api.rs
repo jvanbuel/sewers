@@ -141,6 +141,7 @@ async fn finish(store: &MemoryStore, run: &str, state: TaskState) {
             ti.try_number = 1;
             ti.last_error = (state == TaskState::Failed).then(|| "boom".into());
             ti.failure = (state == TaskState::Failed).then_some(sewers_core::FailureKind::External);
+            ti.dispatched_with = Some(serde_json::json!({ "type": "k8s", "namespace": "data" }));
             (TaskState::Pending, ti)
         })
         .collect();
@@ -478,6 +479,12 @@ async fn shows_a_run_and_its_tasks() {
     let failed = api.get_ok("/api/v1/runs/r2/tasks").await;
     assert_eq!(failed["tasks"][0]["last_error"], "boom");
     assert_eq!(failed["tasks"][0]["failure"], "external");
+    // Where the latest attempt ran, as recorded when it started.
+    assert_eq!(
+        failed["tasks"][0]["dispatched_with"],
+        serde_json::json!({ "type": "k8s", "namespace": "data" })
+    );
+    assert_eq!(tasks[3]["dispatched_with"], Value::Null, "not started yet");
     // Runs can be found by the kind of their tasks' failures.
     let by_kind = api.get_ok("/api/v1/runs?failure=external").await;
     let ids: Vec<&str> = by_kind["runs"]

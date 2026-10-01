@@ -146,6 +146,27 @@ impl TaskContext {
     }
 }
 
+/// What an attempt is recorded as having been dispatched with
+/// ([`crate::TaskInstance::dispatched_with`]): its runner as `type`, and
+/// its settings as resolved (the environment file's filled in), but only
+/// the names of its `env` variables.
+pub fn dispatch_record(kind: &str, config: &RunConfig) -> serde_json::Value {
+    let mut record = serde_json::Map::new();
+    record.insert("type".into(), kind.into());
+    for (key, value) in config {
+        let value = match (key.as_str(), value) {
+            ("env", serde_json::Value::Object(vars)) => vars
+                .keys()
+                .map(|name| (name.clone(), "<redacted>".into()))
+                .collect::<serde_json::Map<_, _>>()
+                .into(),
+            _ => value.clone(),
+        };
+        record.insert(key.clone(), value);
+    }
+    record.into()
+}
+
 /// An attempt's own directory on the scheduler's host, for runners that
 /// run tasks there (process, Wasm): the task's `TMPDIR`, and where its
 /// `context.json` ([`TaskContext::context`]) is. Created empty for the
@@ -580,6 +601,34 @@ mod tests {
             partition: None,
             params: Default::default(),
         }
+    }
+
+    #[test]
+    fn a_dispatch_record_is_the_runner_and_its_settings_without_env_values() {
+        let config: RunConfig = serde_json::from_value(serde_json::json!({
+            "image": "etl:1.4",
+            "context": "prod-eu",
+            "env": { "REGION": "eu", "API_KEY": "s3cret" },
+            "labels": { "team": "data" },
+        }))
+        .unwrap();
+        assert_eq!(
+            dispatch_record("k8s", &config),
+            serde_json::json!({
+                "type": "k8s",
+                "image": "etl:1.4",
+                "context": "prod-eu",
+                // Which variables were set, not their values: an
+                // environment file may hold some that not everyone who
+                // can read a run should see.
+                "env": { "REGION": "<redacted>", "API_KEY": "<redacted>" },
+                "labels": { "team": "data" },
+            })
+        );
+        assert_eq!(
+            dispatch_record("empty", &RunConfig::new()),
+            serde_json::json!({ "type": "empty" })
+        );
     }
 
     #[test]

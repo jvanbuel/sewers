@@ -1409,6 +1409,14 @@ export interface components {
         };
         /** @description One task's state within one run. */
         TaskRun: {
+            /**
+             * @description What the latest attempt was dispatched with, recorded when it
+             *     started: its runner (`type`) and settings, the environment file's
+             *     filled in as they were then; `env` variables by name only.
+             */
+            dispatched_with?: {
+                [key: string]: unknown;
+            } | null;
             /** Format: date-time */
             ended_at?: string | null;
             failure?: components["schemas"]["FailureKind"] | null;

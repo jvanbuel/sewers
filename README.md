@@ -296,6 +296,14 @@ DAG still checks each task with the environment filled in (a task missing
 a setting the environment should give fails at once), and settings for a
 runner type that doesn't exist stop sewers at startup.
 
+Each attempt records what it was dispatched with, with the commit that
+starts it: its runner and settings, the environment's filled in as they
+were then, so where it ran doesn't depend on what the environment file
+says today (`dispatched_with` on a run's tasks in the API, and *Where
+attempt N ran* on the run page). `env` values aren't recorded, only the
+variables' names: an environment file may hold some that not everyone
+who can read a run should see.
+
 The environment file is also where a deployment lets process tasks see
 some of the scheduler's own variables, which they otherwise don't (see
 [What a task sees](#what-a-task-sees)):

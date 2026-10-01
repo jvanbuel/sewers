@@ -220,5 +220,13 @@ Tests:
   daemon's in `crates/sewers-scheduler/tests/asset_daemon.rs`, the CLI's
   `push_checks_names_and_registers_producers_first`; the API's
   `a_dag_must_name_pools_and_inputs_that_exist` (409).
+- What an attempt was dispatched with (runner and settings, environment
+  filled in, `env` values redacted): `dispatch_record` in
+  `crates/sewers-core/src/runner.rs`, the conformance suite's
+  `keeps_what_attempts_were_dispatched_with` (and cleared in
+  `clears_tasks_of_finished_runs`), the scheduler's
+  `each_task_records_what_it_was_dispatched_with`
+  (`tests/environment.rs`), the API's `shows_a_run_and_its_tasks`, the
+  UI's `DispatchedWith` (unit, and the clear flow in `e2e/actions.spec.ts`).
 - Real processes, Wasm and redb together: `crates/sewers/tests/end_to_end.rs`;
   the CLI binary: `crates/sewers/tests/cli.rs`.

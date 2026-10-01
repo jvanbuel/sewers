@@ -4538,6 +4538,17 @@
           "try_number"
         ],
         "properties": {
+          "dispatched_with": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "What the latest attempt was dispatched with, recorded when it\nstarted: its runner (`type`) and settings, the environment file's\nfilled in as they were then; `env` variables by name only.",
+            "additionalProperties": {},
+            "propertyNames": {
+              "type": "string"
+            }
+          },
           "ended_at": {
             "type": [
               "string",

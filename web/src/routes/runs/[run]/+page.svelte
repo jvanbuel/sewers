@@ -8,6 +8,7 @@
 	import LogView from '$lib/components/LogView.svelte';
 	import RunActions from '$lib/components/RunActions.svelte';
 	import TaskActions from '$lib/components/TaskActions.svelte';
+	import DispatchedWith from '$lib/components/DispatchedWith.svelte';
 	import StateBadge from '$lib/components/StateBadge.svelte';
 	import TaskList from '$lib/components/TaskList.svelte';
 	import { duration, formatTime } from '$lib/format';
@@ -92,6 +93,7 @@
 	<TaskList {tasks} {selected} onSelect={select} />
 	{#if task}
 		<TaskActions {run} {task} {allowed} actions={api} onChange={() => load(runId)} />
+		<DispatchedWith settings={task.dispatched_with} tryNumber={task.try_number} />
 		<h2>
 			Log of {task.task_id}
 			{#if task.try_number > 1}

@@ -397,6 +397,10 @@ pub struct TaskRun {
     pub retry_at: Option<DateTime<Utc>>,
     /// Where the latest attempt's log is (on the scheduler's host for now).
     pub log_path: Option<String>,
+    /// What the latest attempt was dispatched with, recorded when it
+    /// started: its runner (`type`) and settings, the environment file's
+    /// filled in as they were then; `env` variables by name only.
+    pub dispatched_with: Option<BTreeMap<String, serde_json::Value>>,
 }
 
 impl From<TaskInstance> for TaskRun {
@@ -411,6 +415,10 @@ impl From<TaskInstance> for TaskRun {
             failure: ti.failure.map(Into::into),
             retry_at: None,
             log_path: ti.log_path.map(|p| p.to_string_lossy().into_owned()),
+            dispatched_with: match ti.dispatched_with {
+                Some(serde_json::Value::Object(map)) => Some(map.into_iter().collect()),
+                _ => None,
+            },
         }
     }
 }

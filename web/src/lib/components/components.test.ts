@@ -31,6 +31,7 @@ import DagVersions from "./DagVersions.svelte";
 import PartitionStrip from "./PartitionStrip.svelte";
 import RunActions from "./RunActions.svelte";
 import TaskActions from "./TaskActions.svelte";
+import DispatchedWith from "./DispatchedWith.svelte";
 import TimeZoneToggle from "./TimeZoneToggle.svelte";
 import PoolTable from "./PoolTable.svelte";
 import StateBadge from "./StateBadge.svelte";
@@ -1188,5 +1189,33 @@ describe("Channel", () => {
     expect(water()).toHaveAttribute("data-level", "high");
     // Scenery: not announced.
     expect(container.firstElementChild).toHaveAttribute("aria-hidden", "true");
+  });
+});
+
+describe("DispatchedWith", () => {
+  it("says where the attempt ran: its runner and settings, variables by name", () => {
+    render(DispatchedWith, {
+      tryNumber: 2,
+      settings: {
+        type: "k8s",
+        image: "etl:1.4",
+        namespace: "data",
+        resources: { limits: { memory: "1Gi" } },
+        env: { REGION: "<redacted>", API_KEY: "<redacted>" },
+      },
+    });
+    const section = screen.getByRole("region", { name: "Where attempt 2 ran" });
+    const value = (term: string) =>
+      within(section).getByText(term, { selector: "dt" }).nextElementSibling?.textContent;
+    expect(value("runner")).toBe("k8s");
+    expect(value("namespace")).toBe("data");
+    expect(value("image")).toBe("etl:1.4");
+    expect(value("resources")).toBe('{"limits":{"memory":"1Gi"}}');
+    expect(value("env")).toBe("REGION, API_KEY (values not recorded)");
+  });
+
+  it("shows nothing before the first attempt", () => {
+    const { container } = render(DispatchedWith, { tryNumber: 0, settings: null });
+    expect(container.textContent?.trim()).toBe("");
   });
 });

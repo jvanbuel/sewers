@@ -588,6 +588,7 @@ impl MetadataStore for MemoryStore {
             ti.ended_at = None;
             ti.last_error = None;
             ti.failure = None;
+            ti.dispatched_with = None;
             let change = ChangeKind::TaskState {
                 run_id: run_id.to_owned(),
                 dag: run.dag_name.clone(),

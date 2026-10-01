@@ -61,7 +61,7 @@ test('a run shows its tasks and their logs, per attempt', async ({ page }) => {
 	// `flaky` failed once, then succeeded: both attempts' logs are there.
 	await page.getByRole('button', { name: 'flaky', exact: true }).click();
 	await expect(page.getByTestId('log')).toContainText('fine');
-	await page.getByLabel('Attempt').selectOption({ label: 'attempt 1' });
+	await page.getByLabel('Attempt', { exact: true }).selectOption({ label: 'attempt 1' });
 	await expect(page.getByTestId('log')).toContainText('boom');
 });
 

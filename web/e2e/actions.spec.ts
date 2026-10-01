@@ -43,6 +43,10 @@ test("triggers a run, then clears its failed task", async ({ page }) => {
     timeout: 15_000,
   });
   await expect(page.getByRole("row", { name: /^fix/ })).toContainText("2");
+  // Where its latest attempt ran, as recorded when it started.
+  const ran = page.getByRole("region", { name: "Where attempt 2 ran" });
+  await expect(ran).toContainText("runner");
+  await expect(ran).toContainText("process");
 });
 
 test("triggers a run with params, which its tasks see", async ({ page }) => {

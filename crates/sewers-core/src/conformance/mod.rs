@@ -40,6 +40,7 @@ where
     rejects_duplicate_runs(fresh().await).await;
     identical_dags_share_one_snapshot(fresh().await).await;
     isolates_task_instances_per_run(fresh().await).await;
+    keeps_what_attempts_were_dispatched_with(fresh().await).await;
     commit_batch_writes_all_or_nothing(fresh().await).await;
     commit_batch_rejects_unknown_tasks(fresh().await).await;
     tracks_active_runs(fresh().await).await;
@@ -180,6 +181,40 @@ async fn isolates_task_instances_per_run(store: impl MetadataStore) {
     );
     assert_eq!(store.task_instances("r10").await.unwrap().len(), 2);
     assert!(store.task_instances("nope").await.unwrap().is_empty());
+}
+
+async fn keeps_what_attempts_were_dispatched_with(store: impl MetadataStore) {
+    store.create_run("r1", &two_task_dag("one")).await.unwrap();
+    let mut a = with_state("a", TaskState::Running, 1);
+    a.dispatched_with = Some(serde_json::json!({
+        "type": "k8s",
+        "image": "etl:1.4",
+        "context": "prod-eu",
+        "namespace": "data",
+        "env": { "REGION": "<redacted>" },
+    }));
+    store
+        .commit_batch("r1", vec![(TaskState::Pending, a.clone())])
+        .await
+        .unwrap();
+    assert_eq!(store.task_instances("r1").await.unwrap()["a"], a);
+    // The next attempt's replaces it; a cleared task forgets it.
+    let mut next = a.clone();
+    next.try_number = 2;
+    next.dispatched_with = Some(serde_json::json!({ "type": "k8s", "image": "etl:1.5" }));
+    store
+        .commit_batch("r1", vec![(TaskState::Running, next.clone())])
+        .await
+        .unwrap();
+    assert_eq!(store.task_instances("r1").await.unwrap()["a"], next);
+    let mut cleared = next.clone();
+    cleared.state = TaskState::Queued;
+    cleared.dispatched_with = None;
+    store
+        .commit_batch("r1", vec![(TaskState::Running, cleared.clone())])
+        .await
+        .unwrap();
+    assert_eq!(store.task_instances("r1").await.unwrap()["a"], cleared);
 }
 
 async fn commit_batch_writes_all_or_nothing(store: impl MetadataStore) {
@@ -1560,6 +1595,7 @@ async fn finished_run(store: &impl MetadataStore, run_id: &str) {
     b.ended_at = Some(chrono::Utc::now());
     b.last_error = Some("boom".into());
     b.failure = Some(crate::runner::FailureKind::External);
+    b.dispatched_with = Some(serde_json::json!({ "type": "process", "command": ["false"] }));
     store
         .commit_batch(
             run_id,
@@ -1597,6 +1633,7 @@ async fn clears_tasks_of_finished_runs(store: impl MetadataStore) {
     assert_eq!(b.try_number, 1, "kept, so the next attempt is number 2");
     assert_eq!((b.ended_at, b.last_error.as_deref()), (None, None));
     assert_eq!(b.failure, None);
+    assert_eq!(b.dispatched_with, None, "a cleared task has no attempt yet");
 
     let changes = kinds(&all_changes(&store, head.as_ref()).await);
     assert!(changes.contains(&ChangeKind::RunState {

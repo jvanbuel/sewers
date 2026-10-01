@@ -255,8 +255,15 @@ Each test-first, as usual.
    all three stores (conformance suite); the API answers 409; `push`,
    `push --api` and `serve` register a batch's producers first
    (`registration_order`), and `serve` logs and skips a DAG the store
-   refuses, serving the rest. Still to do: attempts recording the
-   settings they were dispatched with.
+   refuses, serving the rest. Dispatch settings done: a task's latest
+   attempt records its runner and settings, environment filled in, `env`
+   values redacted (`dispatch_record`), in the commit that starts it
+   (`TaskInstance::dispatched_with`, all three stores, conformance's
+   `keeps_what_attempts_were_dispatched_with`; cleared with the task);
+   the run loop runs exactly what it recorded (the scheduler's
+   `each_task_records_what_it_was_dispatched_with`); the API returns it,
+   the run page shows it. A reattached attempt keeps its record. Only the
+   latest attempt's is kept, as a task instance holds one attempt.
 3. **Asset locations as claims.** Store conformance for overlapping
    locations (all three backends); locations in the context file;
    required output reports.

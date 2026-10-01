@@ -3494,6 +3494,7 @@ dependencies = [
  "chrono",
  "futures-util",
  "serde",
+ "serde_json",
  "serde_yaml_ng",
  "sewers-core",
  "tempfile",

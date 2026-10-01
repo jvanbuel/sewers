@@ -744,6 +744,18 @@ impl MetadataStore for MemoryStore {
 
     async fn register_dag(&self, dag: &DagSpec, owner: &str) -> Result<DagRecord, StoreError> {
         let mut db = self.lock();
+        if let Some(pool) = crate::store::dag_pools(dag)
+            .into_iter()
+            .find(|p| !db.pools.contains_key(*p))
+        {
+            return Err(StoreError::UnknownPool(pool.to_owned()));
+        }
+        if let Some(input) = crate::store::dag_inputs(dag)
+            .into_iter()
+            .find(|a| !db.assets.contains_key(*a))
+        {
+            return Err(StoreError::UnknownInput(input.to_owned()));
+        }
         let outputs = crate::store::dag_outputs(dag);
         for asset in &outputs {
             match db.assets.get(*asset).map(|a| &a.producer) {

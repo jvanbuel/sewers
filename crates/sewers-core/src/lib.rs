@@ -55,6 +55,6 @@ pub use store::{
     Pool, PoolStatus, Producer, PurgeReport, RunCommand, RunCursor, RunPage, RunQuery, RunRecord,
     RunTrigger, SessionRevocation, SlotGrant, SlotRequest, StoreError, TaskInstance, TaskProducer,
     User, check_materializations, check_pool, check_pool_name, check_user_name, dag_hash,
-    dag_outputs, lease_expiry, token_hash,
+    dag_inputs, dag_outputs, dag_pools, lease_expiry, registration_order, token_hash,
 };
 pub use trigger::{Readiness, TriggerRule, UpstreamCounts};

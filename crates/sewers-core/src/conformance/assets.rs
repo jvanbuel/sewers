@@ -32,6 +32,7 @@ where
     records_the_inputs_runs_consumed(fresh().await).await;
     registers_what_dags_write(fresh().await).await;
     registers_external_assets(fresh().await).await;
+    refuses_dags_scheduled_on_assets_nobody_declares(fresh().await).await;
     records_external_materializations(fresh().await).await;
 }
 
@@ -447,6 +448,43 @@ fn external(key: &str, description: &str) -> AssetDef {
         partitions: Some(daily()),
         description: Some(description.into()),
     }
+}
+
+async fn refuses_dags_scheduled_on_assets_nobody_declares(store: impl MetadataStore) {
+    let consumer = |name: &str, inputs: &str| {
+        Dag::from_yaml_str(
+            &format!(
+                "name: {name}\nschedule: {{ assets: [{inputs}] }}\ntasks:\n  - {{ id: r, run: {{ type: empty }} }}\n"
+            ),
+            Path::new("/"),
+            &RunnerRegistry::new(),
+        )
+        .expect("valid DAG")
+        .spec()
+        .clone()
+    };
+    let report = consumer("report", "lake/orders, lake/fx");
+    // The first undeclared input, by name; nothing is registered.
+    assert!(matches!(
+        store.register_dag(&report, "s").await,
+        Err(StoreError::UnknownInput(ref a)) if a == "lake/fx"
+    ));
+    assert!(store.get_dag("report").await.unwrap().is_none());
+    // Written outside sewers: declared by an asset file.
+    store
+        .register_external_assets(&[external("lake/fx", "treasury")])
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.register_dag(&report, "s").await,
+        Err(StoreError::UnknownInput(ref a)) if a == "lake/orders"
+    ));
+    // Written by a registered DAG.
+    store
+        .register_dag(&dag_with_outputs("orders", false, &["lake/orders"]), "s")
+        .await
+        .unwrap();
+    store.register_dag(&report, "s").await.unwrap();
 }
 
 async fn registers_external_assets(store: impl MetadataStore) {

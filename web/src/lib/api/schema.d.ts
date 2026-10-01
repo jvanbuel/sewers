@@ -1988,7 +1988,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description One of its outputs is written by another DAG */
+            /** @description One of its outputs is written by another DAG, a pool it names doesn't exist, or it is scheduled on an asset no DAG writes and no asset file declares */
             409: {
                 headers: {
                     [name: string]: unknown;

@@ -249,9 +249,14 @@ Each test-first, as usual.
    `emptyDir`. The SDKs' `context()` read it, tested against
    `sdk/context-example.json`, which `sewers-sdkgen` writes from
    `TaskContext::context`.
-2. **Push-time name checks and recorded dispatch settings.** Conformance
-   and API tests for unknown pools and dangling asset schedules;
-   scheduler tests that an attempt records what it was dispatched with.
+2. **Push-time name checks and recorded dispatch settings.** Name checks
+   done: `register_dag` refuses an unknown pool (`UnknownPool`) or an
+   input no DAG writes and no asset file declares (`UnknownInput`), in
+   all three stores (conformance suite); the API answers 409; `push`,
+   `push --api` and `serve` register a batch's producers first
+   (`registration_order`), and `serve` logs and skips a DAG the store
+   refuses, serving the rest. Still to do: attempts recording the
+   settings they were dispatched with.
 3. **Asset locations as claims.** Store conformance for overlapping
    locations (all three backends); locations in the context file;
    required output reports.

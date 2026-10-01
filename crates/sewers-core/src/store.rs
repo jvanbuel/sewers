@@ -691,6 +691,66 @@ pub fn check_materializations(
         .collect()
 }
 
+/// The pools `dag`'s tasks run in (their own, or the DAG's default),
+/// each once, sorted.
+pub fn dag_pools(dag: &DagSpec) -> Vec<&str> {
+    let mut out: Vec<&str> = dag
+        .tasks
+        .iter()
+        .filter_map(|t| t.effective_pool(&dag.defaults))
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// The assets `dag` is scheduled on (`schedule: { assets: [...] }`), each
+/// once, sorted.
+pub fn dag_inputs(dag: &DagSpec) -> Vec<&str> {
+    let mut out: Vec<&str> = match &dag.schedule {
+        Some(crate::dag::ScheduleSpec::Assets(s)) => s.assets.iter().map(String::as_str).collect(),
+        _ => Vec::new(),
+    };
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// The order to register `dags` in (indices into it): a DAG after the
+/// DAGs of the batch that write its inputs, as registering checks that
+/// they are known; otherwise as given. DAGs that wait on each other (a
+/// cycle) come in the order given, and the store refuses the first.
+pub fn registration_order(dags: &[&DagSpec]) -> Vec<usize> {
+    let producer: std::collections::HashMap<&str, usize> = dags
+        .iter()
+        .enumerate()
+        .flat_map(|(i, d)| dag_outputs(d).into_iter().map(move |a| (a, i)))
+        .collect();
+    // For each DAG, the DAGs of the batch it waits for.
+    let waits: Vec<Vec<usize>> = dags
+        .iter()
+        .enumerate()
+        .map(|(i, d)| {
+            dag_inputs(d)
+                .into_iter()
+                .filter_map(|a| producer.get(a).copied())
+                .filter(|&p| p != i)
+                .collect()
+        })
+        .collect();
+    let mut placed = vec![false; dags.len()];
+    let mut order = Vec::with_capacity(dags.len());
+    while order.len() < dags.len() {
+        let next = (0..dags.len())
+            .find(|&i| !placed[i] && waits[i].iter().all(|&p| placed[p]))
+            .or_else(|| (0..dags.len()).find(|&i| !placed[i]))
+            .expect("one is left");
+        placed[next] = true;
+        order.push(next);
+    }
+    order
+}
+
 /// The assets `dag` writes, each once, sorted.
 pub fn dag_outputs(dag: &DagSpec) -> Vec<&str> {
     let mut out: Vec<&str> = dag
@@ -1080,6 +1140,12 @@ pub enum StoreError {
     ExternalAsset(String),
     #[error("asset `{0}` is not known")]
     UnknownAsset(String),
+    #[error("pool `{0}` doesn't exist: create it first (`sewers pool set`)")]
+    UnknownPool(String),
+    #[error(
+        "asset `{0}` is written by no registered DAG and declared by no asset file: register its producer first"
+    )]
+    UnknownInput(String),
     #[error("user `{0}` already exists")]
     DuplicateUser(String),
     #[error("backfill `{0}` already exists")]
@@ -1373,6 +1439,12 @@ pub trait MetadataStore: Clone + Send + Sync + 'static {
     /// registered DAG's current definition has one of `dag`'s outputs, or
     /// [`StoreError::ExternalAsset`] if one is declared external. The
     /// outputs are recorded as assets with the DAG's partitions.
+    ///
+    /// Names are checked here, once, not when a task runs: fails with
+    /// [`StoreError::UnknownPool`] if a task's pool doesn't exist, and
+    /// [`StoreError::UnknownInput`] if the DAG is scheduled on an asset no
+    /// registered DAG writes and no asset file declares (the first, by
+    /// name, of each), changing nothing.
     fn register_dag(
         &self,
         dag: &DagSpec,
@@ -1566,6 +1638,49 @@ mod tests {
     use std::error::Error as _;
 
     use super::*;
+
+    fn spec(yaml: &str) -> DagSpec {
+        crate::dag::Dag::from_yaml_str(
+            yaml,
+            std::path::Path::new("/"),
+            &crate::RunnerRegistry::new(),
+        )
+        .expect("valid DAG")
+        .spec()
+        .clone()
+    }
+
+    fn writes(name: &str, asset: &str) -> DagSpec {
+        spec(&format!(
+            "name: {name}\ntasks:\n  - {{ id: t, outputs: [{asset}], run: {{ type: empty }} }}\n"
+        ))
+    }
+
+    fn reads(name: &str, inputs: &str, asset: &str) -> DagSpec {
+        spec(&format!(
+            "name: {name}\nschedule: {{ assets: [{inputs}] }}\ntasks:\n  - {{ id: t, outputs: [{asset}], run: {{ type: empty }} }}\n"
+        ))
+    }
+
+    #[test]
+    fn producers_are_registered_before_their_consumers() {
+        let (orders, fx) = (writes("orders", "lake/orders"), writes("fx", "lake/fx"));
+        let revenue = reads("revenue", "lake/orders, lake/fx", "marts/revenue");
+        let report = reads("report", "marts/revenue", "reports/daily");
+        let other = writes("other", "lake/other");
+        // Otherwise as given.
+        assert_eq!(registration_order(&[&orders, &fx, &other]), [0, 1, 2]);
+        assert_eq!(
+            registration_order(&[&report, &revenue, &other, &orders, &fx]),
+            [2, 3, 4, 1, 0]
+        );
+        // Inputs from outside the batch don't hold anything back.
+        assert_eq!(registration_order(&[&report, &other]), [0, 1]);
+        // A cycle doesn't hang: everything, in the order given.
+        let a = reads("a", "y", "x");
+        let b = reads("b", "x", "y");
+        assert_eq!(registration_order(&[&a, &b, &other]), [2, 0, 1]);
+    }
 
     #[test]
     fn backend_errors_are_reported_once() {

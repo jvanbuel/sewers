@@ -28,6 +28,7 @@ where
     higher_priority_goes_first_then_first_come(fresh().await).await;
     waiters_of_dead_schedulers_do_not_block(fresh().await).await;
     reports_unknown_pools(fresh().await).await;
+    refuses_dags_naming_pools_that_dont_exist(fresh().await).await;
     claims_need_the_lease_and_queued_tasks(fresh().await).await;
     finished_runs_give_up_slots_and_places(fresh().await).await;
     breakers_trip_on_failures_of_what_the_pool_guards(fresh().await).await;
@@ -36,6 +37,30 @@ where
     after_the_cooldown_the_quickest_task_probes(fresh().await).await;
     a_failed_or_slow_probe_reopens_the_breaker_for_longer(fresh().await).await;
     pools_without_a_breaker_never_trip(fresh().await).await;
+}
+
+async fn refuses_dags_naming_pools_that_dont_exist(store: impl MetadataStore) {
+    let dag = Dag::from_yaml_str(
+        "name: d\ndefaults: { pool: warehouse }\ntasks:\n  - { id: a, run: { type: empty } }\n  - { id: b, pool: api, run: { type: empty } }\n",
+        Path::new("/"),
+        &RunnerRegistry::new(),
+    )
+    .expect("valid DAG")
+    .spec()
+    .clone();
+    // The first missing pool, by name; nothing is registered.
+    assert!(matches!(
+        store.register_dag(&dag, "s").await,
+        Err(StoreError::UnknownPool(ref p)) if p == "api"
+    ));
+    store.set_pool(&pool("api", 1)).await.unwrap();
+    assert!(matches!(
+        store.register_dag(&dag, "s").await,
+        Err(StoreError::UnknownPool(ref p)) if p == "warehouse"
+    ));
+    assert!(store.get_dag("d").await.unwrap().is_none());
+    store.set_pool(&pool("warehouse", 1)).await.unwrap();
+    store.register_dag(&dag, "s").await.unwrap();
 }
 
 fn pool(name: &str, slots: u32) -> Pool {

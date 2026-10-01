@@ -253,6 +253,28 @@ async fn relative_paths_are_resolved_against_the_dag_root() {
 }
 
 #[tokio::test]
+async fn a_dag_must_name_pools_and_inputs_that_exist() {
+    let api = Api::new().await;
+    let pooled = json!({ "name": "p", "tasks": [{ "id": "t", "pool": "warehouse", "run": { "type": "empty" } }] });
+    let (status, body) = api.push(ROOT, "p", pooled).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["detail"].as_str().unwrap().contains("warehouse"),
+        "{body}"
+    );
+    let waiting = json!({ "name": "w", "schedule": { "assets": ["lake/x"] }, "tasks": [{ "id": "t", "run": { "type": "empty" } }] });
+    let (status, body) = api.push(ROOT, "w", waiting.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["detail"].as_str().unwrap().contains("lake/x"),
+        "{body}"
+    );
+    let writes = json!({ "name": "x", "tasks": [{ "id": "t", "outputs": ["lake/x"], "run": { "type": "empty" } }] });
+    assert_eq!(api.push(ROOT, "x", writes).await.0, StatusCode::CREATED);
+    assert_eq!(api.push(ROOT, "w", waiting).await.0, StatusCode::CREATED);
+}
+
+#[tokio::test]
 async fn an_asset_has_one_producer() {
     let api = Api::new().await;
     let writes = |name: &str| json!({ "name": name, "tasks": [{ "id": "t", "outputs": ["lake/x"], "run": { "type": "empty" } }] });

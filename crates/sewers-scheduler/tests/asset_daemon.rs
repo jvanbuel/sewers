@@ -97,15 +97,17 @@ async fn two_daemons_create_each_asset_run_once() {
         env.producer("fx", "lake/fx"),
         env.revenue(),
     );
+    // The producers are registered before the daemons register
+    // `revenue`: a DAG can only be scheduled on assets that are known.
+    for dag in [&orders, &fx] {
+        env.store().register_dag(dag.spec(), "test").await.unwrap();
+    }
     let ttl = Duration::from_secs(30);
     let a = Daemon::new(env.scheduler("a", ttl), vec![revenue.clone()]).unwrap();
     let b = Daemon::new(env.scheduler("b", ttl), vec![revenue.clone()]).unwrap();
     let stop = || tokio::time::sleep(Duration::from_millis(1500));
     let upstream = async {
         tokio::time::sleep(Duration::from_millis(200)).await;
-        for dag in [&orders, &fx] {
-            env.store().register_dag(dag.spec(), "test").await.unwrap();
-        }
         env.build(&orders, "2026-09-23").await;
         env.build(&fx, "2026-09-23").await;
     };
@@ -200,4 +202,32 @@ async fn external_materializations_trigger_consumers() {
     let runs = env.runs("report").await;
     assert_eq!(runs.len(), 1, "{runs:?}");
     assert_eq!(runs[0].state, RunState::Success);
+}
+
+#[tokio::test]
+async fn a_daemon_registers_producers_before_their_consumers() {
+    let env = Env::new();
+    let dags = vec![
+        env.revenue(),
+        env.producer("orders", "lake/orders"),
+        env.producer("fx", "lake/fx"),
+    ];
+    env.serve(dags, 0.2).await;
+    for name in ["revenue", "orders", "fx"] {
+        assert!(env.store().get_dag(name).await.unwrap().is_some(), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_dag_the_store_refuses_is_skipped_and_the_others_are_served() {
+    let env = Env::new();
+    let dags = vec![
+        env.dag("name: pooled\ntasks:\n  - { id: t, pool: nowhere, run: { type: fake } }\n"),
+        env.dag("name: waiting\nschedule: { assets: [lake/nobody] }\ntasks:\n  - { id: t, run: { type: fake } }\n"),
+        env.producer("orders", "lake/orders"),
+    ];
+    env.serve(dags, 0.2).await;
+    assert!(env.store().get_dag("pooled").await.unwrap().is_none());
+    assert!(env.store().get_dag("waiting").await.unwrap().is_none());
+    assert!(env.store().get_dag("orders").await.unwrap().is_some());
 }

@@ -40,8 +40,11 @@ first).
   20 s instead of under 1.5 s without the feed).
 - **A run only asks for slots it can use**: at most `max_active_tasks`
   minus what it runs, so it never holds idle slots other runs wait for.
-- **Unknown pools fail the task** rather than wait forever for a pool
-  nobody may create.
+- **Unknown pools are refused at push**: registering a DAG fails if a
+  pool it names doesn't exist (all three stores; the conformance suite's
+  `refuses_dags_naming_pools_that_dont_exist`), so a typo shows when it
+  is made. A pool deleted afterwards still **fails the task** rather than
+  leave it waiting forever for a pool nobody may create.
 
 ## Circuit breakers
 

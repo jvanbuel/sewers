@@ -20,7 +20,7 @@ use sewers_core::{
     Lease, Materialization, MaterializationQuery, MetadataStore, NewMaterialization, NewRun,
     PolicyRule, Pool, PoolStatus, Producer, PurgeReport, RunCommand, RunPage, RunQuery, RunRecord,
     RunState, SlotGrant, SlotRequest, StoreError, TaskInstance, TaskProducer, TaskState, User,
-    check_materializations, dag_outputs, lease_expiry,
+    check_materializations, dag_inputs, dag_outputs, dag_pools, lease_expiry,
 };
 
 /// run_id -> JSON [`RunRecord`]
@@ -2237,7 +2237,20 @@ impl Inner {
         let now = Utc::now();
         let txn = db!(self.db.begin_write())?;
         let record = {
+            {
+                let pools = db!(txn.open_table(POOLS))?;
+                for pool in dag_pools(dag) {
+                    if db!(pools.get(pool))?.is_none() {
+                        return Err(StoreError::UnknownPool(pool.to_owned()));
+                    }
+                }
+            }
             let mut assets = db!(txn.open_table(ASSETS))?;
+            for input in dag_inputs(dag) {
+                if db!(assets.get(input))?.is_none() {
+                    return Err(StoreError::UnknownInput(input.to_owned()));
+                }
+            }
             let outputs = dag_outputs(dag);
             for asset in &outputs {
                 if let Some(raw) = db!(assets.get(*asset))? {

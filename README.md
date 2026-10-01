@@ -424,6 +424,10 @@ tasks:
   window instead (a daily DAG over hourly inputs waits for all 24 hours).
   An unpartitioned DAG runs when each input has something new. Writing an
   input again (a rerun, a backfill) runs the affected partitions again.
+- **Inputs must be known**: pushing a DAG scheduled on an asset that no
+  registered DAG writes and no asset file declares is refused (a typo
+  would otherwise wait forever). `push` and `serve` register a batch's
+  producers before the DAGs scheduled on what they write.
 - **Exactly the inputs it used**: a run records which materializations it
   consumed, and is named after them (`revenue_daily__2026-09-23__<hash>`),
   so evaluating the same state twice, or from two schedulers, creates it
@@ -701,7 +705,9 @@ tasks waiting for it at once (through the change feed). Tasks of a
 scheduler that died don't hold anyone up while they wait; tasks that were
 *running* keep their slots until their run is taken over, since their
 processes may still be running. A pool of 0 slots holds its tasks back;
-a task whose pool doesn't exist fails, saying so. Tasks without `pool:`
+a DAG naming a pool that doesn't exist is refused when it is pushed
+(`pool set` it first), and a task whose pool was deleted since fails,
+saying so. Tasks without `pool:`
 aren't limited. Admins can also manage pools through the API
 (`/api/v1/pools`), which anyone who may read everything can list.
 
@@ -826,8 +832,8 @@ retried. Tasks report it with their exit code, following `sysexits.h`
 | killed at `timeout` | `timeout`: too slow, or what it waits for is | yes |
 | anything else (e.g. 1) | `unknown` | yes |
 
-A command that doesn't exist, or a pool that doesn't exist, is a `user`
-error too. The class is recorded with the error (`sewers status <run>`,
+A command that doesn't exist, or a pool deleted after its DAG was
+pushed, is a `user` error too. The class is recorded with the error (`sewers status <run>`,
 `failure` in the API, and the run page). A wrapper that knows its tool's
 errors can pass them on, e.g. `trino … || case $? in …) exit 69;; esac`.
 

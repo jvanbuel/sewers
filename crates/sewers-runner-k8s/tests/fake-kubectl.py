@@ -17,7 +17,7 @@ is decided by its image, `fake/<behaviour>`:
 `get` calls fail in the context `down` (its API server doesn't answer);
 `logs` honours `--limit-bytes`.
 """
-import datetime, json, os, sys, time
+import datetime, fcntl, json, os, sys, time
 
 state = os.environ["FAKE_KUBE_DIR"]
 jobs = os.path.join(state, "jobs")
@@ -41,9 +41,17 @@ while args and args[0] in ("-n", "--namespace", "--context"):
 
 
 def bump(counter):
+    # Several kubectls run at once (one per attempt being created): read
+    # and write the count under a lock, or one reads another's half-written
+    # file.
     path = os.path.join(state, counter)
-    n = int(open(path).read()) if os.path.exists(path) else 0
-    open(path, "w").write(str(n + 1))
+    with open(path, "a+") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        f.seek(0)
+        n = int(f.read() or 0)
+        f.seek(0)
+        f.truncate()
+        f.write(str(n + 1))
 
 
 def load(name):

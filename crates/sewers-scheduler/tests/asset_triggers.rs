@@ -162,9 +162,14 @@ async fn maps_materializations_to_the_partitions_they_affect() {
         "{ assets: [raw/events], mapping: window }",
         "marts/daily",
     );
-    let (orders, revenue) = (env.producer("orders", "lake/orders"), env.revenue());
+    let (orders, fx, revenue) = (
+        env.producer("orders", "lake/orders"),
+        env.producer("fx", "lake/fx"),
+        env.revenue(),
+    );
     let totals = env.consumer("totals", "", "{ assets: [lake/orders] }", "marts/totals");
-    env.register(&[&events, &daily, &orders, &revenue, &totals])
+    // Producers first: a DAG can only be scheduled on assets that are known.
+    env.register(&[&events, &daily, &orders, &fx, &revenue, &totals])
         .await;
 
     let affected = |dag: &Dag, asset: &str, key: Option<&str>| {

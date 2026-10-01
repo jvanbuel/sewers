@@ -1265,6 +1265,58 @@ fn pushed_dags_are_served() {
     assert!(!status.contains("bad"), "{status}");
 }
 
+#[cfg(all(unix, feature = "process"))]
+#[test]
+fn push_checks_names_and_registers_producers_first() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("report.yaml"),
+        "name: report\nschedule: { assets: [lake/orders] }\ntasks:\n  - { id: t, run: { type: empty } }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("orders.yaml"),
+        "name: orders\ntasks:\n  - { id: t, outputs: [lake/orders], run: { type: empty } }\n",
+    )
+    .unwrap();
+    // Alone, the consumer names an asset nobody writes.
+    let out = sewers(dir.path())
+        .args(["push", "report.yaml"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("lake/orders") && err.contains("producer"),
+        "{err}"
+    );
+    // With its producer, in any order.
+    let out = ok(dir.path(), &["push", "report.yaml", "orders.yaml"]);
+    assert!(
+        out.contains("orders: pushed") && out.contains("report: pushed"),
+        "{out}"
+    );
+
+    // A pool that doesn't exist yet.
+    std::fs::write(
+        dir.path().join("pooled.yaml"),
+        "name: pooled\ntasks:\n  - { id: t, pool: warehouse, run: { type: empty } }\n",
+    )
+    .unwrap();
+    let out = sewers(dir.path())
+        .args(["push", "pooled.yaml"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("warehouse") && err.contains("sewers pool set"),
+        "{err}"
+    );
+    ok(dir.path(), &["pool", "set", "warehouse", "2"]);
+    ok(dir.path(), &["push", "pooled.yaml"]);
+}
+
 /// Accepts HTTP requests on a local port and keeps their bodies.
 #[cfg(all(unix, feature = "process", feature = "remote"))]
 fn webhook_receiver() -> (String, std::sync::mpsc::Receiver<String>) {

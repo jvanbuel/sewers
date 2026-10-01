@@ -692,7 +692,7 @@ pub(crate) async fn patch_dag(
         (status = OK, body = PushedDag),
         (status = CREATED, body = PushedDag, description = "A new DAG"),
         (status = BAD_REQUEST, body = Problem, description = "Not a valid DAG"),
-        (status = CONFLICT, body = Problem, description = "One of its outputs is written by another DAG"),
+        (status = CONFLICT, body = Problem, description = "One of its outputs is written by another DAG, a pool it names doesn't exist, or it is scheduled on an asset no DAG writes and no asset file declares"),
         (status = NOT_IMPLEMENTED, body = Problem, description = "This API has no runners to check DAGs with"),
     ))]
 pub(crate) async fn push_dag(

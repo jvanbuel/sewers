@@ -588,10 +588,14 @@ impl<S: MetadataStore> Daemon<S> {
     }
 
     /// Registers the DAGs this daemon was given, making them their names'
-    /// current versions. One the store refuses (another DAG writes one of
-    /// its outputs) is logged and skipped.
+    /// current versions: producers before the DAGs scheduled on what they
+    /// write. One the store refuses (another DAG writes one of its outputs,
+    /// a pool it names doesn't exist, it is scheduled on an asset nobody
+    /// writes or declares) is logged and skipped.
     async fn push_dags(&self) -> Result<(), SchedulerError> {
-        for dag in &self.dags {
+        let specs: Vec<&sewers_core::DagSpec> = self.dags.iter().map(|d| d.spec()).collect();
+        for i in sewers_core::registration_order(&specs) {
+            let dag = &self.dags[i];
             match self
                 .sched
                 .store()
@@ -602,6 +606,9 @@ impl<S: MetadataStore> Daemon<S> {
                 Err(StoreError::AssetProducedElsewhere { asset, dag: other }) => {
                     tracing::error!(dag = %dag.name(), %asset, producer = %other,
                         "not registering this DAG: another DAG writes one of its outputs");
+                }
+                Err(e @ (StoreError::UnknownPool(_) | StoreError::UnknownInput(_))) => {
+                    tracing::error!(dag = %dag.name(), error = %e, "not registering this DAG");
                 }
                 Err(e) => return Err(e.into()),
             }

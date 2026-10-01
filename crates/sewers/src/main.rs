@@ -610,16 +610,24 @@ async fn with_store<S: MetadataStore>(
             Ok(ExitCode::SUCCESS)
         }
         Command::Push { dags, dag_root, .. } => {
-            for (path, mut spec) in load_for_push(dags, sched.runners())? {
+            let mut loaded = load_for_push(dags, sched.runners())?;
+            for (path, spec) in &mut loaded {
                 let base = match dag_root {
                     Some(dir) => std::path::absolute(dir)?,
-                    None => file_dir(&path),
+                    None => file_dir(path),
                 };
-                sched.runners().prepare(&mut spec, &base)?;
+                sched.runners().prepare(spec, &base)?;
+            }
+            // Producers before the DAGs scheduled on what they write: the
+            // store checks that a DAG's inputs are known.
+            let specs: Vec<&sewers::DagSpec> = loaded.iter().map(|(_, s)| s).collect();
+            let order = sewers::registration_order(&specs);
+            for i in order {
+                let (path, spec) = &loaded[i];
                 let before = sched.store().get_dag(&spec.name).await?;
                 let after = sched
                     .store()
-                    .register_dag(&spec, "sewers push")
+                    .register_dag(spec, "sewers push")
                     .await
                     .with_context(|| format!("{}", path.display()))?;
                 report_push(
@@ -1291,7 +1299,13 @@ async fn push_to_api(
     }
     let client = reqwest::Client::new();
     let base = url.trim_end_matches('/');
-    for (path, spec) in files {
+    // Producers before the DAGs scheduled on what they write.
+    let order = {
+        let specs: Vec<&sewers::DagSpec> = files.iter().map(|(_, s)| s).collect();
+        sewers::registration_order(&specs)
+    };
+    let mut files: Vec<Option<(PathBuf, sewers::DagSpec)>> = files.into_iter().map(Some).collect();
+    for (path, spec) in order.into_iter().filter_map(|i| files[i].take()) {
         let mut req = client
             .put(format!("{base}/api/v1/dags/{}", spec.name))
             .json(&spec);

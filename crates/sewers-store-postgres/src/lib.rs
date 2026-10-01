@@ -20,7 +20,7 @@ use sewers_core::{
     Lease, Materialization, MaterializationQuery, MetadataStore, NewMaterialization, NewRun,
     PartitionsDef, PolicyRule, Pool, PoolStatus, Producer, PurgeReport, RunCommand, RunPage,
     RunQuery, RunRecord, RunState, RunTrigger, SlotGrant, SlotRequest, StoreError, TaskInstance,
-    TaskProducer, TaskState, User, check_materializations, dag_outputs,
+    TaskProducer, TaskState, User, check_materializations, dag_inputs, dag_outputs, dag_pools,
 };
 use sqlx::postgres::{PgPoolOptions, PgRow};
 use sqlx::types::Json;
@@ -1514,6 +1514,32 @@ impl MetadataStore for PgStore {
             i32::try_from(dag.max_active_runs).map_err(|e| StoreError::Corrupt(e.to_string()))?;
         let mut tx = self.pool.begin().await.map_err(backend)?;
         lock_dag(&mut tx, &dag.name).await?;
+        // Names are checked here, once: every pool exists, and every input
+        // is written by a DAG or declared by an asset file.
+        let missing_pool: Option<String> = sqlx::query_scalar(
+            "SELECT p FROM unnest($1::text[]) AS p
+             WHERE NOT EXISTS (SELECT 1 FROM pools WHERE pools.name = p)
+             ORDER BY p COLLATE \"C\" LIMIT 1",
+        )
+        .bind(dag_pools(dag))
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(backend)?;
+        if let Some(pool) = missing_pool {
+            return Err(StoreError::UnknownPool(pool));
+        }
+        let missing_input: Option<String> = sqlx::query_scalar(
+            "SELECT a FROM unnest($1::text[]) AS a
+             WHERE NOT EXISTS (SELECT 1 FROM assets WHERE assets.asset = a)
+             ORDER BY a COLLATE \"C\" LIMIT 1",
+        )
+        .bind(dag_inputs(dag))
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(backend)?;
+        if let Some(input) = missing_input {
+            return Err(StoreError::UnknownInput(input));
+        }
         // Claim the outputs: release the ones the previous definition had,
         // insert (or update) the new ones, waiting on a concurrent claim of
         // the same asset, then look for any held by another DAG or

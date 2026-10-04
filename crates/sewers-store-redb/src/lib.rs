@@ -59,6 +59,8 @@ const SECRETS: TableDefinition<&str, &[u8]> = TableDefinition::new("secrets");
 
 /// Keys tasks' tokens are signed with: kid -> the key as JSON.
 const IDENTITY_KEYS: TableDefinition<&str, &str> = TableDefinition::new("identity_keys");
+/// Tokens issued to attempts, by (run, jti): JSON `IssuedToken`s.
+const ISSUED_TOKENS: TableDefinition<(&str, &str), &str> = TableDefinition::new("issued_tokens");
 
 /// Session key -> (revoked at, kept until), in microseconds.
 const SESSION_REVOCATIONS: TableDefinition<&str, (i64, i64)> =
@@ -590,6 +592,7 @@ impl RedbStore {
         db!(txn.open_table(SESSION_REVOCATIONS))?;
         db!(txn.open_table(SECRETS))?;
         db!(txn.open_table(IDENTITY_KEYS))?;
+        db!(txn.open_table(ISSUED_TOKENS))?;
         migrate_producers(&txn)?;
         migrate_versions(&txn)?;
         index_pools(&txn)?;
@@ -953,6 +956,51 @@ impl MetadataStore for RedbStore {
             };
             db!(txn.commit())?;
             Ok(keys)
+        })
+        .await
+    }
+    async fn record_issued_tokens(
+        &self,
+        tokens: &[sewers_core::IssuedToken],
+    ) -> Result<(), StoreError> {
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        let tokens = tokens.to_vec();
+        self.blocking(move |db| {
+            let txn = db!(db.db.begin_write())?;
+            {
+                let mut table = db!(txn.open_table(ISSUED_TOKENS))?;
+                for token in &tokens {
+                    let key = (token.run_id.as_str(), token.jti.as_str());
+                    if db!(table.get(key))?.is_none() {
+                        db!(table.insert(key, ser(token)?.as_str()))?;
+                    }
+                }
+            }
+            db!(txn.commit())?;
+            Ok(())
+        })
+        .await
+    }
+    async fn issued_tokens(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<sewers_core::IssuedToken>, StoreError> {
+        let run_id = run_id.to_owned();
+        self.blocking(move |db| {
+            let txn = db!(db.db.begin_read())?;
+            let table = db!(txn.open_table(ISSUED_TOKENS))?;
+            let mut tokens: Vec<sewers_core::IssuedToken> = Vec::new();
+            for entry in db!(table.range((run_id.as_str(), "")..))? {
+                let (key, value) = db!(entry)?;
+                if key.value().0 != run_id {
+                    break;
+                }
+                tokens.push(de(value.value())?);
+            }
+            tokens.sort_by(|a, b| (a.issued_at, &a.jti).cmp(&(b.issued_at, &b.jti)));
+            Ok(tokens)
         })
         .await
     }
@@ -2484,6 +2532,13 @@ impl Inner {
                         db!(tasks.remove((run.as_str(), task.as_str())))?;
                     }
                 }
+                let mut issued = db!(txn.open_table(ISSUED_TOKENS))?;
+                for (_, run) in &runs {
+                    let jtis = run_keys(&issued, run)?;
+                    for jti in &jtis {
+                        db!(issued.remove((run.as_str(), jti.as_str())))?;
+                    }
+                }
                 let mut commands = db!(txn.open_table(COMMANDS))?;
                 let mut theirs = Vec::new();
                 for entry in db!(commands.iter())? {
@@ -2665,6 +2720,23 @@ fn location_claims<T: redb::ReadableTable<&'static str, &'static str>>(
         }
     }
     Ok(out)
+}
+
+/// The second halves of the keys of `table` whose first half is `run`.
+fn run_keys<T: ReadableTable<(&'static str, &'static str), &'static str>>(
+    table: &T,
+    run: &str,
+) -> Result<Vec<String>, StoreError> {
+    let mut keys = Vec::new();
+    for entry in db!(table.range((run, "")..))? {
+        let (key, _) = db!(entry)?;
+        let (r, second) = key.value();
+        if r != run {
+            break;
+        }
+        keys.push(second.to_owned());
+    }
+    Ok(keys)
 }
 
 /// Every stored identity key, newest first.

@@ -20,9 +20,10 @@ use crate::auth::{Action, Principal, Resource, SESSION_TTL, SharedAuth};
 use crate::dto::{
     Asset, AssetDetail, AssetList, Backfill, BackfillCancelled, BackfillDetail, BackfillList,
     ClearTask, CommandAccepted, DagDefinition, DagDetail, DagList, DagPatch, DagSummary,
-    DagVersion, DagVersionList, Graph, Grid, GridCell, GridRun, Health, Login, MarkTask,
-    Materialization, MaterializationList, NewBackfill, NewMaterialization, NewRun, PartitionStatus,
-    PartitionStatusList, Purged, PushedDag, Run, RunList, RunState, TaskRun, TaskRunList,
+    DagVersion, DagVersionList, Graph, Grid, GridCell, GridRun, Health, IssuedTokenList, Login,
+    MarkTask, Materialization, MaterializationList, NewBackfill, NewMaterialization, NewRun,
+    PartitionStatus, PartitionStatusList, Purged, PushedDag, Run, RunList, RunState, TaskRun,
+    TaskRunList,
 };
 use crate::error::{ApiError, ApiResult, Problem};
 use crate::store::DynStore;
@@ -527,6 +528,42 @@ pub(crate) async fn get_run(
         Resource::Dag(run.dag_name.clone()),
     )?;
     Ok(Json(run.into()))
+}
+
+/// Which tokens of a run to list.
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub(crate) struct TokensParams {
+    /// Only this task's.
+    task: Option<String>,
+}
+
+/// The tokens sewers signed for a run's attempts (workload identity),
+/// refreshes included, oldest first: who could act as its tasks, and when.
+#[utoipa::path(get, path = "/api/v1/runs/{run}/tokens", tag = "runs",
+    params(("run" = String, Path, description = "Run id"), TokensParams),
+    responses((status = OK, body = IssuedTokenList), (status = NOT_FOUND, body = Problem)))]
+pub(crate) async fn get_run_tokens(
+    State(state): State<AppState>,
+    principal: axum::Extension<Principal>,
+    Path(run_id): Path<String>,
+    Query(params): Query<TokensParams>,
+) -> ApiResult<Json<IssuedTokenList>> {
+    let run = find_run(&state, &run_id).await?;
+    state.authorize(
+        &principal,
+        Action::Read,
+        Resource::Dag(run.dag_name.clone()),
+    )?;
+    let tokens = state
+        .store
+        .issued_tokens(&run_id)
+        .await?
+        .into_iter()
+        .filter(|t| params.task.as_ref().is_none_or(|task| &t.task_id == task))
+        .map(Into::into)
+        .collect();
+    Ok(Json(IssuedTokenList { tokens }))
 }
 
 /// A run's task instances, in execution order.

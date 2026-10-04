@@ -318,6 +318,25 @@ mod hex_bytes {
     }
 }
 
+/// A token sewers signed for an attempt, as the store logs it: every
+/// token, refreshes included, so who could act as a task, and when, is a
+/// matter of record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssuedToken {
+    /// The token's `jti`.
+    pub jti: String,
+    pub run_id: String,
+    pub task_id: String,
+    pub try_number: u32,
+    pub attempt: String,
+    pub subject: String,
+    pub audience: String,
+    /// The key that signed it.
+    pub kid: String,
+    pub issued_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
 /// How [`crate::MetadataStore::add_identity_key`] adds a key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyAddition {

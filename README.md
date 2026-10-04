@@ -975,6 +975,11 @@ directory), copied into the container again by the Docker plugin, and in
 a Secret per attempt (owned by its Job) for Kubernetes, which the kubelet
 updates. Each attempt's identity (subject, issuer, roles, never a token)
 is recorded with what it was dispatched with, and shown on the run page.
+**Every token sewers signs is logged** in the store, refreshes included:
+its attempt, audience, signing key, `jti` and lifetime, never the token
+(`sewers identity tokens <run> [--task t]`, `GET /api/v1/runs/{run}/tokens`,
+and *Tokens attempt N was issued* on the run page), so who could act as a
+task, and when, is a matter of record; purging a DAG deletes its runs'.
 
 The keys are in the store: the first scheduler that needs one makes it,
 and every scheduler sharing the store signs with the newest. The issuer

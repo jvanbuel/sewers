@@ -171,6 +171,7 @@ fn api_routes() -> (OpenApiRouter<AppState>, OpenApiRouter<AppState>) {
         .routes(routes!(routes::list_runs))
         .routes(routes!(routes::get_run))
         .routes(routes!(routes::get_run_tasks))
+        .routes(routes!(routes::get_run_tokens))
         .routes(routes!(events::events))
         .routes(routes!(logs::attempt_log))
         .routes(routes!(routes::list_assets))

@@ -61,6 +61,7 @@ where
     records_run_params(fresh().await).await;
     records_backfills(fresh().await).await;
     purges_archived_dags(fresh().await).await;
+    logs_issued_tokens(fresh().await).await;
     finds_the_runs_of_a_backfill(fresh().await).await;
     queued_runs_are_active_but_not_started(fresh().await).await;
     starts_queued_runs_up_to_max_active_runs(fresh().await).await;
@@ -843,6 +844,57 @@ async fn records_backfills(store: impl MetadataStore) {
     ));
 }
 
+pub(crate) fn issued(jti: &str, run: &str, task: &str, at: &str) -> crate::identity::IssuedToken {
+    let at: chrono::DateTime<chrono::Utc> = at.parse().unwrap();
+    crate::identity::IssuedToken {
+        jti: jti.into(),
+        run_id: run.into(),
+        task_id: task.into(),
+        try_number: 1,
+        attempt: "sewers-0123456789abcdef".into(),
+        subject: format!("dag:d:task:{task}"),
+        audience: "sts.amazonaws.com".into(),
+        kid: "k1".into(),
+        issued_at: at,
+        expires_at: at + chrono::Duration::minutes(15),
+    }
+}
+
+async fn logs_issued_tokens(store: impl MetadataStore) {
+    let dag = two_task_dag("d");
+    store.create_run("r1", &dag).await.unwrap();
+    store.create_run("r2", &dag).await.unwrap();
+    assert!(store.issued_tokens("r1").await.unwrap().is_empty());
+    let first = issued("j-b", "r1", "a", "2026-09-24T10:00:00Z");
+    let mut same_time = issued("j-a", "r1", "b", "2026-09-24T10:00:00Z");
+    same_time.audience = "vault".into();
+    same_time.try_number = 2;
+    let later = issued("j-c", "r1", "a", "2026-09-24T10:07:30Z");
+    store
+        .record_issued_tokens(&[later.clone(), first.clone()])
+        .await
+        .unwrap();
+    store
+        .record_issued_tokens(&[same_time.clone()])
+        .await
+        .unwrap();
+    store
+        .record_issued_tokens(&[issued("j-r2", "r2", "a", "2026-09-24T10:00:00Z")])
+        .await
+        .unwrap();
+    // Logged again (a retried write), it's still one.
+    let mut again = first.clone();
+    again.audience = "changed".into();
+    store.record_issued_tokens(&[again]).await.unwrap();
+    store.record_issued_tokens(&[]).await.unwrap();
+    assert_eq!(
+        store.issued_tokens("r1").await.unwrap(),
+        [same_time, first, later]
+    );
+    assert_eq!(store.issued_tokens("r2").await.unwrap().len(), 1);
+    assert!(store.issued_tokens("nope").await.unwrap().is_empty());
+}
+
 async fn purges_archived_dags(store: impl MetadataStore) {
     let spec = |name: &str| {
         Dag::from_yaml_str(
@@ -880,6 +932,13 @@ async fn purges_archived_dags(store: impl MetadataStore) {
     store.set_run_state("g1", RunState::Success).await.unwrap();
     store.create_run("k1", &kept).await.unwrap();
     store.set_run_state("k1", RunState::Success).await.unwrap();
+    store
+        .record_issued_tokens(&[
+            issued("tg", "g1", "a", "2026-09-24T10:00:00Z"),
+            issued("tk", "k1", "a", "2026-09-24T10:00:00Z"),
+        ])
+        .await
+        .unwrap();
     store
         .record_backfill(&backfill_record("bg", "gone", "2026-09-24T10:00:00Z"))
         .await
@@ -932,6 +991,8 @@ async fn purges_archived_dags(store: impl MetadataStore) {
     );
     assert_eq!(store.get_backfill("bg").await.unwrap(), None);
     assert!(store.get_backfill("bk").await.unwrap().is_some());
+    assert!(store.issued_tokens("g1").await.unwrap().is_empty());
+    assert_eq!(store.issued_tokens("k1").await.unwrap().len(), 1);
     assert!(
         store
             .materializations(crate::store::MaterializationQuery::asset("lake/gone"))

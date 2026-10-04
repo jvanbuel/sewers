@@ -38,6 +38,8 @@ struct Inner {
     session_secret: Option<[u8; 32]>,
     /// What tasks' tokens are signed with, newest first.
     identity_keys: Vec<crate::identity::IdentityKey>,
+    /// Tokens issued, by run, then by `jti`.
+    issued_tokens: BTreeMap<String, BTreeMap<String, crate::identity::IssuedToken>>,
     /// Session key -> (revoked at, kept until).
     session_revocations: BTreeMap<String, (chrono::DateTime<Utc>, chrono::DateTime<Utc>)>,
     /// Per DAG, its definitions, oldest first.
@@ -876,6 +878,33 @@ impl MetadataStore for MemoryStore {
         inner.identity_keys = crate::store::with_identity_key(keys, key, how);
         Ok(inner.identity_keys.clone())
     }
+    async fn record_issued_tokens(
+        &self,
+        tokens: &[crate::identity::IssuedToken],
+    ) -> Result<(), StoreError> {
+        let mut db = self.lock();
+        for token in tokens {
+            db.issued_tokens
+                .entry(token.run_id.clone())
+                .or_default()
+                .entry(token.jti.clone())
+                .or_insert_with(|| token.clone());
+        }
+        Ok(())
+    }
+    async fn issued_tokens(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<crate::identity::IssuedToken>, StoreError> {
+        let db = self.lock();
+        let mut tokens: Vec<_> = db
+            .issued_tokens
+            .get(run_id)
+            .map(|t| t.values().cloned().collect())
+            .unwrap_or_default();
+        tokens.sort_by(|a, b| (a.issued_at, &a.jti).cmp(&(b.issued_at, &b.jti)));
+        Ok(tokens)
+    }
     async fn session_revocations(
         &self,
     ) -> Result<Vec<crate::store::SessionRevocation>, StoreError> {
@@ -942,6 +971,7 @@ impl MetadataStore for MemoryStore {
             db.tasks.remove(run);
             db.leases.remove(run);
             db.last_token.remove(run);
+            db.issued_tokens.remove(run);
         }
         db.commands.retain(|_, c| !runs.contains(&c.run_id));
         let before = db.backfills.len();

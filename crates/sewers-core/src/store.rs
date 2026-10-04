@@ -1702,6 +1702,19 @@ pub trait MetadataStore: Clone + Send + Sync + 'static {
         key: crate::identity::IdentityKey,
         how: crate::identity::KeyAddition,
     ) -> impl Future<Output = Result<Vec<crate::identity::IdentityKey>, StoreError>> + Send;
+
+    /// Logs tokens sewers signed. One already logged (by `jti`) is left as
+    /// it is. Purging a DAG deletes its runs' tokens.
+    fn record_issued_tokens(
+        &self,
+        tokens: &[crate::identity::IssuedToken],
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// The tokens issued to a run's attempts, oldest first (then by `jti`).
+    fn issued_tokens(
+        &self,
+        run_id: &str,
+    ) -> impl Future<Output = Result<Vec<crate::identity::IssuedToken>, StoreError>> + Send;
 }
 
 /// What is left of `keys` after `key` is added as `how` says, newest first:

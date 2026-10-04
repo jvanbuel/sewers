@@ -223,6 +223,14 @@ enum IdentityCommand {
     /// Sign with a new key from now on. The one before stays published
     /// for the tokens it signed; publish again afterwards.
     Rotate,
+    /// List the tokens a run's attempts were issued (refreshes included),
+    /// oldest first.
+    Tokens {
+        run_id: String,
+        /// Only this task's.
+        #[arg(long)]
+        task: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -898,6 +906,32 @@ async fn with_store<S: MetadataStore>(
             }
             Ok(ExitCode::SUCCESS)
         }
+        Command::Identity {
+            command: IdentityCommand::Tokens { run_id, task },
+        } => {
+            // The log is the store's: no identity needed to read it.
+            if sched.store().get_run(run_id).await?.is_none() {
+                anyhow::bail!("no run `{run_id}`");
+            }
+            let tokens = sched.store().issued_tokens(run_id).await?;
+            for t in tokens
+                .iter()
+                .filter(|t| task.as_ref().is_none_or(|task| &t.task_id == task))
+            {
+                println!(
+                    "{}  {} try {}  {}  for {}  until {}  key {}  {}",
+                    t.issued_at.format("%Y-%m-%dT%H:%M:%SZ"),
+                    t.task_id,
+                    t.try_number,
+                    t.subject,
+                    t.audience,
+                    t.expires_at.format("%H:%M:%SZ"),
+                    t.kid,
+                    t.jti
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Identity { command } => {
             let Some(identity) = &environment.identity else {
                 anyhow::bail!(
@@ -925,6 +959,7 @@ async fn with_store<S: MetadataStore>(
                         identity.issuer
                     );
                 }
+                IdentityCommand::Tokens { .. } => unreachable!("handled above"),
                 IdentityCommand::Rotate => {
                     let keys = sewers_scheduler::rotate_identity_key(store, identity).await?;
                     let published: Vec<&str> = keys.iter().map(|k| k.kid.as_str()).collect();

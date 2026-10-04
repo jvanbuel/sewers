@@ -309,7 +309,11 @@ Each test-first, as usual.
    program, `examples/signers`), the store keeping only their public part
    (an `IdentityKey` with no private part); tested against the fake Vault,
    OpenSSL and a fake `aws`, and a real Vault (`scripts/vault-test.sh`:
-   Transit-signed tokens accepted by Vault's own JWT auth).
+   Transit-signed tokens accepted by Vault's own JWT auth). Every
+   token signed is logged (`IssuedToken`, `record_issued_tokens`; the
+   scheduler's signer hands each to a writer that logs them in batches,
+   flushed before a run's driver returns), shown by the API
+   (`/runs/{run}/tokens`), the CLI (`identity tokens`) and the run page.
 5. **Secret references** for Kubernetes and Vault.
 
 ## Open questions

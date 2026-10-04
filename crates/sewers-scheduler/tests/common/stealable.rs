@@ -293,6 +293,18 @@ impl MetadataStore for Stealable {
     ) -> Result<Vec<sewers_core::IdentityKey>, StoreError> {
         self.inner.add_identity_key(key, how).await
     }
+    async fn record_issued_tokens(
+        &self,
+        tokens: &[sewers_core::IssuedToken],
+    ) -> Result<(), StoreError> {
+        self.inner.record_issued_tokens(tokens).await
+    }
+    async fn issued_tokens(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<sewers_core::IssuedToken>, StoreError> {
+        self.inner.issued_tokens(run_id).await
+    }
     async fn prune_notification_claims(
         &self,
         before: chrono::DateTime<chrono::Utc>,

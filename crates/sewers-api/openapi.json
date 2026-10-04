@@ -2357,6 +2357,55 @@
         }
       }
     },
+    "/api/v1/runs/{run}/tokens": {
+      "get": {
+        "tags": [
+          "runs"
+        ],
+        "summary": "The tokens sewers signed for a run's attempts (workload identity),\nrefreshes included, oldest first: who could act as its tasks, and when.",
+        "operationId": "get_run_tokens",
+        "parameters": [
+          {
+            "name": "run",
+            "in": "path",
+            "description": "Run id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "task",
+            "in": "query",
+            "description": "Only this task's.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssuedTokenList"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/users": {
       "get": {
         "tags": [
@@ -3739,6 +3788,72 @@
           "status": {
             "type": "string",
             "description": "`ok` when the store answers."
+          }
+        }
+      },
+      "IssuedToken": {
+        "type": "object",
+        "description": "A token sewers signed for an attempt of a run (never the token itself).",
+        "required": [
+          "jti",
+          "task_id",
+          "try_number",
+          "attempt",
+          "subject",
+          "audience",
+          "kid",
+          "issued_at",
+          "expires_at"
+        ],
+        "properties": {
+          "attempt": {
+            "type": "string"
+          },
+          "audience": {
+            "type": "string",
+            "description": "Who it was for: `sts.amazonaws.com`, `vault`, the issuer, …."
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "issued_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "jti": {
+            "type": "string"
+          },
+          "kid": {
+            "type": "string",
+            "description": "The key that signed it."
+          },
+          "subject": {
+            "type": "string",
+            "description": "`dag:<dag>:task:<task>`."
+          },
+          "task_id": {
+            "type": "string"
+          },
+          "try_number": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "IssuedTokenList": {
+        "type": "object",
+        "required": [
+          "tokens"
+        ],
+        "properties": {
+          "tokens": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IssuedToken"
+            },
+            "description": "Oldest first."
           }
         }
       },

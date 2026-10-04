@@ -12,6 +12,7 @@ export type DagDefinition = S["DagDefinition"];
 export type PushedDag = S["PushedDag"];
 export type DagDiff = S["DagDiff"];
 export type Graph = S["Graph"];
+export type IssuedToken = S["IssuedToken"];
 export type Grid = S["Grid"];
 export type RunList = S["RunList"];
 export type TaskRun = S["TaskRun"];
@@ -149,6 +150,14 @@ export function createApi(opts: ApiOptions = {}) {
           client.GET("/api/v1/runs/{run}/tasks", { params: { path: { run } } }),
         )
       ).tasks,
+    tokens: async (run: string, task: string) =>
+      (
+        await ok(
+          client.GET("/api/v1/runs/{run}/tokens", {
+            params: { path: { run }, query: { task } },
+          }),
+        )
+      ).tokens,
     async log(
       run: string,
       task: string,

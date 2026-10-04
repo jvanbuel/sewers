@@ -2397,6 +2397,77 @@ impl MetadataStore for PgStore {
         <[u8; 32]>::try_from(stored.as_slice())
             .map_err(|_| StoreError::Corrupt("session secret".into()))
     }
+    async fn record_issued_tokens(
+        &self,
+        tokens: &[sewers_core::IssuedToken],
+    ) -> Result<(), StoreError> {
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        let col = |f: fn(&sewers_core::IssuedToken) -> String| -> Vec<String> {
+            tokens.iter().map(f).collect()
+        };
+        // Tokens of a run that's gone (purged meanwhile) are dropped.
+        sqlx::query(
+            "INSERT INTO issued_tokens (run_id, jti, task_id, try_number, attempt, subject, \
+                 audience, kid, issued_at, expires_at) \
+             SELECT t.* FROM UNNEST($1::text[], $2::text[], $3::text[], $4::int[], $5::text[], \
+                 $6::text[], $7::text[], $8::text[], $9::timestamptz[], $10::timestamptz[]) \
+                 AS t(run_id, jti, task_id, try_number, attempt, subject, audience, kid, \
+                      issued_at, expires_at) \
+             WHERE EXISTS (SELECT 1 FROM runs r WHERE r.run_id = t.run_id) \
+             ON CONFLICT (run_id, jti) DO NOTHING",
+        )
+        .bind(col(|t| t.run_id.clone()))
+        .bind(col(|t| t.jti.clone()))
+        .bind(col(|t| t.task_id.clone()))
+        .bind(
+            tokens
+                .iter()
+                .map(|t| t.try_number as i32)
+                .collect::<Vec<_>>(),
+        )
+        .bind(col(|t| t.attempt.clone()))
+        .bind(col(|t| t.subject.clone()))
+        .bind(col(|t| t.audience.clone()))
+        .bind(col(|t| t.kid.clone()))
+        .bind(tokens.iter().map(|t| t.issued_at).collect::<Vec<_>>())
+        .bind(tokens.iter().map(|t| t.expires_at).collect::<Vec<_>>())
+        .execute(&self.pool)
+        .await
+        .map_err(backend)?;
+        Ok(())
+    }
+    async fn issued_tokens(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<sewers_core::IssuedToken>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT run_id, jti, task_id, try_number, attempt, subject, audience, kid, \
+                    issued_at, expires_at \
+             FROM issued_tokens WHERE run_id = $1 ORDER BY issued_at, jti",
+        )
+        .bind(run_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(backend)?;
+        rows.iter()
+            .map(|row| {
+                Ok(sewers_core::IssuedToken {
+                    run_id: row.try_get("run_id").map_err(backend)?,
+                    jti: row.try_get("jti").map_err(backend)?,
+                    task_id: row.try_get("task_id").map_err(backend)?,
+                    try_number: row.try_get::<i32, _>("try_number").map_err(backend)? as u32,
+                    attempt: row.try_get("attempt").map_err(backend)?,
+                    subject: row.try_get("subject").map_err(backend)?,
+                    audience: row.try_get("audience").map_err(backend)?,
+                    kid: row.try_get("kid").map_err(backend)?,
+                    issued_at: row.try_get("issued_at").map_err(backend)?,
+                    expires_at: row.try_get("expires_at").map_err(backend)?,
+                })
+            })
+            .collect()
+    }
     async fn identity_keys(&self) -> Result<Vec<sewers_core::IdentityKey>, StoreError> {
         read_identity_keys(&mut *self.pool.acquire().await.map_err(backend)?).await
     }

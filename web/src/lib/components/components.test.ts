@@ -32,6 +32,7 @@ import PartitionStrip from "./PartitionStrip.svelte";
 import RunActions from "./RunActions.svelte";
 import TaskActions from "./TaskActions.svelte";
 import DispatchedWith from "./DispatchedWith.svelte";
+import IssuedTokens from "./IssuedTokens.svelte";
 import TimeZoneToggle from "./TimeZoneToggle.svelte";
 import PoolTable from "./PoolTable.svelte";
 import StateBadge from "./StateBadge.svelte";
@@ -1244,6 +1245,48 @@ describe("DispatchedWith", () => {
 
   it("shows nothing before the first attempt", () => {
     const { container } = render(DispatchedWith, { tryNumber: 0, settings: null });
+    expect(container.textContent?.trim()).toBe("");
+  });
+});
+
+describe("IssuedTokens", () => {
+  const token = (jti: string, audience: string, at: string) => ({
+    jti,
+    task_id: "load",
+    try_number: 2,
+    attempt: "sewers-0123456789abcdef",
+    subject: "dag:etl:task:load",
+    audience,
+    kid: "NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs",
+    issued_at: at,
+    expires_at: at.replace("10:0", "10:1"),
+  });
+
+  it("lists the attempt's tokens: whom each was for, when, and the key", () => {
+    prefs.tz = "utc";
+    render(IssuedTokens, {
+      tryNumber: 2,
+      tokens: [
+        token("j1", "sts.amazonaws.com", "2026-09-24T10:00:00Z"),
+        token("j2", "vault", "2026-09-24T10:07:30Z"),
+        { ...token("old", "vault", "2026-09-24T09:00:00Z"), try_number: 1 },
+      ],
+    });
+    const section = screen.getByRole("region", { name: "Tokens attempt 2 was issued" });
+    expect(within(section).getByText(/2 tokens/)).toBeTruthy();
+    const rows = within(section).getAllByRole("row").slice(1);
+    expect(rows).toHaveLength(2);
+    expect(within(rows[0]).getByText("sts.amazonaws.com")).toBeTruthy();
+    expect(within(rows[1]).getByText("vault")).toBeTruthy();
+    // The key, shortened, with the whole id at hand.
+    const key = within(rows[0]).getByText("NzbLsXh8");
+    expect(key.getAttribute("title")).toBe("NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs");
+    // Never the tokens, only their ids.
+    expect(section.textContent).toContain("j1");
+  });
+
+  it("shows nothing for an attempt without tokens", () => {
+    const { container } = render(IssuedTokens, { tryNumber: 1, tokens: [] });
     expect(container.textContent?.trim()).toBe("");
   });
 });

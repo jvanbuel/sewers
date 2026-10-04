@@ -461,6 +461,60 @@ async fn caps_page_sizes() {
 }
 
 #[tokio::test]
+async fn shows_the_tokens_a_runs_attempts_were_issued() {
+    let api = Api::seeded().await;
+    let at = |s: &str| -> chrono::DateTime<chrono::Utc> { s.parse().unwrap() };
+    let token = |jti: &str, task: &str, aud: &str, when: &str| sewers_core::IssuedToken {
+        jti: jti.into(),
+        run_id: "r2".into(),
+        task_id: task.into(),
+        try_number: 1,
+        attempt: "sewers-0123456789abcdef".into(),
+        subject: format!("dag:etl:task:{task}"),
+        audience: aud.into(),
+        kid: "k1".into(),
+        issued_at: at(when),
+        expires_at: at(when) + chrono::Duration::minutes(15),
+    };
+    api.store
+        .record_issued_tokens(&[
+            token("j2", "extract", "vault", "2026-09-24T10:07:30Z"),
+            token("j1", "extract", "sts.amazonaws.com", "2026-09-24T10:00:00Z"),
+            token("j3", "report", "sts.amazonaws.com", "2026-09-24T10:00:00Z"),
+        ])
+        .await
+        .unwrap();
+    let all = api.get_ok("/api/v1/runs/r2/tokens").await;
+    let jtis: Vec<&str> = all["tokens"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["jti"].as_str().unwrap())
+        .collect();
+    assert_eq!(jtis, ["j1", "j3", "j2"], "oldest first");
+    let first = &all["tokens"][0];
+    assert_eq!(first["task_id"], "extract");
+    assert_eq!(first["audience"], "sts.amazonaws.com");
+    assert_eq!(first["subject"], "dag:etl:task:extract");
+    assert_eq!(first["kid"], "k1");
+    assert_eq!(first["issued_at"], "2026-09-24T10:00:00Z");
+    assert_eq!(first["expires_at"], "2026-09-24T10:15:00Z");
+    assert!(first.get("run_id").is_none(), "the path says which run");
+    let extract = api.get_ok("/api/v1/runs/r2/tokens?task=extract").await;
+    assert_eq!(extract["tokens"].as_array().unwrap().len(), 2);
+    assert!(
+        api.get_ok("/api/v1/runs/r1/tokens").await["tokens"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_problem(
+        &api.get("/api/v1/runs/nope/tokens").await,
+        StatusCode::NOT_FOUND,
+    );
+}
+
+#[tokio::test]
 async fn shows_a_run_and_its_tasks() {
     let api = Api::seeded().await;
     let run = api.get_ok("/api/v1/runs/r2").await;

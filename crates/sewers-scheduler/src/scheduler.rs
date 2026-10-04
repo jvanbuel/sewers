@@ -413,6 +413,11 @@ impl<S: MetadataStore> Scheduler<S> {
                 e => e.into(),
             })?;
         let result = self.drive_leased(run_id, dag, lease.fence(), nudges).await;
+        // The run's tokens are in the log before its driver returns (and
+        // `sewers run` exits).
+        if let Some(issuer) = &self.identity {
+            issuer.flush().await;
+        }
         // A lost lease belongs to someone else now; anything else is ours to
         // give back so nobody has to wait out the TTL.
         if !matches!(result, Err(SchedulerError::LeaseLost { .. }))

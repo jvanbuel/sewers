@@ -704,6 +704,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/runs/{run}/tokens": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The tokens sewers signed for a run's attempts (workload identity),
+         *     refreshes included, oldest first: who could act as its tasks, and when.
+         */
+        get: operations["get_run_tokens"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/users": {
         parameters: {
             query?: never;
@@ -1133,6 +1153,28 @@ export interface components {
         Health: {
             /** @description `ok` when the store answers. */
             status: string;
+        };
+        /** @description A token sewers signed for an attempt of a run (never the token itself). */
+        IssuedToken: {
+            attempt: string;
+            /** @description Who it was for: `sts.amazonaws.com`, `vault`, the issuer, …. */
+            audience: string;
+            /** Format: date-time */
+            expires_at: string;
+            /** Format: date-time */
+            issued_at: string;
+            jti: string;
+            /** @description The key that signed it. */
+            kid: string;
+            /** @description `dag:<dag>:task:<task>`. */
+            subject: string;
+            task_id: string;
+            /** Format: int32 */
+            try_number: number;
+        };
+        IssuedTokenList: {
+            /** @description Oldest first. */
+            tokens: components["schemas"]["IssuedToken"][];
         };
         /**
          * @description A piece of a followed log (`event: log`); the stream closes with
@@ -3117,6 +3159,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_run_tokens: {
+        parameters: {
+            query?: {
+                /** @description Only this task's. */
+                task?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Run id */
+                run: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IssuedTokenList"];
                 };
             };
             404: {

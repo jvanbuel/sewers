@@ -1502,13 +1502,34 @@ fn tasks_get_tokens_the_published_keys_verify() {
         (kid, claims)
     };
 
-    with_env(&["run", "etl.yaml"]);
+    let ran = with_env(&["run", "etl.yaml"]);
     assert_eq!(
         std::fs::read_to_string(out.join("role")).unwrap().trim(),
         "arn:aws:iam::1:role/sewers-etl"
     );
     let (first_kid, claims) = verified();
     assert_eq!(claims["sub"], "dag:etl:task:load");
+    // Every token the run's attempts got is in the log.
+    let run_id = ran
+        .split_whitespace()
+        .skip_while(|w| *w != "run")
+        .nth(1)
+        .unwrap()
+        .to_owned();
+    let logged = with_env(&["identity", "tokens", &run_id]);
+    let line = logged
+        .lines()
+        .find(|l| l.contains(claims["jti"].as_str().unwrap()))
+        .unwrap_or_else(|| panic!("{} not in:\n{logged}", claims["jti"]));
+    assert!(line.contains("load"), "{line}");
+    assert!(line.contains("sts.amazonaws.com"), "{line}");
+    assert!(line.contains(&first_kid), "{line}");
+    assert!(
+        logged.contains("http://127.0.0.1:9/sewers"),
+        "the general token: {logged}"
+    );
+    let only = with_env(&["identity", "tokens", &run_id, "--task", "nope"]);
+    assert!(!only.contains("sts.amazonaws.com"), "{only}");
 
     // Rotated: the next attempts sign with the new key, and both are
     // published.

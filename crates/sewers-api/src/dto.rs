@@ -1287,3 +1287,42 @@ pub struct PoolSettings {
     #[serde(default)]
     pub breaker: Option<BreakerConfig>,
 }
+
+/// A token sewers signed for an attempt of a run (never the token itself).
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct IssuedToken {
+    pub jti: String,
+    pub task_id: String,
+    pub try_number: u32,
+    pub attempt: String,
+    /// `dag:<dag>:task:<task>`.
+    pub subject: String,
+    /// Who it was for: `sts.amazonaws.com`, `vault`, the issuer, ….
+    pub audience: String,
+    /// The key that signed it.
+    pub kid: String,
+    pub issued_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
+impl From<sewers_core::IssuedToken> for IssuedToken {
+    fn from(t: sewers_core::IssuedToken) -> Self {
+        Self {
+            jti: t.jti,
+            task_id: t.task_id,
+            try_number: t.try_number,
+            attempt: t.attempt,
+            subject: t.subject,
+            audience: t.audience,
+            kid: t.kid,
+            issued_at: t.issued_at,
+            expires_at: t.expires_at,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct IssuedTokenList {
+    /// Oldest first.
+    pub tokens: Vec<IssuedToken>,
+}

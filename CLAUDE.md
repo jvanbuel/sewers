@@ -258,6 +258,12 @@ Tests:
   Vault `crates/sewers-identity/tests/vault.rs`, skipped unless
   `SEWERS_TEST_VAULT` is set (`scripts/vault-test.sh` runs one in Docker;
   here pass `VAULT_IMAGE=mirror.gcr.io/hashicorp/vault:1.20`; CI runs it).
+  The log of issued tokens: the conformance suite's `logs_issued_tokens`
+  (and `purges_archived_dags`), the scheduler's
+  `every_token_signed_is_logged`, the API's
+  `shows_the_tokens_a_runs_attempts_were_issued`, the CLI's
+  `tasks_get_tokens_the_published_keys_verify` (`identity tokens`), the
+  UI's `IssuedTokens`.
 - The examples: every DAG in `examples/` is validated by the CLI's
   `example_dags_are_valid` (`examples/env` holds environment files,
   loaded by `the_example_environment_files_load`); `examples/lake` runs

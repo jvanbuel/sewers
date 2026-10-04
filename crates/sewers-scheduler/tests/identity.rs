@@ -197,3 +197,87 @@ async fn tokens_are_signed_by_a_key_vault_holds() {
     assert!(e.contains("held") && e.contains("signing"), "{e}");
     assert_eq!(env.store().identity_keys().await.unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn every_token_signed_is_logged() {
+    let env = Env::new();
+    let sched =
+        Scheduler::new(env.store().clone(), env.registry.clone(), "/logs").with_identity(config());
+    let dag = env.dag("name: d\ntasks:\n  - { id: t, run: { type: fake } }\n");
+    let run_id = sched.create_run(&dag).await.unwrap();
+    sched.drive(&run_id).await.unwrap();
+    let ctx = env.probe.contexts()[0].clone();
+    // The runner writes the files (token.jwt and aws.jwt), twice: at the
+    // start, and at a refresh.
+    let creds = ctx.identity.clone().unwrap();
+    let mut jtis = Vec::new();
+    for _ in 0..2 {
+        for (name, token) in creds.files("/x", chrono::Utc::now()).unwrap() {
+            if name.ends_with(".jwt") {
+                jtis.push((name, token));
+            }
+        }
+    }
+    assert_eq!(jtis.len(), 4);
+
+    // Logged in the background, soon.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let logged = loop {
+        let logged = env.store().issued_tokens(&run_id).await.unwrap();
+        if logged.len() >= 4 || std::time::Instant::now() > deadline {
+            break logged;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    assert_eq!(logged.len(), 4, "{logged:?}");
+    let kid = env.store().identity_keys().await.unwrap()[0].kid.clone();
+    for (name, token) in &jtis {
+        let claims = verified_for(
+            env.store(),
+            token,
+            if name == "aws.jwt" {
+                "sts.amazonaws.com"
+            } else {
+                "https://sewers.example.com"
+            },
+        )
+        .await;
+        let entry = logged
+            .iter()
+            .find(|l| l.jti == claims["jti"])
+            .unwrap_or_else(|| panic!("{} not logged", claims["jti"]));
+        assert_eq!(entry.run_id, run_id);
+        assert_eq!(entry.task_id, "t");
+        assert_eq!(entry.try_number, 1);
+        assert_eq!(entry.attempt, ctx.attempt_id());
+        assert_eq!(entry.subject, "dag:d:task:t");
+        assert_eq!(entry.audience, claims["aud"]);
+        assert_eq!(entry.kid, kid);
+        assert_eq!(entry.issued_at.timestamp(), claims["iat"].as_i64().unwrap());
+        assert_eq!(
+            entry.expires_at.timestamp(),
+            claims["exp"].as_i64().unwrap()
+        );
+    }
+}
+
+/// The claims of `token`, for `audience`, checked against the store's keys.
+async fn verified_for(
+    store: &impl MetadataStore,
+    token: &str,
+    audience: &str,
+) -> serde_json::Value {
+    let kid = jsonwebtoken::decode_header(token).unwrap().kid.unwrap();
+    let keys = store.identity_keys().await.unwrap();
+    let key = keys.iter().find(|k| k.kid == kid).expect("a published key");
+    let jwk: Jwk = serde_json::from_value(key.public_jwk.clone()).unwrap();
+    let mut validation = Validation::new(Algorithm::RS256);
+    validation.set_audience(&[audience]);
+    jsonwebtoken::decode::<serde_json::Value>(
+        token,
+        &DecodingKey::from_jwk(&jwk).unwrap(),
+        &validation,
+    )
+    .unwrap()
+    .claims
+}

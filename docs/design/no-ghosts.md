@@ -276,11 +276,36 @@ Each test-first, as usual.
    by the SDKs' `context()`; the API and the asset page show locations.
    Not done: a Wasm task's output preopened as a directory (a location
    is rarely a local path), and output reports (next).
-4. **Tokens.** Issuer and JWKS (API tests verify a token against the
-   published keys, and that claims come from the store); refresh (a
-   long-running fake attempt sees its file replaced before expiry);
-   AWS and Vault configuration, then GCP and Azure; tokens on the
-   attempt in the UI.
+4. **Tokens.** Done. The environment file's `identity` section
+   (`sewers_core::identity`: issuer, `ttl`, and per target its role or
+   client, `{dag}` and `{task}` filled in) gives each attempt
+   `Credentials`: one token per target, each with its own audience
+   (decided: per target, as AWS, GCP, Azure and Vault each expect their
+   own), with claims from the stored run and DAG and subject
+   `dag:<dag>:task:<task>`. Keys are RSA (RS256, which every target
+   accepts; `sewers-identity`), kept in the store (conformance's
+   `keeps_identity_keys`): the first scheduler that needs one makes it,
+   all sign with the newest, and `sewers identity rotate` adds one,
+   keeping the previous published and dropping older ones. Delivery:
+   process and Wasm tasks get the files in their scratch directory's
+   `identity/`, rewritten by a thread at half the tokens' life
+   (`Refresher`); plugins that `describe` themselves with `identity: true`
+   get them in the attempt, and version 2 a batched `refresh` call
+   (Docker copies them into the container again; Kubernetes patches a
+   Secret per attempt, owned by its Job); other plugins get none. The
+   API serves the discovery document and JWKS under the issuer's path,
+   and `sewers identity publish` writes them as static files. The
+   attempt's dispatch record carries its identity (subject, issuer,
+   roles; never a token), shown on the run page. Tested: the core's
+   files and variables per target and the refresher; the scheduler's
+   `tests/identity.rs` (claims from the store, verified against the
+   stored key; rotation); the process, Wasm, plugin host (both
+   versions, refresh), Docker (real daemon) and Kubernetes (fake, and
+   a real-cluster twin) runners; the API's `tests/identity.rs`; the
+   CLI's `tasks_get_tokens_the_published_keys_verify` (a process task's
+   token verified against what `identity publish` wrote, before and
+   after a rotation). Not done: a per-issuance log beyond the dispatch
+   record and the scheduler's log line, and KMS-held keys.
 5. **Secret references** for Kubernetes and Vault.
 
 ## Open questions
@@ -293,7 +318,11 @@ Each test-first, as usual.
   resolved next to the DAG need pushing again.
 - Whether a location template needs more than `{partition}` (a run's
   logical date, say), or whether that is the partition's job.
-- Token audiences per target, or one audience for all.
+- Decided: an audience per target (each target's token its own file).
+- Whether an attempt spanning two rotations should keep its first key:
+  its refreshed tokens are signed with the newest key, so a key dropped
+  after two rotations never strands a running attempt, but an issuer
+  serving static files must be published again after each rotation.
 - Whether sewers should also verify its own tokens for task-to-sewers
   calls (a task reporting outputs or artifacts over the API), replacing
   files in the scratch directory for remote runners.

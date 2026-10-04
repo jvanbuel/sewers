@@ -205,6 +205,24 @@ enum Command {
         #[command(subcommand)]
         command: PoolCommand,
     },
+    /// Tasks' tokens (the environment file's `identity`): publish the
+    /// issuer's documents, or rotate the signing key.
+    Identity {
+        #[command(subcommand)]
+        command: IdentityCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum IdentityCommand {
+    /// Write the issuer's discovery document and public keys under `dir`
+    /// (`.well-known/openid-configuration`, `.well-known/jwks.json`), to
+    /// serve as static files at the issuer URL. Makes the first signing
+    /// key if there is none yet.
+    Publish { dir: PathBuf },
+    /// Sign with a new key from now on. The one before stays published
+    /// for the tokens it signed; publish again afterwards.
+    Rotate,
 }
 
 #[derive(Subcommand)]
@@ -876,6 +894,54 @@ async fn with_store<S: MetadataStore>(
                     for rule in store.policy_rules().await? {
                         println!("{} {}", rule.ptype, rule.values.join(" "));
                     }
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Identity { command } => {
+            let Some(identity) = &environment.identity else {
+                anyhow::bail!(
+                    "the environment file has no `identity` section (pass it with --environment)"
+                );
+            };
+            let store = sched.store();
+            match command {
+                IdentityCommand::Publish { dir } => {
+                    let mut keys = store.identity_keys().await?;
+                    if keys.is_empty() {
+                        let fresh = sewers_identity::generate_key().map_err(anyhow::Error::msg)?;
+                        keys = store
+                            .add_identity_key(fresh, sewers::KeyAddition::IfNone)
+                            .await?;
+                    }
+                    let well_known = dir.join(".well-known");
+                    std::fs::create_dir_all(&well_known)
+                        .with_context(|| format!("cannot create {}", well_known.display()))?;
+                    let write = |name: &str, doc: serde_json::Value| {
+                        let path = well_known.join(name);
+                        std::fs::write(&path, serde_json::to_string_pretty(&doc)? + "\n")
+                            .with_context(|| format!("cannot write {}", path.display()))
+                    };
+                    write("openid-configuration", identity.discovery_document())?;
+                    write("jwks.json", sewers::identity::jwks(&keys))?;
+                    println!(
+                        "wrote {} with {} key(s); serve it at {}",
+                        well_known.display(),
+                        keys.len(),
+                        identity.issuer
+                    );
+                }
+                IdentityCommand::Rotate => {
+                    let fresh = sewers_identity::generate_key().map_err(anyhow::Error::msg)?;
+                    let kid = fresh.kid.clone();
+                    let keys = store
+                        .add_identity_key(fresh, sewers::KeyAddition::Rotate)
+                        .await?;
+                    let published: Vec<&str> = keys.iter().map(|k| k.kid.as_str()).collect();
+                    println!(
+                        "signing with {kid}; published: {} (publish them again if the issuer's documents are static files)",
+                        published.join(", ")
+                    );
                 }
             }
             Ok(ExitCode::SUCCESS)

@@ -1214,6 +1214,34 @@ describe("DispatchedWith", () => {
     expect(value("env")).toBe("REGION, API_KEY (values not recorded)");
   });
 
+  it("says who the attempt was: its tokens' subject, issuer and roles", () => {
+    render(DispatchedWith, {
+      tryNumber: 1,
+      settings: {
+        type: "docker",
+        image: "etl:1.4",
+        identity: {
+          issuer: "https://sewers.example.com",
+          subject: "dag:etl:task:load",
+          aws_role: "arn:aws:iam::1:role/sewers-etl",
+          vault_role: "sewers-etl",
+        },
+      },
+    });
+    const section = screen.getByRole("region", { name: "Where attempt 1 ran" });
+    const value = (term: string) =>
+      within(section).getByText(term, { selector: "dt" }).nextElementSibling?.textContent;
+    expect(value("identity")).toBe("dag:etl:task:load");
+    expect(value("issuer")).toBe("https://sewers.example.com");
+    expect(value("AWS role")).toBe("arn:aws:iam::1:role/sewers-etl");
+    expect(value("Vault role")).toBe("sewers-etl");
+    // The identity comes after the runner's settings.
+    const terms = within(section)
+      .getAllByRole("term")
+      .map((t) => t.textContent);
+    expect(terms).toEqual(["runner", "image", "identity", "issuer", "AWS role", "Vault role"]);
+  });
+
   it("shows nothing before the first attempt", () => {
     const { container } = render(DispatchedWith, { tryNumber: 0, settings: null });
     expect(container.textContent?.trim()).toBe("");

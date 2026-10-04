@@ -1,7 +1,9 @@
 <script lang="ts">
 	/** Where a task's latest attempt ran: the runner and settings recorded
 	 *  when it started, the environment file's filled in as they were then.
-	 *  `env` values aren't recorded, only the variables' names. */
+	 *  `env` values aren't recorded, only the variables' names. With an
+	 *  identity, who it was: its tokens' subject, issuer and roles (never
+	 *  the tokens). */
 	let {
 		settings,
 		tryNumber
@@ -13,11 +15,32 @@
 			? [
 					['runner', String(settings.type ?? '')],
 					...Object.entries(settings)
-						.filter(([key]) => key !== 'type')
-						.map(([key, value]) => [key, shown(key, value)])
+						.filter(([key]) => key !== 'type' && key !== 'identity')
+						.map(([key, value]) => [key, shown(key, value)]),
+					...identityRows(settings.identity)
 				]
 			: []
 	);
+
+	/** Labels of the identity's entries, in the order shown. */
+	const IDENTITY: [string, string][] = [
+		['subject', 'identity'],
+		['issuer', 'issuer'],
+		['aws_role', 'AWS role'],
+		['gcp_provider', 'GCP provider'],
+		['gcp_service_account', 'GCP service account'],
+		['azure_client', 'Azure client'],
+		['vault_role', 'Vault role']
+	];
+
+	function identityRows(identity: unknown): string[][] {
+		if (!identity || typeof identity !== 'object') return [];
+		const entries = identity as Record<string, unknown>;
+		return IDENTITY.filter(([key]) => typeof entries[key] === 'string').map(([key, label]) => [
+			label,
+			entries[key] as string
+		]);
+	}
 
 	function shown(key: string, value: unknown): string {
 		if (key === 'env' && value && typeof value === 'object' && !Array.isArray(value)) {

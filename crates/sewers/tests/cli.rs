@@ -1431,3 +1431,100 @@ fn archive_takes_a_dag_out_of_service() {
     let status = ok(dir.path(), &["status"]);
     assert!(!status.contains("etl__"), "{status}");
 }
+
+#[cfg(all(unix, feature = "process"))]
+#[test]
+fn tasks_get_tokens_the_published_keys_verify() {
+    use jsonwebtoken::{Algorithm, DecodingKey, Validation, jwk::JwkSet};
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    std::fs::write(
+        dir.path().join("etl.yaml"),
+        format!(
+            "name: etl\ntasks:\n  - id: load\n    run:\n      type: process\n      command: [sh, -c, 'cp \"$AWS_WEB_IDENTITY_TOKEN_FILE\" {0}/aws.jwt; echo \"$AWS_ROLE_ARN\" > {0}/role']\n",
+            out.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("prod.yaml"),
+        "identity:\n  issuer: http://127.0.0.1:9/sewers\n  aws: { role: \"arn:aws:iam::1:role/sewers-{dag}\" }\n",
+    )
+    .unwrap();
+    let with_env = |args: &[&str]| {
+        let out = sewers(dir.path())
+            .env("SEWERS_ENVIRONMENT", dir.path().join("prod.yaml"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    // The token's key and claims, checked against the published keys.
+    let verified = || -> (String, serde_json::Value) {
+        with_env(&["identity", "publish", "site"]);
+        let well_known = dir.path().join("site/.well-known");
+        let discovery: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(well_known.join("openid-configuration")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(discovery["issuer"], "http://127.0.0.1:9/sewers");
+        assert_eq!(
+            discovery["jwks_uri"],
+            "http://127.0.0.1:9/sewers/.well-known/jwks.json"
+        );
+        let keys: JwkSet =
+            serde_json::from_str(&std::fs::read_to_string(well_known.join("jwks.json")).unwrap())
+                .unwrap();
+        let token = std::fs::read_to_string(out.join("aws.jwt")).unwrap();
+        let kid = jsonwebtoken::decode_header(&token).unwrap().kid.unwrap();
+        let jwk = keys.find(&kid).expect("the signing key is published");
+        let mut validation = Validation::new(Algorithm::RS256);
+        validation.set_audience(&["sts.amazonaws.com"]);
+        validation.set_issuer(&["http://127.0.0.1:9/sewers"]);
+        let claims = jsonwebtoken::decode::<serde_json::Value>(
+            &token,
+            &DecodingKey::from_jwk(jwk).unwrap(),
+            &validation,
+        )
+        .unwrap()
+        .claims;
+        (kid, claims)
+    };
+
+    with_env(&["run", "etl.yaml"]);
+    assert_eq!(
+        std::fs::read_to_string(out.join("role")).unwrap().trim(),
+        "arn:aws:iam::1:role/sewers-etl"
+    );
+    let (first_kid, claims) = verified();
+    assert_eq!(claims["sub"], "dag:etl:task:load");
+
+    // Rotated: the next attempts sign with the new key, and both are
+    // published.
+    let rotated = with_env(&["identity", "rotate"]);
+    assert!(rotated.contains("signing with"), "{rotated}");
+    with_env(&["run", "etl.yaml"]);
+    let (kid, _) = verified();
+    assert_ne!(kid, first_kid);
+    assert!(rotated.contains(&kid), "{rotated}");
+    let keys: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.path().join("site/.well-known/jwks.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(keys["keys"].as_array().unwrap().len(), 2);
+
+    // Without an identity in the environment there is nothing to publish.
+    let out = sewers(dir.path())
+        .args(["identity", "publish", "site"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("identity"), "{err}");
+}

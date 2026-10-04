@@ -76,6 +76,7 @@ Workspace crates (see `docs/design/crate-split.md`):
 | `crates/sewers-store-redb` | `RedbStore`. |
 | `crates/sewers-store-postgres` | `PgStore` (sqlx; migrations in `migrations/`). |
 | `crates/sewers-logs` | `LogStore` backends: `LocalLogs` (attempt files) and `ObjectStoreLogs` (object_store; S3/GCS/Azure behind features). Runs `sewers_core::conformance::logs::run_all`. |
+| `crates/sewers-identity` | RSA signing keys and RS256 signatures for tasks' tokens (`generate_key`, `RsaSigner`); the scheduler and CLI use it. |
 | `crates/sewers-api` | REST API (axum + utoipa) over any `MetadataStore`; depends on core only. `openapi.json` is committed and checked by a test (regenerate with `cargo run -p sewers-api --example openapi > crates/sewers-api/openapi.json`). |
 | `crates/sewers-runner-process`, `crates/sewers-runner-wasm` | Runners; each owns its config schema and `prepare()`. |
 | `crates/sewers-runner-plugin` | The plugin protocol (`protocol`, no tokio), and (feature `host`) `PluginRunner`/`discover` and `remote` (the `Backend` trait and `RemoteRunner`, one poll loop per plugin). |
@@ -238,5 +239,17 @@ Tests:
   `an_asset_cant_claim_another_assets_location` (409) and
   `lists_assets_with_their_producers`; the SDKs' `context()` tests; the
   asset page in `e2e/actions.spec.ts`.
+- Workload identity (tokens per attempt; `sewers_core::identity`, the
+  README's "Tokens instead of credentials"): the section, files and
+  variables per target and the refresher in `identity.rs` tests (and
+  `Scratch` in `runner.rs`); signing in `crates/sewers-identity`; the
+  conformance suite's `keeps_identity_keys`; the scheduler's
+  `tests/identity.rs`; process and Wasm runners' tests; the plugin
+  host's (`tests/host.rs` version 1, `tests/remote.rs` refresh); Docker's
+  `a_container_gets_its_identity_and_fresh_tokens`; Kubernetes'
+  `a_pod_gets_its_identity_from_a_secret_its_job_owns` (fake) and its
+  real-cluster twin; the API's `tests/identity.rs` (discovery and JWKS);
+  the CLI's `tasks_get_tokens_the_published_keys_verify`; the UI's
+  `DispatchedWith`.
 - Real processes, Wasm and redb together: `crates/sewers/tests/end_to_end.rs`;
   the CLI binary: `crates/sewers/tests/cli.rs`.

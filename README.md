@@ -928,6 +928,75 @@ with `context()` (`from sewers import context`; `import { context } from
 "@sewers/sdk"`). See `docs/design/no-ghosts.md` for why, and what comes
 next.
 
+### Tokens instead of credentials
+
+A task that reads a bucket or a database shouldn't hold a long-lived key
+to it, nor see the scheduler's. With an `identity` section in the
+environment file, sewers gives each attempt **short-lived tokens of its
+own**, signed by sewers (OpenID Connect ID tokens, RS256), which the
+cloud providers and Vault accept through federation: the resource's owner
+decides, in their own IAM, what a DAG's tasks may do.
+
+```yaml
+# env/prod.yaml
+identity:
+  issuer: https://sewers.example.com   # where the keys are published
+  ttl: 15m                             # default; rewritten at half of it
+  aws:   { role: "arn:aws:iam::123456789012:role/sewers-{dag}" }
+  gcp:   { provider: projects/42/locations/global/workloadIdentityPools/sewers/providers/prod,
+           service_account: "{dag}@data.iam.gserviceaccount.com" }   # optional
+  azure: { tenant: 0a1b…, client: "{dag}-client-id" }
+  vault: { address: https://vault.internal, role: "sewers-{dag}" }
+```
+
+Each token's subject is `dag:<dag>:task:<task>`; its claims (`dag`,
+`task`, `run`, `attempt`, `try`, `partition`, `outputs`) come from the
+stored run and DAG, never from the task. `{dag}` and `{task}` are filled
+into roles and clients. Each target gets its own token, with its own
+audience, in a file in the attempt's `identity/` directory, and the
+variables its SDKs already read, so a task needs no code:
+
+| Target | What the task gets |
+| --- | --- |
+| any (your own services) | `SEWERS_IDENTITY_TOKEN_FILE` (audience: the issuer, or `audience:`) |
+| AWS | `AWS_WEB_IDENTITY_TOKEN_FILE`, `AWS_ROLE_ARN`, `AWS_ROLE_SESSION_NAME` (the attempt id) |
+| GCP | `GOOGLE_APPLICATION_CREDENTIALS`: an external-account file reading the token |
+| Azure | `AZURE_FEDERATED_TOKEN_FILE`, `AZURE_CLIENT_ID`, `AZURE_TENANT_ID` |
+| Vault | `VAULT_ADDR`, `SEWERS_VAULT_ROLE`, `SEWERS_VAULT_MOUNT`, `SEWERS_VAULT_JWT_FILE` (`vault write auth/$SEWERS_VAULT_MOUNT/login role=$SEWERS_VAULT_ROLE jwt=@$SEWERS_VAULT_JWT_FILE`) |
+
+A task's own `env` wins over these (another role for one task, say). The
+files are rewritten before they expire for as long as the attempt runs:
+by the scheduler for `process` and `wasm` tasks (in the scratch
+directory), copied into the container again by the Docker plugin, and in
+a Secret per attempt (owned by its Job) for Kubernetes, which the kubelet
+updates. Each attempt's identity (subject, issuer, roles, never a token)
+is recorded with what it was dispatched with, and shown on the run page.
+
+The keys are in the store: the first scheduler that needs one makes it,
+and every scheduler sharing the store signs with the newest. The issuer
+URL must serve the discovery document and the public keys: the API does
+(`serve --listen`, `sewers api`, under the issuer's path:
+`<issuer>/.well-known/openid-configuration` and `…/jwks.json`), or
+publish them as static files (a bucket, a CDN) where the scheduler needn't
+be reachable:
+
+```sh
+sewers --environment env/prod.yaml identity publish site/   # site/.well-known/…
+sewers --environment env/prod.yaml identity rotate          # sign with a new key
+```
+
+`rotate` keeps the previous key published (its tokens are still valid
+for a while) and drops older ones; publish again after rotating. Then
+trust the issuer once per target: an IAM OIDC identity provider for the
+issuer with audience `sts.amazonaws.com` and a role trust policy on
+`sub` (AWS); a workload identity pool provider (GCP, which also takes the
+keys uploaded, without a public issuer); a federated credential per
+subject (Azure, which matches subjects exactly); a JWT auth role bound to
+the audience `vault` and the subject (Vault). Plain process tasks on a
+shared host run as one Unix user and can read each other's token files:
+there the host is the boundary (see `docs/design/no-ghosts.md`);
+Docker, Kubernetes and Wasm keep each task's tokens its own.
+
 ### No orphaned task processes
 
 On timeout or cancellation sewers stops the task's whole process group,
@@ -965,6 +1034,7 @@ storage backend or runner (enforced by `scripts/check-layering.sh`).
 | `sewers-runner-process` | `type: process` |
 | `sewers-runner-wasm` | `type: wasm` (wasmtime) |
 | `sewers-api` | REST API (axum, OpenAPI via utoipa) over any `MetadataStore` |
+| `sewers-identity` | Signing keys and signatures for tasks' tokens (RS256) |
 | `sewers-logs` | Log stores: local attempt files, object stores (S3, GCS, Azure, `file://`) |
 | `sewers` | Re-exports, `default_runners()`, and the `sewers` CLI |
 | `sewers-runner-plugin` | The plugin protocol, and the runner that finds and runs plugins |
@@ -995,8 +1065,9 @@ to `run()` for each attempt. A store implementation should pass
 
 ## Not yet implemented
 
-- Asset locations and workload identity (a signed token per attempt
-  instead of credentials): proposed in docs/design/no-ghosts.md.
+- Secret references resolved at the target (a Kubernetes `secretKeyRef`,
+  Vault), for systems that can't federate: proposed in
+  docs/design/no-ghosts.md.
 - Killing task processes that both leave their process group and clear
   their environment (or change user), on a timeout or cancellation, or
   any on macOS; on scheduler death the service's control group or

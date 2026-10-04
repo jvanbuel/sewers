@@ -26,6 +26,8 @@ done
 for plugin in sewers-runner-k8s sewers-runner-docker; do
     forbid "$plugin" 'sewers-scheduler|sewers-api|tokio|clap' || status=1
 done
+# Signing is pure: keys in, tokens out.
+forbid sewers-identity 'tokio|sewers-scheduler|sewers-api|redb|sqlx|clap' || status=1
 # Notifications only need the store and an HTTP client.
 forbid sewers-notify 'sewers-scheduler|sewers-api|sewers-store-redb|sewers-store-postgres|redb|sqlx|wasmtime|clap' || status=1
 # The API only talks to the store through the MetadataStore trait.

@@ -18,6 +18,7 @@ serde.workspace = true
 serde_json.workspace = true
 sewers-api = { path = "../sewers-api", optional = true }
 sewers-core = { path = "../sewers-core" }
+sewers-identity = { path = "../sewers-identity" }
 sewers-logs = { path = "../sewers-logs" }
 sewers-notify = { path = "../sewers-notify", optional = true }
 sewers-runner-plugin = { path = "../sewers-runner-plugin" }
@@ -48,6 +49,8 @@ remote = ["dep:reqwest", "dep:sewers-notify"]
 ui = ["api", "sewers-api/ui"]
 
 [dev-dependencies]
+jsonwebtoken = { version = "11", default-features = false, features = ["aws_lc_rs"] }
+serde_json.workspace = true
 sqlx.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt", "macros"] }

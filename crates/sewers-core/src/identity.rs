@@ -597,8 +597,14 @@ pub mod testing {
     /// Credentials of an attempt of task `load` of DAG `orders`, from
     /// `issuer` with an AWS role, signed by a [`FakeSigner`].
     pub fn credentials(issuer: &str) -> Credentials {
+        living(issuer, DEFAULT_TTL_SECS)
+    }
+
+    /// [`credentials`] whose tokens live `ttl` seconds (and are refreshed
+    /// at half of it).
+    pub fn living(issuer: &str, ttl: u64) -> Credentials {
         let config: IdentityConfig = serde_yaml_ng::from_str(&format!(
-            "issuer: {issuer}\naws: {{ role: \"arn:aws:iam::1:role/{{dag}}\" }}\n"
+            "issuer: {issuer}\nttl: {ttl}\naws: {{ role: \"arn:aws:iam::1:role/{{dag}}\" }}\n"
         ))
         .expect("an identity");
         Credentials::new(

@@ -22,8 +22,9 @@
 //! another. Before it starts, the plugin copies in `/sewers`: the task's
 //! `$SEWERS_CONTEXT` (`/sewers/context/context.json`) and its scratch
 //! directory (`/sewers/scratch`, its `TMPDIR`, writable by any user, as
-//! `/tmp` is). Copied, not mounted, so a remote daemon (`DOCKER_HOST`)
-//! works too. The scheduler polls all running attempts with one `docker
+//! `/tmp` is), and its identity's token files (`/sewers/identity`, copied
+//! in again at each `refresh` while it runs). Copied, not mounted, so a
+//! remote daemon (`DOCKER_HOST`) works too. The scheduler polls all running attempts with one `docker
 //! inspect`; logs are read from a timestamp cursor, stdout and stderr merged
 //! in order. Finished containers are kept for `SEWERS_DOCKER_KEEP_SECS`
 //! (default 3600) for `docker logs`, then removed when another attempt is
@@ -45,7 +46,7 @@ use sewers_core::FailureKind;
 use sewers_runner_docker::{Config, config_schema};
 use sewers_runner_plugin::protocol::{
     Attempt, AttemptStatus, Describe, LogChunk, LogsRequest, LogsResponse, PrepareRequest,
-    PrepareResponse, StatusRequest, StatusResponse, SubmitResult, answer, request,
+    PrepareResponse, RefreshRequest, StatusRequest, StatusResponse, SubmitResult, answer, request,
 };
 
 const MANAGED: &str = "sewers.dev/managed-by=sewers";
@@ -56,6 +57,7 @@ fn main() {
     match call.as_str() {
         "describe" => answer(&Describe {
             protocol: 2,
+            identity: true,
             schema: Some(config_schema()),
             reattach: true,
             poll_ms: std::env::var("SEWERS_DOCKER_POLL_MS")
@@ -69,6 +71,11 @@ fn main() {
             Err(e) => fail(e),
         },
         "logs" => answer(&logs(request())),
+        "refresh" => {
+            if let Err(e) = refresh(request()) {
+                fail(e);
+            }
+        }
         "cancel" => {
             let attempt: Attempt = request();
             if let Err(e) = remove(&attempt.context.attempt_id) {
@@ -77,7 +84,7 @@ fn main() {
         }
         _ => {
             eprintln!(
-                "usage: sewers-runner-docker describe|prepare|submit|status|logs|cancel (a sewers plugin)"
+                "usage: sewers-runner-docker describe|prepare|submit|status|logs|refresh|cancel (a sewers plugin)"
             );
             std::process::exit(2);
         }
@@ -159,8 +166,14 @@ fn create_args(c: &Config, a: &Attempt) -> Vec<String> {
     ] {
         args.extend(["--label".into(), label]);
     }
-    // The task's own variables, then sewers' (which it can rely on).
-    let mut env = c.env.clone();
+    // The identity's variables, then the task's own (another role, say),
+    // then sewers' (which it can rely on).
+    let mut env = ctx
+        .identity
+        .as_ref()
+        .map(|i| i.env.clone())
+        .unwrap_or_default();
+    env.extend(c.env.clone());
     env.extend(ctx.env.clone());
     env.insert("TMPDIR".into(), SCRATCH.into());
     if !ctx.sewers_context.is_null() {
@@ -310,6 +323,10 @@ fn copy_in(attempt: &Attempt) -> Result<(), String> {
             std::fs::write(dir.join("context.json"), context.to_string())
                 .map_err(|e| io("the context file", e))?;
         }
+        if let Some(identity) = &ctx.identity {
+            write_identity(&root.join("identity"), &identity.files)
+                .map_err(|e| io("the identity files", e))?;
+        }
         let source = format!("{}/.", root.display());
         let target = format!("{}:/sewers", ctx.attempt_id);
         let out = docker(&["cp", &source, &target])?;
@@ -325,6 +342,70 @@ fn copy_in(attempt: &Attempt) -> Result<(), String> {
     })();
     let _ = std::fs::remove_dir_all(&root);
     result
+}
+
+/// The identity's files in `dir`, readable by whichever user the task
+/// runs as (the container is what keeps them the task's own).
+fn write_identity(dir: &Path, files: &BTreeMap<String, String>) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))?;
+    }
+    for (name, content) in files {
+        let path = dir.join(name);
+        std::fs::write(&path, content)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
+        }
+    }
+    Ok(())
+}
+
+/// Copies running attempts' fresh identity files into their containers.
+/// A container that is gone or has stopped is skipped.
+fn refresh(req: RefreshRequest) -> Result<(), String> {
+    let mut errors = Vec::new();
+    for attempt in &req.attempts {
+        let ctx = &attempt.context;
+        let Some(identity) = &ctx.identity else {
+            continue;
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "sewers-docker-identity-{}-{}",
+            ctx.attempt_id,
+            std::process::id()
+        ));
+        let copied = write_identity(&dir, &identity.files)
+            .map_err(|e| format!("cannot prepare the identity files: {e}"))
+            .and_then(|()| {
+                let source = format!("{}/.", dir.display());
+                let target = format!("{}:/sewers/identity", ctx.attempt_id);
+                docker(&["cp", &source, &target])
+            });
+        let _ = std::fs::remove_dir_all(&dir);
+        match copied {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => {
+                let err = String::from_utf8_lossy(&out.stderr);
+                if !err.contains("No such container") {
+                    errors.push(format!("{}: {}", ctx.attempt_id, err.trim()));
+                }
+            }
+            Err(e) => errors.push(format!("{}: {e}", ctx.attempt_id)),
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "cannot refresh identity files: {}",
+            errors.join("; ")
+        ))
+    }
 }
 
 /// Removes this plugin's containers that finished more than the keep time

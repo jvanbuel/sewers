@@ -38,6 +38,11 @@ pub trait Backend: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<BTreeMap<String, LogChunk>, String>>;
     /// Stops the attempt (and is fine if it is gone already).
     fn cancel<'a>(&'a self, attempt: &'a Attempt) -> BoxFuture<'a, Result<(), String>>;
+    /// Hands running attempts their fresh identity files (see
+    /// [`RemoteRunner::delivering_identity`]).
+    fn refresh<'a>(&'a self, _attempts: &'a [Attempt]) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
 }
 
 /// How long a call to the backend (`submit`, `status`, `logs`, `cancel`)
@@ -59,6 +64,8 @@ struct Watched {
     /// registrations it asked about, not to a later watcher of the same
     /// attempt (a reattach), whose log starts from the beginning.
     generation: u64,
+    /// When its identity files are next refreshed, and how.
+    refresh: Option<(tokio::time::Instant, sewers_core::Credentials)>,
 }
 
 static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -72,6 +79,7 @@ pub struct RemoteRunner<B> {
     call_timeout: Duration,
     watched: Registry,
     polling: AtomicBool,
+    identity: bool,
 }
 
 impl<B: Backend> RemoteRunner<B> {
@@ -82,7 +90,16 @@ impl<B: Backend> RemoteRunner<B> {
             call_timeout: CALL_TIMEOUT,
             watched: Arc::default(),
             polling: AtomicBool::new(false),
+            identity: false,
         }
+    }
+
+    /// Whether the backend hands attempts their identity: then attempts
+    /// carry it, and running ones get fresh files ([`Backend::refresh`])
+    /// at half their tokens' life.
+    pub fn delivering_identity(mut self, yes: bool) -> Self {
+        self.identity = yes;
+        self
     }
 
     /// How long a call to the backend may take before it is given up on.
@@ -104,14 +121,25 @@ impl<B: Backend> RemoteRunner<B> {
             Ok(f) => f,
             Err(e) => return TaskOutcome::failed(format!("cannot open log file: {e}")),
         };
-        let attempt = Attempt::new(config, ctx);
+        let mut attempt = Attempt::new(config, ctx);
+        let mut refresh = None;
+        if self.identity {
+            attempt = match attempt.with_identity(ctx) {
+                Ok(a) => a,
+                Err(e) => return TaskOutcome::failed(format!("cannot issue its tokens: {e}")),
+            };
+            refresh = ctx
+                .identity
+                .clone()
+                .map(|creds| (tokio::time::Instant::now() + creds.refresh_every(), creds));
+        }
         let deadline = ctx.timeout.map(|limit| {
             let spent = (chrono::Utc::now() - ctx.started_at)
                 .to_std()
                 .unwrap_or(Duration::ZERO);
             tokio::time::Instant::now() + limit.saturating_sub(spent)
         });
-        let followed = self.follow(&attempt, &mut log);
+        let followed = self.follow(&attempt, refresh, &mut log);
         let outcome = match deadline {
             Some(at) => match tokio::time::timeout_at(at, followed).await {
                 Ok(outcome) => outcome,
@@ -130,7 +158,12 @@ impl<B: Backend> RemoteRunner<B> {
         outcome
     }
 
-    async fn follow(&self, attempt: &Attempt, log: &mut File) -> TaskOutcome {
+    async fn follow(
+        &self,
+        attempt: &Attempt,
+        refresh: Option<(tokio::time::Instant, sewers_core::Credentials)>,
+        log: &mut File,
+    ) -> TaskOutcome {
         let id = attempt.context.attempt_id.clone();
         match tokio::time::timeout(self.call_timeout, self.backend.submit(attempt)).await {
             Ok(Ok(SubmitResult::Submitted { existed: false })) => {}
@@ -150,7 +183,7 @@ impl<B: Backend> RemoteRunner<B> {
         }
 
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let _watching = Watching::start(&self.watched, attempt.clone(), tx);
+        let _watching = Watching::start(&self.watched, attempt.clone(), refresh, tx);
         self.ensure_polling();
         let mut last_trouble = None;
         while let Some(event) = rx.recv().await {
@@ -220,7 +253,12 @@ struct Watching {
 }
 
 impl Watching {
-    fn start(watched: &Registry, attempt: Attempt, events: mpsc::UnboundedSender<Event>) -> Self {
+    fn start(
+        watched: &Registry,
+        attempt: Attempt,
+        refresh: Option<(tokio::time::Instant, sewers_core::Credentials)>,
+        events: mpsc::UnboundedSender<Event>,
+    ) -> Self {
         let id = attempt.context.attempt_id.clone();
         watched.lock().unwrap().insert(
             id.clone(),
@@ -229,6 +267,7 @@ impl Watching {
                 cursor: None,
                 events,
                 generation: GENERATION.fetch_add(1, Ordering::Relaxed),
+                refresh,
             },
         );
         Self {
@@ -311,38 +350,85 @@ async fn poll<B: Backend>(
                 .await
                 .unwrap_or_else(|_| Err(format!("reading logs took too long (over {limit:?})")))
         };
-        let mut w = watched.lock().unwrap();
-        for (id, entry) in w.iter_mut() {
-            if asked.get(id) != Some(&entry.generation) {
-                continue;
-            }
-            let mut more = false;
-            match &logs {
-                Ok(logs) => {
-                    if let Some(chunk) = logs.get(id) {
-                        more = chunk.more;
-                        if !chunk.text.is_empty() {
-                            let _ = entry.events.send(Event::Log(chunk.text.clone()));
-                        }
-                        if chunk.cursor.is_some() {
-                            entry.cursor = chunk.cursor.clone();
+        {
+            let mut w = watched.lock().unwrap();
+            for (id, entry) in w.iter_mut() {
+                if asked.get(id) != Some(&entry.generation) {
+                    continue;
+                }
+                let mut more = false;
+                match &logs {
+                    Ok(logs) => {
+                        if let Some(chunk) = logs.get(id) {
+                            more = chunk.more;
+                            if !chunk.text.is_empty() {
+                                let _ = entry.events.send(Event::Log(chunk.text.clone()));
+                            }
+                            if chunk.cursor.is_some() {
+                                entry.cursor = chunk.cursor.clone();
+                            }
                         }
                     }
+                    Err(e) => {
+                        let _ = entry
+                            .events
+                            .send(Event::Trouble(format!("cannot read logs: {e}")));
+                    }
                 }
-                Err(e) => {
-                    let _ = entry
-                        .events
-                        .send(Event::Trouble(format!("cannot read logs: {e}")));
+                let status = statuses.get(id).cloned().unwrap_or(AttemptStatus::Missing);
+                // A finished attempt's log is read to its end before its end
+                // is told.
+                if more && status.is_finished() {
+                    continue;
                 }
+                let _ = entry.events.send(Event::Status(status));
             }
-            let status = statuses.get(id).cloned().unwrap_or(AttemptStatus::Missing);
-            // A finished attempt's log is read to its end before its end
-            // is told.
-            if more && status.is_finished() {
-                continue;
-            }
-            let _ = entry.events.send(Event::Status(status));
         }
+        refresh_due(&*backend, &watched, limit).await;
+    }
+}
+
+/// Hands attempts whose identity files are due fresh ones, in one call.
+async fn refresh_due<B: Backend>(backend: &B, watched: &Registry, limit: Duration) {
+    let now = tokio::time::Instant::now();
+    let due: Vec<Attempt> = {
+        let mut w = watched.lock().unwrap();
+        w.values_mut()
+            .filter_map(|entry| {
+                let (next, creds) = entry.refresh.as_mut()?;
+                if *next > now {
+                    return None;
+                }
+                *next = now + creds.refresh_every();
+                let mut fresh = entry.attempt.clone();
+                match crate::protocol::AttemptIdentity::of(creds) {
+                    Ok(identity) => {
+                        fresh.context.identity = Some(identity);
+                        Some(fresh)
+                    }
+                    Err(e) => {
+                        let _ = entry
+                            .events
+                            .send(Event::Trouble(format!("cannot refresh its tokens: {e}")));
+                        None
+                    }
+                }
+            })
+            .collect()
+    };
+    if due.is_empty() {
+        return;
+    }
+    let result = tokio::time::timeout(limit, backend.refresh(&due))
+        .await
+        .unwrap_or_else(|_| Err(format!("refreshing tokens took too long (over {limit:?})")));
+    if let Err(e) = result {
+        let ids: std::collections::HashSet<_> =
+            due.iter().map(|a| a.context.attempt_id.clone()).collect();
+        broadcast(watched, |id| {
+            ids.contains(id)
+                .then(|| Event::Trouble(format!("cannot refresh its tokens: {e}")))
+        });
     }
 }
 

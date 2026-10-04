@@ -17,13 +17,22 @@ struct Fake {
 
 impl Fake {
     fn new() -> Self {
+        Self::with_env("")
+    }
+
+    /// A plugin that delivers identities.
+    fn delivering_identity() -> Self {
+        Self::with_env("export FAKE_IDENTITY=1\n")
+    }
+
+    fn with_env(env: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake-v2.py");
         let wrapper = dir.path().join("sewers-runner-remote");
         std::fs::write(
             &wrapper,
             format!(
-                "#!/bin/sh\nexport FAKE_STATE='{}'\nexec '{}' \"$@\"\n",
+                "#!/bin/sh\n{env}export FAKE_STATE='{}'\nexec '{}' \"$@\"\n",
                 dir.path().join("state").display(),
                 fake.display()
             ),
@@ -247,4 +256,87 @@ async fn a_timeout_cancels_the_attempt() {
             .any(|(c, ids)| c == "cancel" && ids == &[ctx.attempt_id()])
     );
     assert!(!f.state(&format!("{}.json", ctx.attempt_id())).exists());
+}
+
+/// Credentials whose tokens live 2 s, so they are refreshed every second.
+fn short_lived() -> sewers_core::Credentials {
+    use sewers_core::identity::{AttemptClaims, IdentityConfig, testing::FakeSigner};
+    let config: IdentityConfig = serde_json::from_value(serde_json::json!({
+        "issuer": "https://sewers.example.com",
+        "ttl": 2,
+    }))
+    .unwrap();
+    sewers_core::Credentials::new(
+        std::sync::Arc::new(config),
+        std::sync::Arc::new(FakeSigner(0.into())),
+        AttemptClaims {
+            dag: "etl".into(),
+            task: "t".into(),
+            run: "etl__2026-09-26".into(),
+            attempt: "sewers-0000000000000000".into(),
+            try_number: 1,
+            partition: None,
+            outputs: Vec::new(),
+        },
+    )
+}
+
+impl Fake {
+    /// The identity files the plugin got for `ctx`'s attempt, in order.
+    fn identities(&self, ctx: &TaskContext) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(self.state(&format!("{}.json.identity.jsonl", ctx.attempt_id())))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn a_plugin_delivering_identities_gets_fresh_tokens_while_the_attempt_runs() {
+    let f = Fake::delivering_identity();
+    let mut ctx = f.ctx("t", None);
+    ctx.identity = Some(short_lived());
+    assert_eq!(
+        f.plugin.run(&mode("long"), &ctx).await,
+        TaskOutcome::Success
+    );
+    let identities = f.identities(&ctx);
+    assert!(
+        identities.len() >= 2,
+        "submitted, then refreshed: {identities:?}"
+    );
+    assert_eq!(
+        identities[0]["env"]["SEWERS_IDENTITY_TOKEN_FILE"],
+        "/sewers/identity/token.jwt"
+    );
+    let token = |i: usize| {
+        identities[i]["files"]["token.jwt"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_ne!(token(0), token(1), "a refresh brings a new token");
+    let claims = sewers_core::identity::testing::claims_of(&token(1));
+    assert_eq!(claims["sub"], "dag:etl:task:t");
+    // Refreshes are batched like the other calls, and stop with the attempt.
+    let refreshes = f
+        .calls()
+        .iter()
+        .filter(|(call, _)| call == "refresh")
+        .count();
+    assert!((1..=3).contains(&refreshes), "{refreshes} refreshes");
+}
+
+#[tokio::test]
+async fn a_plugin_that_doesnt_deliver_identities_gets_none() {
+    let f = Fake::new();
+    let mut ctx = f.ctx("t", None);
+    ctx.identity = Some(short_lived());
+    assert_eq!(
+        f.plugin.run(&mode("long"), &ctx).await,
+        TaskOutcome::Success
+    );
+    assert!(f.identities(&ctx).is_empty());
+    assert!(!f.calls().iter().any(|(call, _)| call == "refresh"));
 }

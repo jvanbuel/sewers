@@ -27,6 +27,7 @@
 //! | `status` | [`StatusRequest`] | [`StatusResponse`] |
 //! | `logs` | [`LogsRequest`] | [`LogsResponse`] |
 //! | `cancel` | [`Attempt`] | nothing (exit 0 when stopped) |
+//! | `refresh` | [`RefreshRequest`] | nothing (exit 0 when delivered) |
 //!
 //! `prepare` validates and normalises a task's `run:` settings when its DAG
 //! is loaded. `cancel` stops an attempt a user cancelled or that timed out.
@@ -47,6 +48,9 @@ use std::path::PathBuf;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sewers_core::{FailureKind, RunConfig, TaskContext, TaskOutcome};
+
+/// Where a task finds its identity's files.
+pub const IDENTITY_DIR: &str = "/sewers/identity";
 
 /// The newest protocol version this crate speaks.
 pub const PROTOCOL: u32 = 2;
@@ -71,6 +75,10 @@ pub struct Describe {
     /// the SDKs accept any settings and only `prepare` checks them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<serde_json::Value>,
+    /// Whether it hands attempts their identity (and, version 2, takes
+    /// `refresh` calls). Without it, attempts get none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub identity: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -118,6 +126,36 @@ pub struct AttemptContext {
     /// `TMPDIR`. Null from a host that predates it.
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub sewers_context: serde_json::Value,
+    /// The attempt's identity, for plugins that deliver one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<AttemptIdentity>,
+}
+
+/// An attempt's tokens, and the variables pointing at them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttemptIdentity {
+    /// Files to write into [`IDENTITY_DIR`], by name.
+    pub files: BTreeMap<String, String>,
+    /// Variables for the task; its own win over them.
+    pub env: BTreeMap<String, String>,
+}
+
+impl AttemptIdentity {
+    /// `credentials`' files, with fresh tokens, and variables.
+    pub fn of(credentials: &sewers_core::Credentials) -> Result<Self, String> {
+        Ok(Self {
+            files: credentials.files(IDENTITY_DIR, Utc::now())?,
+            env: credentials.env(IDENTITY_DIR).into_iter().collect(),
+        })
+    }
+}
+
+/// Fresh identity files for running attempts (version 2): rewrite each
+/// attempt's [`IDENTITY_DIR`] with its [`AttemptContext::identity`]. An
+/// attempt that has finished or is gone is skipped.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RefreshRequest {
+    pub attempts: Vec<Attempt>,
 }
 
 impl Attempt {
@@ -134,8 +172,17 @@ impl Attempt {
                 timeout_secs: ctx.timeout.map(|t| t.as_secs()),
                 env: ctx.env().into_iter().collect(),
                 sewers_context: ctx.context(),
+                identity: None,
             },
         }
+    }
+
+    /// With the attempt's identity (fresh tokens), if it has one.
+    pub fn with_identity(mut self, ctx: &TaskContext) -> Result<Self, String> {
+        if let Some(identity) = &ctx.identity {
+            self.context.identity = Some(AttemptIdentity::of(identity)?);
+        }
+        Ok(self)
     }
 }
 
@@ -306,6 +353,53 @@ mod tests {
     }
 
     #[test]
+    fn an_attempt_carries_its_identity_when_asked() {
+        let mut ctx = TaskContext {
+            run_id: "r".into(),
+            task_id: "t".into(),
+            try_number: 1,
+            started_at: chrono::Utc::now(),
+            logical_time: chrono::Utc::now(),
+            timeout: None,
+            log_path: "/nonexistent".into(),
+            partition: None,
+            params: Default::default(),
+            assets: Default::default(),
+            identity: None,
+        };
+        // None to give.
+        let a = Attempt::new(&RunConfig::new(), &ctx)
+            .with_identity(&ctx)
+            .unwrap();
+        assert_eq!(a.context.identity, None);
+        assert!(!serde_json::to_string(&a).unwrap().contains("identity"));
+
+        ctx.identity = Some(sewers_core::identity::testing::credentials(
+            "https://sewers.example.com",
+        ));
+        // Only when asked: a plugin that doesn't deliver one gets none.
+        assert_eq!(Attempt::new(&RunConfig::new(), &ctx).context.identity, None);
+        let a = Attempt::new(&RunConfig::new(), &ctx)
+            .with_identity(&ctx)
+            .unwrap();
+        let identity = a.context.identity.unwrap();
+        assert_eq!(
+            identity.files.keys().collect::<Vec<_>>(),
+            ["aws.jwt", "token.jwt"]
+        );
+        assert_eq!(
+            identity.env["AWS_WEB_IDENTITY_TOKEN_FILE"],
+            "/sewers/identity/aws.jwt"
+        );
+        assert_eq!(
+            identity.env["SEWERS_IDENTITY_TOKEN_FILE"],
+            "/sewers/identity/token.jwt"
+        );
+        let claims = sewers_core::identity::testing::claims_of(&identity.files["aws.jwt"]);
+        assert_eq!(claims["aud"], "sts.amazonaws.com");
+    }
+
+    #[test]
     fn results_read_as_the_protocol_writes_them() {
         let ok: RunResult = serde_json::from_str(r#"{"outcome":"success"}"#).unwrap();
         assert_eq!(TaskOutcome::from(ok), TaskOutcome::Success);
@@ -335,5 +429,6 @@ mod tests {
         let d: Describe = serde_json::from_str(r#"{"protocol":1}"#).unwrap();
         assert!(!d.reattach);
         assert_eq!(d.schema, None);
+        assert!(!d.identity);
     }
 }

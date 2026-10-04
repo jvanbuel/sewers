@@ -247,6 +247,37 @@ async fn a_container_gets_its_scratch_directory_and_context() {
 }
 
 #[tokio::test]
+async fn a_container_gets_its_identity_and_fresh_tokens() {
+    use sewers_core::identity::testing::{claims_of, living};
+    let Some(d) = Docker::new("identity", None) else {
+        return;
+    };
+    let mut ctx = d.ctx("t", Some(Duration::from_secs(120)));
+    // Tokens living 2 s are rewritten every second.
+    ctx.identity = Some(living("https://sewers.example.com", 2));
+    let mut config = d.config(
+        "echo \"$AWS_ROLE_ARN\"; echo \"$AWS_WEB_IDENTITY_TOKEN_FILE\"; \
+         cat /sewers/identity/token.jwt; echo; sleep 3; cat /sewers/identity/token.jwt; echo",
+    );
+    // Not root: it can still read them. And its own variables win.
+    config.insert("user".into(), "1234".into());
+    config.insert(
+        "env".into(),
+        serde_json::json!({ "AWS_ROLE_ARN": "arn:aws:iam::1:role/mine" }),
+    );
+    let out = d.plugin.run(&config, &ctx).await;
+    assert_eq!(out, TaskOutcome::Success, "{}", d.log(&ctx));
+    let log = d.log(&ctx);
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines[0], "arn:aws:iam::1:role/mine", "{log}");
+    assert_eq!(lines[1], "/sewers/identity/aws.jwt", "{log}");
+    let (first, later) = (claims_of(lines[2]), claims_of(lines[3]));
+    assert_eq!(first["sub"], "dag:orders:task:load");
+    assert_ne!(first["jti"], later["jti"], "refreshed while it ran: {log}");
+    assert!(d.calls().contains("cp"), "{}", d.calls());
+}
+
+#[tokio::test]
 async fn a_container_created_but_never_started_is_filled_in_and_started() {
     let Some(d) = Docker::new("created", None) else {
         return;

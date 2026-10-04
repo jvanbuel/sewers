@@ -15,13 +15,16 @@ is decided by its image, `fake/<behaviour>`:
   chatty    writes 300 lines at once, exits 0 at 0.3 s
 
 `get` calls fail in the context `down` (its API server doesn't answer);
-`logs` honours `--limit-bytes`.
+`logs` honours `--limit-bytes`. Secrets (`apply`, `patch --type merge`,
+`get secret`, `delete secret`) are kept in secrets/<name>.json.
 """
 import datetime, fcntl, json, os, sys, time
 
 state = os.environ["FAKE_KUBE_DIR"]
 jobs = os.path.join(state, "jobs")
 os.makedirs(jobs, exist_ok=True)
+secrets = os.path.join(state, "secrets")
+os.makedirs(secrets, exist_ok=True)
 args = sys.argv[1:]
 # Every call is bounded, so a hung API server can't wedge the plugin.
 if not any(a.startswith("--request-timeout=") for a in args):
@@ -123,6 +126,14 @@ def not_found(name):
     sys.exit(1)
 
 
+def merge(into, patch):
+    for k, v in patch.items():
+        if isinstance(v, dict) and isinstance(into.get(k), dict):
+            merge(into[k], v)
+        else:
+            into[k] = v
+
+
 cmd = args[0]
 if cmd == "get" and ctx == "down":
     sys.stderr.write("Unable to connect to the server: dial tcp: i/o timeout\n")
@@ -136,7 +147,38 @@ if cmd == "create":
     json.dump({"manifest": manifest, "created": time.time(), "namespace": ns, "context": ctx},
               open(os.path.join(jobs, name + ".json"), "w"))
     bump("created")
-    print("job.batch/" + name)
+    if "json" in args:
+        manifest["metadata"]["uid"] = "uid-" + name
+        print(json.dumps(manifest))
+    else:
+        print("job.batch/" + name)
+elif cmd == "apply":
+    manifest = json.load(sys.stdin)
+    assert manifest["kind"] == "Secret", manifest["kind"]
+    name = manifest["metadata"]["name"]
+    path = os.path.join(secrets, name + ".json")
+    if os.path.exists(path):
+        old = json.load(open(path))
+        merge(old, manifest)
+        manifest = old
+    json.dump(manifest, open(path, "w"))
+    bump("applied")
+    print("secret/" + name + " configured")
+elif cmd == "patch" and args[1] == "secret":
+    name = args[2]
+    path = os.path.join(secrets, name + ".json")
+    if not os.path.exists(path):
+        sys.stderr.write('Error from server (NotFound): secrets "%s" not found\n' % name)
+        sys.exit(1)
+    secret = json.load(open(path))
+    merge(secret, json.loads(args[args.index("-p") + 1]))
+    json.dump(secret, open(path, "w"))
+    bump("patched")
+    print("secret/" + name + " patched")
+elif cmd == "delete" and args[1] == "secret":
+    path = os.path.join(secrets, args[2] + ".json")
+    if os.path.exists(path):
+        os.remove(path)
 elif cmd == "get" and args[1] == "jobs":
     bump("list-jobs")
     items = []

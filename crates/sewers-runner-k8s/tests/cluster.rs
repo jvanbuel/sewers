@@ -127,6 +127,49 @@ async fn a_pod_gets_its_scratch_directory_and_context_on_a_real_cluster() {
 }
 
 #[tokio::test]
+async fn a_pod_gets_its_identity_on_a_real_cluster() {
+    let Some((dir, plugin)) = cluster() else {
+        return;
+    };
+    let mut ctx = ctx(dir.path(), "identity", Some(Duration::from_secs(300)));
+    ctx.identity = Some(sewers_core::identity::testing::credentials(
+        "https://sewers.example.com",
+    ));
+    let c = config(
+        &plugin,
+        dir.path(),
+        "echo \"$AWS_WEB_IDENTITY_TOKEN_FILE\"; cat \"$AWS_WEB_IDENTITY_TOKEN_FILE\"; echo",
+    );
+    assert_eq!(plugin.run(&c, &ctx).await, TaskOutcome::Success);
+    let log = std::fs::read_to_string(&ctx.log_path).unwrap();
+    let mut lines = log.lines();
+    assert_eq!(lines.next(), Some("/sewers/identity/aws.jwt"), "{log}");
+    let claims = sewers_core::identity::testing::claims_of(lines.next().unwrap());
+    assert_eq!(claims["aud"], "sts.amazonaws.com");
+    // The Secret belongs to the Job.
+    let out = Command::new("kubectl")
+        .args([
+            "get",
+            "secret",
+            &format!("{}-identity", ctx.attempt_id()),
+            "-o",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let secret: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        secret["metadata"]["ownerReferences"][0]["name"],
+        ctx.attempt_id()
+    );
+}
+
+#[tokio::test]
 async fn reattaches_to_and_cancels_jobs_on_a_real_cluster() {
     let Some((dir, plugin)) = cluster() else {
         return;

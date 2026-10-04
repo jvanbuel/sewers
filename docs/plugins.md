@@ -203,6 +203,49 @@ asks again from its cursor before it reports the attempt finished.
 
 As in version 1.
 
+### `refresh`
+
+Only for plugins that deliver identities (below): fresh token files for
+running attempts, at half the tokens' life, batched like `status`:
+
+```json
+{"attempts": [{"config": {…}, "context": {…, "identity": {"files": {…}, "env": {…}}}}, …]}
+```
+
+Rewrite each attempt's `/sewers/identity` with `context.identity.files`,
+and exit 0. Skip an attempt that has finished or is gone (don't make
+anything again for it). A failing call is noted in the attempts' logs and
+tried again at the next refresh, while the old files are still valid.
+
+## Identities
+
+If the environment file has an `identity` section, each attempt has a
+short-lived token per target (see the README's "Tokens instead of
+credentials"). A plugin that hands them to its tasks says so in
+`describe` with `"identity": true`; to one that doesn't, sewers sends no
+identity, and its tasks get none. It then gets, in `run` (version 1) or
+`submit` (version 2):
+
+```json
+"identity": {
+  "files": {"token.jwt": "eyJ…", "aws.jwt": "eyJ…"},
+  "env": {"SEWERS_IDENTITY_TOKEN_FILE": "/sewers/identity/token.jwt",
+          "AWS_WEB_IDENTITY_TOKEN_FILE": "/sewers/identity/aws.jwt",
+          "AWS_ROLE_ARN": "arn:aws:iam::123456789012:role/sewers-etl",
+          "AWS_ROLE_SESSION_NAME": "sewers-9f86d081884c7d65"}
+}
+```
+
+Put the `files` in `/sewers/identity` where the task sees them, readable
+only by that task (its container is enough), before it starts, and give
+it the `env` variables, with the task's own `env` winning over them.
+Version 2 then gets [`refresh`](#refresh) calls; version 1 has no way to
+refresh, so its attempts keep their first tokens, valid for the `ttl`.
+The Docker plugin copies the files into the container; the Kubernetes
+plugin puts them in a Secret per attempt (`<attempt_id>-identity`), owned
+by the Job, mounted at `/sewers/identity`, which `refresh` patches (so
+its account needs to create, patch and delete Secrets).
+
 ## Work that outlives the scheduler: `reattach`
 
 If `run` starts work somewhere else (a Kubernetes Job, a batch service,

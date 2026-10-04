@@ -28,7 +28,12 @@
 //! The pod gets a scratch directory (`/sewers/scratch`, an `emptyDir`,
 //! its `TMPDIR`) and its `$SEWERS_CONTEXT` (`/sewers/context/context.json`,
 //! projected by the downward API from the pod's `sewers.dev/context`
-//! annotation).
+//! annotation). With an identity, its token files are in a Secret
+//! (`<attempt>-identity`, owned by the Job, so it goes when the Job does)
+//! mounted at `/sewers/identity`; `refresh` updates the Secret, and the
+//! kubelet the files (within a minute or so; tokens are refreshed at half
+//! their life). The plugin's own account then needs to create and patch
+//! Secrets, besides Jobs.
 //!
 //! The Job is named after the attempt (`sewers-<16 hex>`), so submitting
 //! the same attempt again, from a scheduler that took the run over, finds
@@ -52,7 +57,7 @@ use sewers_core::FailureKind;
 use sewers_runner_k8s::{Config, config_schema};
 use sewers_runner_plugin::protocol::{
     Attempt, AttemptStatus, Describe, LogChunk, LogsRequest, LogsResponse, PrepareRequest,
-    PrepareResponse, StatusRequest, StatusResponse, SubmitResult, answer, request,
+    PrepareResponse, RefreshRequest, StatusRequest, StatusResponse, SubmitResult, answer, request,
 };
 
 const DEFAULT_TTL_SECS: u64 = 3600;
@@ -78,6 +83,7 @@ fn main() {
     match call.as_str() {
         "describe" => answer(&Describe {
             protocol: 2,
+            identity: true,
             schema: Some(config_schema()),
             reattach: true,
             poll_ms: std::env::var("SEWERS_K8S_POLL_MS")
@@ -100,9 +106,14 @@ fn main() {
                 fail(e);
             }
         }
+        "refresh" => {
+            if let Err(e) = refresh(request()) {
+                fail(e);
+            }
+        }
         _ => {
             eprintln!(
-                "usage: sewers-runner-k8s describe|prepare|submit|status|logs|cancel (a sewers plugin)"
+                "usage: sewers-runner-k8s describe|prepare|submit|status|logs|refresh|cancel (a sewers plugin)"
             );
             std::process::exit(2);
         }
@@ -159,6 +170,12 @@ fn prepare(req: PrepareRequest) -> PrepareResponse {
 const SCRATCH: &str = "/sewers/scratch";
 const CONTEXT_DIR: &str = "/sewers/context";
 const CONTEXT_ANNOTATION: &str = "sewers.dev/context";
+const IDENTITY_DIR: &str = sewers_runner_plugin::protocol::IDENTITY_DIR;
+
+/// The Secret holding an attempt's identity files.
+fn identity_secret(attempt_id: &str) -> String {
+    format!("{attempt_id}-identity")
+}
 
 /// The Job for one attempt.
 fn manifest(c: &Config, attempt: &Attempt) -> Value {
@@ -173,8 +190,14 @@ fn manifest(c: &Config, attempt: &Attempt) -> Value {
         "sewers.dev/task-id": ctx.task_id,
         "sewers.dev/try-number": ctx.try_number.to_string(),
     });
-    // The task's own variables, then sewers' (which it can rely on).
-    let mut env = c.env.clone();
+    // The identity's variables, then the task's own (another role, say),
+    // then sewers' (which it can rely on).
+    let mut env = ctx
+        .identity
+        .as_ref()
+        .map(|i| i.env.clone())
+        .unwrap_or_default();
+    env.extend(c.env.clone());
     env.extend(ctx.env.clone());
     env.insert("TMPDIR".into(), SCRATCH.into());
     // The context rides on the pod as an annotation, which the downward
@@ -224,6 +247,17 @@ fn manifest(c: &Config, attempt: &Attempt) -> Value {
         }));
         mounts
             .push(json!({ "name": "sewers-context", "mountPath": CONTEXT_DIR, "readOnly": true }));
+    }
+    if ctx.identity.is_some() {
+        volumes.push(json!({
+            "name": "sewers-identity",
+            // Readable by whichever user the task runs as: the pod is what
+            // keeps them the task's own.
+            "secret": { "secretName": identity_secret(&ctx.attempt_id), "defaultMode": 0o444 },
+        }));
+        mounts.push(
+            json!({ "name": "sewers-identity", "mountPath": IDENTITY_DIR, "readOnly": true }),
+        );
     }
     container["volumeMounts"] = json!(mounts);
     let mut pod = json!({
@@ -352,13 +386,40 @@ fn submit(attempt: Attempt) -> SubmitResult {
     };
     let k = Kubectl::new(&c);
     let name = &attempt.context.attempt_id;
+    // The identity's Secret first, so the pod finds it.
+    if let Some(identity) = &attempt.context.identity
+        && let Err(e) = apply_identity(&k, name, &identity.files)
+    {
+        return refused(FailureKind::External, e);
+    }
     let body = serde_json::to_vec(&manifest(&c, &attempt)).expect("serialisable");
-    match k.call(&["create", "-f", "-", "-o", "name"], Some(&body)) {
-        Ok(out) if out.status.success() => SubmitResult::Submitted { existed: false },
+    match k.call(&["create", "-f", "-", "-o", "json"], Some(&body)) {
+        Ok(out) if out.status.success() => {
+            if attempt.context.identity.is_some() {
+                let uid = serde_json::from_slice::<Value>(&out.stdout)
+                    .ok()
+                    .and_then(|job| job["metadata"]["uid"].as_str().map(str::to_owned));
+                // Owned by the Job, the Secret goes with it. Without an
+                // owner it would outlive it: better not to start.
+                let owned = match uid {
+                    Some(uid) => own_identity(&k, name, &uid),
+                    None => Err("kubectl didn't say the Job's uid".to_owned()),
+                };
+                if let Err(e) = owned {
+                    let _ = k.delete_job(name);
+                    let _ = delete_identity(&k, name);
+                    return refused(FailureKind::External, e);
+                }
+            }
+            SubmitResult::Submitted { existed: false }
+        }
         Ok(out) => {
             let err = String::from_utf8_lossy(&out.stderr);
             if err.contains("AlreadyExists") {
                 return SubmitResult::Submitted { existed: true };
+            }
+            if attempt.context.identity.is_some() {
+                let _ = delete_identity(&k, name);
             }
             // The cluster refusing the Job is about the settings; anything
             // else (unreachable, timeouts) about the cluster.
@@ -373,6 +434,111 @@ fn submit(attempt: Attempt) -> SubmitResult {
             refused(kind, format!("cannot create job {name}: {}", err.trim()))
         }
         Err(e) => refused(FailureKind::External, e),
+    }
+}
+
+/// Creates or updates the attempt's identity Secret.
+fn apply_identity(
+    k: &Kubectl,
+    attempt_id: &str,
+    files: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    let secret = json!({
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {
+            "name": identity_secret(attempt_id),
+            "labels": {
+                "app.kubernetes.io/managed-by": "sewers",
+                "sewers.dev/attempt": attempt_id,
+            },
+        },
+        "type": "Opaque",
+        "stringData": files,
+    });
+    let body = serde_json::to_vec(&secret).expect("serialisable");
+    let out = k.call(&["apply", "-f", "-"], Some(&body))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "cannot write the identity of {attempt_id}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+/// Makes the attempt's Job own its identity Secret.
+fn own_identity(k: &Kubectl, attempt_id: &str, uid: &str) -> Result<(), String> {
+    let patch = json!({ "metadata": { "ownerReferences": [{
+        "apiVersion": "batch/v1",
+        "kind": "Job",
+        "name": attempt_id,
+        "uid": uid,
+    }]}});
+    patch_identity(k, attempt_id, &patch).and_then(|found| {
+        found
+            .then_some(())
+            .ok_or_else(|| format!("the identity of {attempt_id} disappeared"))
+    })
+}
+
+/// Patches the attempt's identity Secret; `Ok(false)` if it is gone.
+fn patch_identity(k: &Kubectl, attempt_id: &str, patch: &Value) -> Result<bool, String> {
+    let name = identity_secret(attempt_id);
+    let patch = patch.to_string();
+    let out = k.call(
+        &["patch", "secret", &name, "--type", "merge", "-p", &patch],
+        None,
+    )?;
+    if out.status.success() {
+        return Ok(true);
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    if err.contains("NotFound") {
+        return Ok(false);
+    }
+    Err(format!("cannot update secret {name}: {}", err.trim()))
+}
+
+fn delete_identity(k: &Kubectl, attempt_id: &str) -> Result<(), String> {
+    let name = identity_secret(attempt_id);
+    let out = k.call(&["delete", "secret", &name, "--ignore-not-found"], None)?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "cannot delete secret {name}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+/// Puts running attempts' fresh tokens in their Secrets. A Secret that is
+/// gone (its Job finished and was removed) is skipped, not made again.
+fn refresh(req: RefreshRequest) -> Result<(), String> {
+    let mut errors = Vec::new();
+    for attempt in &req.attempts {
+        let ctx = &attempt.context;
+        let Some(identity) = &ctx.identity else {
+            continue;
+        };
+        let c = match parse_config(&attempt.config) {
+            Ok(c) => c,
+            Err(e) => {
+                errors.push(format!("{}: {e}", ctx.attempt_id));
+                continue;
+            }
+        };
+        let patch = json!({ "stringData": identity.files });
+        if let Err(e) = patch_identity(&Kubectl::new(&c), &ctx.attempt_id, &patch) {
+            errors.push(e);
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
     }
 }
 

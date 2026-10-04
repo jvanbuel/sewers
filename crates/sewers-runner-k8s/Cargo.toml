@@ -23,6 +23,7 @@ sewers-core = { path = "../sewers-core" }
 sewers-runner-plugin = { path = "../sewers-runner-plugin", default-features = false }
 
 [dev-dependencies]
+sewers-core = { path = "../sewers-core", features = ["testing"] }
 chrono.workspace = true
 sewers-runner-plugin = { path = "../sewers-runner-plugin" }
 tempfile.workspace = true

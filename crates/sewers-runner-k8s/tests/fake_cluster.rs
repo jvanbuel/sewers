@@ -242,6 +242,88 @@ async fn a_pod_gets_its_scratch_directory_and_context() {
 }
 
 #[tokio::test]
+async fn a_pod_gets_its_identity_from_a_secret_its_job_owns() {
+    use sewers_core::identity::testing::{claims_of, living};
+    let c = Cluster::new();
+    let mut ctx = c.ctx(Some(Duration::from_secs(600)));
+    // Tokens living 2 s are refreshed every second; the pod runs 1.5 s.
+    ctx.identity = Some(living("https://sewers.example.com", 2));
+    let config = c.config(r#"{"image":"fake/slow-ok","env":{"AWS_ROLE_ARN":"mine"}}"#);
+    assert_eq!(c.plugin.run(&config, &ctx).await, TaskOutcome::Success);
+    let job = c.job(&ctx).unwrap();
+    let pod = &job["manifest"]["spec"]["template"]["spec"];
+    let container = &pod["containers"][0];
+
+    let name = format!("{}-identity", ctx.attempt_id());
+    let volumes = pod["volumes"].as_array().unwrap();
+    let volume = volumes
+        .iter()
+        .find(|v| v["name"] == "sewers-identity")
+        .unwrap();
+    assert_eq!(volume["secret"]["secretName"], name.as_str());
+    let mounts = container["volumeMounts"].as_array().unwrap();
+    let mount = mounts
+        .iter()
+        .find(|m| m["name"] == "sewers-identity")
+        .unwrap();
+    assert_eq!(mount["mountPath"], "/sewers/identity");
+    assert_eq!(mount["readOnly"], true);
+    let env: std::collections::BTreeMap<String, String> = container["env"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e["name"].as_str().unwrap().to_owned(),
+                e["value"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        env["AWS_WEB_IDENTITY_TOKEN_FILE"],
+        "/sewers/identity/aws.jwt"
+    );
+    assert_eq!(env["AWS_ROLE_ARN"], "mine", "the task's own variables win");
+
+    let secret: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(c.kube(&format!("secrets/{name}.json"))).unwrap(),
+    )
+    .unwrap();
+    // Owned by the Job, so it goes when the Job does.
+    let owner = &secret["metadata"]["ownerReferences"][0];
+    assert_eq!(owner["kind"], "Job");
+    assert_eq!(owner["name"], ctx.attempt_id());
+    assert_eq!(owner["uid"], format!("uid-{}", ctx.attempt_id()));
+    let token = secret["stringData"]["token.jwt"].as_str().unwrap();
+    assert_eq!(claims_of(token)["sub"], "dag:orders:task:load");
+    // Refreshed while the pod ran: the owner, then fresh tokens.
+    assert!(
+        c.counter("patched") >= 2,
+        "{} patches",
+        c.counter("patched")
+    );
+}
+
+#[tokio::test]
+async fn without_an_identity_there_is_no_secret() {
+    let c = Cluster::new();
+    let ctx = c.ctx(Some(Duration::from_secs(600)));
+    assert_eq!(
+        c.plugin
+            .run(&c.config(r#"{"image":"fake/ok"}"#), &ctx)
+            .await,
+        TaskOutcome::Success
+    );
+    let job = c.job(&ctx).unwrap();
+    let volumes = job["manifest"]["spec"]["template"]["spec"]["volumes"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(!volumes.iter().any(|v| v["name"] == "sewers-identity"));
+    assert_eq!(c.counter("applied"), 0);
+}
+
+#[tokio::test]
 async fn exit_codes_and_pod_trouble_become_failure_kinds() {
     let c = Cluster::new();
     let mut ctx = c.ctx(None);

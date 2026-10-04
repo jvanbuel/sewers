@@ -23,6 +23,7 @@ sewers-core = { path = "../sewers-core" }
 sewers-runner-plugin = { path = "../sewers-runner-plugin", default-features = false }
 
 [dev-dependencies]
+sewers-core = { path = "../sewers-core", features = ["testing"] }
 sewers-runner-plugin = { path = "../sewers-runner-plugin" }
 sewers-scheduler = { path = "../sewers-scheduler" }
 serde_json.workspace = true

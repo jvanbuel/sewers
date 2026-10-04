@@ -214,6 +214,50 @@ async fn a_run_gets_the_attempt_and_its_log_is_stderr() {
 }
 
 #[tokio::test]
+async fn a_version_1_plugin_that_delivers_identities_gets_the_attempts() {
+    let dir = tempfile::tempdir().unwrap();
+    let identity = || {
+        let mut c = ctx(dir.path(), None);
+        c.identity = Some(sewers_core::identity::testing::credentials(
+            "https://sewers.example.com",
+        ));
+        c
+    };
+    let request = || -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join("run.json")).unwrap())
+            .unwrap()
+    };
+    // Not unless it says it does.
+    let plugin = echo(dir.path());
+    assert_eq!(
+        plugin.run(&config(r#"{"mode":"ok"}"#), &identity()).await,
+        TaskOutcome::Success
+    );
+    assert!(request()["context"].get("identity").is_none());
+
+    let script = ECHO.replace(
+        r#"{"protocol":1,"reattach":true}"#,
+        r#"{"protocol":1,"identity":true}"#,
+    );
+    let path = write_plugin(dir.path(), "sewers-runner-echo", &script);
+    let plugin = unbusy(|| PluginRunner::load("echo", &path)).unwrap();
+    assert_eq!(
+        plugin.run(&config(r#"{"mode":"ok"}"#), &identity()).await,
+        TaskOutcome::Success
+    );
+    let identity = &request()["context"]["identity"];
+    assert_eq!(
+        identity["env"]["AWS_WEB_IDENTITY_TOKEN_FILE"],
+        "/sewers/identity/aws.jwt"
+    );
+    let token = identity["files"]["aws.jwt"].as_str().unwrap();
+    assert_eq!(
+        sewers_core::identity::testing::claims_of(token)["sub"],
+        "dag:orders:task:load"
+    );
+}
+
+#[tokio::test]
 async fn failures_keep_the_plugins_kind() {
     let dir = tempfile::tempdir().unwrap();
     let plugin = echo(dir.path());

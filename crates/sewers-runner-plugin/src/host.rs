@@ -18,8 +18,8 @@ use tokio::process::{Child, Command};
 
 use crate::protocol::{
     Attempt, AttemptStatus, Describe, LogChunk, LogRequest, LogsRequest, LogsResponse,
-    PrepareRequest, PrepareResponse, RunResult, SUPPORTED, StatusRequest, StatusResponse,
-    SubmitResult,
+    PrepareRequest, PrepareResponse, RefreshRequest, RunResult, SUPPORTED, StatusRequest,
+    StatusResponse, SubmitResult,
 };
 use crate::remote::{Backend, BoxFuture, RemoteRunner};
 
@@ -64,6 +64,8 @@ pub struct PluginRunner {
     reattach: bool,
     /// The settings' JSON Schema, if the plugin gave one.
     schema: Option<serde_json::Value>,
+    /// Whether it hands attempts their identity.
+    identity: bool,
     /// Version 2: the plugin submits, the scheduler waits.
     remote: Option<Arc<RemoteRunner<ProcessBackend>>>,
 }
@@ -94,12 +96,15 @@ impl PluginRunner {
         }
         let remote = (d.protocol >= 2).then(|| {
             let every = d.poll_ms.map_or(DEFAULT_POLL, Duration::from_millis);
-            Arc::new(RemoteRunner::new(
-                ProcessBackend {
-                    path: path.to_owned(),
-                },
-                every,
-            ))
+            Arc::new(
+                RemoteRunner::new(
+                    ProcessBackend {
+                        path: path.to_owned(),
+                    },
+                    every,
+                )
+                .delivering_identity(d.identity),
+            )
         });
         Ok(Self {
             kind: kind.to_owned(),
@@ -107,6 +112,7 @@ impl PluginRunner {
             // Version-2 attempts are remote by design.
             reattach: d.reattach || remote.is_some(),
             schema: d.schema,
+            identity: d.identity,
             remote,
         })
     }
@@ -140,7 +146,14 @@ impl PluginRunner {
             }
         };
         let mut group = GroupKillGuard(child.id());
-        let request = serde_json::to_vec(&Attempt::new(config, ctx)).expect("serialisable");
+        let mut attempt = Attempt::new(config, ctx);
+        if self.identity {
+            attempt = match attempt.with_identity(ctx) {
+                Ok(a) => a,
+                Err(e) => return TaskOutcome::failed(format!("cannot issue its tokens: {e}")),
+            };
+        }
+        let request = serde_json::to_vec(&attempt).expect("serialisable");
         let mut stdin = child.stdin.take().expect("piped");
         let mut stdout = child.stdout.take().expect("piped");
         let finished = async {
@@ -476,30 +489,48 @@ impl Backend for ProcessBackend {
     }
 
     fn cancel<'a>(&'a self, attempt: &'a Attempt) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(self.call_without_answer("cancel", attempt))
+    }
+
+    fn refresh<'a>(&'a self, attempts: &'a [Attempt]) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
-            let body = serde_json::to_vec(attempt).expect("serialisable");
-            let mut child = Command::new(&self.path)
-                .arg("cancel")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()
-                .map_err(|e| format!("cannot start plugin: {e}"))?;
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(&body).await;
-            }
-            let out = finish(child).await.map_err(|e| e.to_string())?;
-            if out.status.success() {
-                Ok(())
-            } else {
-                Err(format!(
-                    "exited with {}: {}",
-                    out.status,
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ))
-            }
+            let request = RefreshRequest {
+                attempts: attempts.to_vec(),
+            };
+            self.call_without_answer("refresh", &request).await
         })
+    }
+}
+
+impl ProcessBackend {
+    /// A call whose only answer is its exit status.
+    async fn call_without_answer(
+        &self,
+        call: &str,
+        request: &impl Serialize,
+    ) -> Result<(), String> {
+        let body = serde_json::to_vec(request).expect("serialisable");
+        let mut child = Command::new(&self.path)
+            .arg(call)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| format!("cannot start plugin: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(&body).await;
+        }
+        let out = finish(child).await.map_err(|e| e.to_string())?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "exited with {}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))
+        }
     }
 }
 

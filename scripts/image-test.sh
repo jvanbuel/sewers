@@ -17,7 +17,13 @@ if [[ ${IMAGE_TEST_NO_BUILD:-} != 1 ]]; then
 fi
 
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+# The containers write as their own user: what they wrote is removed from
+# inside one.
+cleanup() {
+    docker run --rm -v "$work:/work" --entrypoint sh "$image" -c 'rm -rf /work/* /work/.[!.]*' >/dev/null 2>&1 || true
+    rm -rf "$work"
+}
+trap cleanup EXIT
 chmod 777 "$work"
 fail() { echo "error: $*" >&2; exit 1; }
 

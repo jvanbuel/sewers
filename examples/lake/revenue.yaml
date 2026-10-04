@@ -1,0 +1,17 @@
+# Runs for a day when that day of demo/orders is written (again). Its task
+# learns where the orders it was created for are, and where its own output
+# goes, from $SEWERS_CONTEXT.
+name: lake_revenue
+description: Revenue per day, from the orders of that day.
+partitions: { daily: { start: 2026-09-01 } }
+schedule:
+  assets: [demo/orders]
+max_active_runs: 3
+
+tasks:
+  - id: compute
+    outputs:
+      - { key: demo/revenue, location: "/tmp/sewers-lake/revenue/{partition}" }
+    run:
+      type: process
+      command: [./tasks/revenue.py]

@@ -1,0 +1,38 @@
+# One file per environment: what differs between them, the same for every
+# task of a runner. Tasks' own settings win; see the README's "Environment
+# files" and "Tokens instead of credentials".
+#
+#   sewers --plugin-dir /opt/sewers/plugins --environment env/prod.yaml serve dags/
+ui_url: https://sewers.example.com
+
+runners:
+  k8s:
+    context: prod-eu
+    namespace: data
+    service_account: etl        # the pod's own; tokens below are per DAG
+  docker:
+    network: warehouse
+  process:
+    inherit_env: [PATH, LANG]
+
+# Tokens instead of credentials: each attempt gets a short-lived token per
+# target, its subject `dag:<dag>:task:<task>`, and the variables the
+# target's SDKs read. The owners of the bucket, the project and Vault
+# decide in their own IAM what a DAG may do.
+identity:
+  issuer: https://sewers.example.com      # serves /.well-known/… (or `sewers identity publish`)
+  ttl: 15m
+  aws:
+    role: "arn:aws:iam::123456789012:role/sewers-{dag}"
+  gcp:
+    provider: projects/123456789/locations/global/workloadIdentityPools/sewers/providers/prod
+    service_account: "{dag}@data-platform.iam.gserviceaccount.com"
+  vault:
+    address: https://vault.internal:8200
+    role: "sewers-{dag}"
+
+notifications:
+  - name: oncall
+    url: ${SLACK_WEBHOOK}                 # expanded from the scheduler's environment
+    format: slack
+    events: [run_failed, breaker_opened]

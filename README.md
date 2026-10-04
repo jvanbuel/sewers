@@ -60,7 +60,11 @@ shared filesystem.
 
 New to orchestrators? [`docs/learn/schedulers.md`](docs/learn/schedulers.md)
 explains the vocabulary, paradigms and trade-offs, with pointers into this
-code.
+code. Coming from Airflow or Dagster? [`docs/coming-from.md`](docs/coming-from.md)
+maps their concepts to sewers', says what is missing, and how to move
+over one DAG at a time. [`examples/lake`](examples/lake) is a small
+pipeline whose tasks write where their assets live, with tokens of their
+own: the ideas that set sewers apart, in two DAGs.
 
 ### The container image
 

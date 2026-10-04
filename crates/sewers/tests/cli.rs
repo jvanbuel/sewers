@@ -681,7 +681,12 @@ fn example_dags_are_valid() {
     let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
     let mut checked = 0;
     for dir in std::fs::read_dir(&examples).unwrap() {
-        for file in std::fs::read_dir(dir.unwrap().path()).unwrap() {
+        let dir = dir.unwrap().path();
+        // Environment files, not DAGs (see the_example_environment_files_load).
+        if dir.ends_with("env") {
+            continue;
+        }
+        for file in std::fs::read_dir(dir).unwrap() {
             let path = file.unwrap().path();
             // YAML, and DAG programs using the SDKs (run with python3 and
             // node, which the SDKs' own tests need too).
@@ -1527,4 +1532,129 @@ fn tasks_get_tokens_the_published_keys_verify() {
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("identity"), "{err}");
+}
+
+/// `examples/lake`: tasks write where their assets live, read from
+/// `$SEWERS_CONTEXT`, and the revenue of a day runs when its orders are in.
+#[cfg(all(unix, feature = "process"))]
+#[test]
+fn the_lake_example_writes_where_its_assets_live() {
+    let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let dir = tempfile::tempdir().unwrap();
+    let lake = dir.path().join("lake");
+    // The example, with its lake in this test's directory.
+    let copy = dir.path().join("example");
+    std::fs::create_dir(&copy).unwrap();
+    std::fs::create_dir(copy.join("tasks")).unwrap();
+    for sub in ["", "tasks"] {
+        for entry in std::fs::read_dir(examples.join("lake").join(sub)).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            let target = copy.join(sub).join(path.file_name().unwrap());
+            std::fs::write(
+                &target,
+                text.replace("/tmp/sewers-lake", &lake.to_string_lossy()),
+            )
+            .unwrap();
+            let mode = std::fs::metadata(&path).unwrap().permissions();
+            std::fs::set_permissions(&target, mode).unwrap();
+        }
+    }
+    let env = examples.join("env/laptop.yaml");
+    ok(
+        dir.path(),
+        &[
+            "backfill",
+            "example/orders.yaml",
+            "--from",
+            "2026-09-21",
+            "--to",
+            "2026-09-22",
+        ],
+    );
+    let log = std::fs::File::create(dir.path().join("serve.log")).unwrap();
+    let child = sewers(dir.path())
+        .env("SEWERS_ENVIRONMENT", &env)
+        .args(["serve", "example/orders.yaml", "example/revenue.yaml"])
+        .env("RUST_LOG", "info")
+        .stdout(log)
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let revenue = |day: &str| lake.join(format!("revenue/2026-09-{day}/revenue.txt"));
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !(revenue("21").exists() && revenue("22").exists()) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no revenue within 30s:\n{}",
+            std::fs::read_to_string(dir.path().join("serve.log")).unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    interrupt(&child);
+    assert!(child.wait_with_output().unwrap().status.success());
+    for day in ["21", "22"] {
+        let orders =
+            std::fs::read_to_string(lake.join(format!("orders/2026-09-{day}/orders.csv"))).unwrap();
+        let total: f64 = orders
+            .lines()
+            .skip(1)
+            .map(|l| l.split(',').nth(1).unwrap().parse::<f64>().unwrap())
+            .sum();
+        let written: f64 = std::fs::read_to_string(revenue(day))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            (written - total).abs() < 0.01,
+            "{day}: {written} != {total}"
+        );
+    }
+}
+
+/// The example environment files load (prod.yaml's webhook from the
+/// scheduler's environment). They set `process` defaults.
+#[cfg(all(unix, feature = "process"))]
+#[test]
+fn the_example_environment_files_load() {
+    let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("d.yaml"),
+        "name: d\ntasks:\n  - { id: t, run: { type: empty } }\n",
+    )
+    .unwrap();
+    for (file, vars) in [
+        ("laptop.yaml", vec![]),
+        (
+            "prod.yaml",
+            vec![("SLACK_WEBHOOK", "https://hooks.slack.com/x")],
+        ),
+    ] {
+        // The plugins it names aren't here: a fake for each.
+        let plugins = dir.path().join("plugins");
+        std::fs::create_dir_all(&plugins).unwrap();
+        for kind in ["k8s", "docker"] {
+            let path = plugins.join(format!("sewers-runner-{kind}"));
+            std::fs::write(&path, "#!/bin/sh\necho '{\"protocol\":2}'\n").unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let out = sewers(dir.path())
+            .env("SEWERS_ENVIRONMENT", examples.join("env").join(file))
+            .env("SEWERS_PLUGIN_DIR", &plugins)
+            .envs(vars)
+            .args(["validate", "d.yaml"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{file}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }

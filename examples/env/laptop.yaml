@@ -1,0 +1,15 @@
+# Trying things out on one machine:
+#
+#   sewers --environment examples/env/laptop.yaml serve examples/lake/*.yaml --listen 127.0.0.1:8080 --no-auth
+#
+# Tasks see none of your shell's variables but these.
+runners:
+  process:
+    inherit_env: [PATH, LANG, TZ]
+
+# Each attempt gets tokens of its own (SEWERS_IDENTITY_TOKEN_FILE), signed
+# with a key sewers keeps in its store; `serve --listen` publishes the
+# public keys under the issuer. Nothing on a laptop trusts this issuer, so
+# the tokens only show how it works; see prod.yaml.
+identity:
+  issuer: http://127.0.0.1:8080

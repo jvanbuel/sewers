@@ -251,5 +251,9 @@ Tests:
   real-cluster twin; the API's `tests/identity.rs` (discovery and JWKS);
   the CLI's `tasks_get_tokens_the_published_keys_verify`; the UI's
   `DispatchedWith`.
+- The examples: every DAG in `examples/` is validated by the CLI's
+  `example_dags_are_valid` (`examples/env` holds environment files,
+  loaded by `the_example_environment_files_load`); `examples/lake` runs
+  end to end in `the_lake_example_writes_where_its_assets_live`.
 - Real processes, Wasm and redb together: `crates/sewers/tests/end_to_end.rs`;
   the CLI binary: `crates/sewers/tests/cli.rs`.

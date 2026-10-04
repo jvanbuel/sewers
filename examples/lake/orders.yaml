@@ -1,0 +1,20 @@
+# Orders land in the lake one day at a time. The task doesn't decide where:
+# the asset does (`location`), and the task reads it, resolved for its
+# day, from $SEWERS_CONTEXT. No path in the code, no bucket in an
+# environment variable: one place says where demo/orders lives, and no
+# other asset may claim it.
+name: lake_orders
+description: Writes each day's orders to where demo/orders lives.
+partitions: { daily: { start: 2026-09-01 } }
+schedule: partitions     # a run per day, when the day is over
+max_active_runs: 3
+defaults:
+  retries: 1
+
+tasks:
+  - id: load
+    outputs:
+      - { key: demo/orders, location: "/tmp/sewers-lake/orders/{partition}" }
+    run:
+      type: process
+      command: [./tasks/load_orders.py]     # next to this file

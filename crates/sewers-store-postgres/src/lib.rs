@@ -2397,6 +2397,49 @@ impl MetadataStore for PgStore {
         <[u8; 32]>::try_from(stored.as_slice())
             .map_err(|_| StoreError::Corrupt("session secret".into()))
     }
+    async fn identity_keys(&self) -> Result<Vec<sewers_core::IdentityKey>, StoreError> {
+        read_identity_keys(&mut *self.pool.acquire().await.map_err(backend)?).await
+    }
+    async fn add_identity_key(
+        &self,
+        key: sewers_core::IdentityKey,
+        how: sewers_core::KeyAddition,
+    ) -> Result<Vec<sewers_core::IdentityKey>, StoreError> {
+        let mut tx = self.pool.begin().await.map_err(backend)?;
+        // One change to the keys at a time, so two schedulers starting
+        // together keep one first key.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('sewers-identity-keys'))")
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
+        let old = read_identity_keys(&mut tx).await?;
+        let keys = sewers_core::with_identity_key(old.clone(), key, how);
+        let gone: Vec<String> = old
+            .iter()
+            .filter(|o| !keys.iter().any(|k| k.kid == o.kid))
+            .map(|o| o.kid.clone())
+            .collect();
+        sqlx::query("DELETE FROM identity_keys WHERE kid = ANY($1)")
+            .bind(&gone)
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
+        for k in keys.iter().filter(|k| !old.iter().any(|o| o.kid == k.kid)) {
+            sqlx::query(
+                "INSERT INTO identity_keys (kid, created_at, private_der, public_jwk)
+                 VALUES ($1, $2, $3, $4)",
+            )
+            .bind(&k.kid)
+            .bind(k.created_at)
+            .bind(&k.private_der)
+            .bind(&k.public_jwk)
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
+        }
+        tx.commit().await.map_err(backend)?;
+        Ok(keys)
+    }
     async fn session_revocations(&self) -> Result<Vec<sewers_core::SessionRevocation>, StoreError> {
         sqlx::query(
             "SELECT key, at, until FROM session_revocations WHERE until > now()
@@ -2571,4 +2614,27 @@ impl MetadataStore for PgStore {
         tx.commit().await.map_err(backend)?;
         Ok(dag)
     }
+}
+
+/// Every stored identity key, newest first.
+async fn read_identity_keys(
+    conn: &mut sqlx::PgConnection,
+) -> Result<Vec<sewers_core::IdentityKey>, StoreError> {
+    let rows: Vec<(String, DateTime<Utc>, Vec<u8>, serde_json::Value)> =
+        sqlx::query_as("SELECT kid, created_at, private_der, public_jwk FROM identity_keys")
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(backend)?;
+    Ok(sewers_core::newest_first(
+        rows.into_iter()
+            .map(
+                |(kid, created_at, private_der, public_jwk)| sewers_core::IdentityKey {
+                    kid,
+                    created_at,
+                    private_der,
+                    public_jwk,
+                },
+            )
+            .collect(),
+    ))
 }

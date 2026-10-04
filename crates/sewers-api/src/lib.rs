@@ -54,6 +54,9 @@ pub struct ApiConfig {
     pub logs: Option<Arc<dyn sewers_core::LogStore>>,
     /// What pushed DAGs are checked with; without it, pushing answers 501.
     pub dags: Option<DagChecks>,
+    /// Tasks' tokens' issuer: its discovery document and public keys are
+    /// served under its path (see `sewers_core::identity`).
+    pub identity: Option<sewers_core::IdentityConfig>,
     /// Single sign-on for people.
     #[cfg(feature = "sso")]
     sso: Option<Arc<sso::Sso>>,
@@ -75,9 +78,17 @@ impl ApiConfig {
             secure_cookies: true,
             logs: None,
             dags: None,
+            identity: None,
             #[cfg(feature = "sso")]
             sso: None,
         }
+    }
+
+    /// Serve the discovery document and public keys of tasks' tokens'
+    /// issuer.
+    pub fn with_identity(mut self, config: sewers_core::IdentityConfig) -> Self {
+        self.identity = Some(config);
+        self
     }
 
     /// Let people sign in through the providers in `config`.
@@ -221,6 +232,38 @@ async fn fallback() -> axum::response::Response {
     ApiError::not_found("no such endpoint").into_response()
 }
 
+/// The issuer's discovery document and keys, under the issuer URL's path
+/// (`https://host/oidc` → `/oidc/.well-known/…`), for anyone.
+fn issuer_routes(
+    routes: Router<AppState>,
+    identity: sewers_core::IdentityConfig,
+) -> Router<AppState> {
+    let base = identity
+        .issuer
+        .splitn(4, '/')
+        .nth(3)
+        .map(|path| format!("/{path}"))
+        .unwrap_or_default();
+    let discovery = identity.discovery_document().to_string();
+    routes
+        .route(
+            &format!("{base}/.well-known/openid-configuration"),
+            get(move || async move { ([(header::CONTENT_TYPE, "application/json")], discovery) }),
+        )
+        .route(
+            &format!("{base}/.well-known/jwks.json"),
+            get(
+                |axum::extract::State(state): axum::extract::State<AppState>| async move {
+                    let keys = state.store.identity_keys().await?;
+                    Ok::<_, ApiError>((
+                        [(header::CONTENT_TYPE, "application/json")],
+                        sewers_core::identity::jwks(&keys).to_string(),
+                    ))
+                },
+            ),
+        )
+}
+
 /// The API over `store`, under `/api/v1` (and the web UI at `/` with
 /// feature `ui`).
 pub fn router(store: impl MetadataStore, config: ApiConfig) -> Router {
@@ -250,6 +293,10 @@ pub fn router(store: impl MetadataStore, config: ApiConfig) -> Router {
         auth::with_session_key,
     ));
     let spec_json = openapi_json();
+    let routes = match config.identity {
+        Some(identity) => issuer_routes(routes, identity),
+        None => routes,
+    };
     routes
         .route(
             "/api/v1/openapi.json",

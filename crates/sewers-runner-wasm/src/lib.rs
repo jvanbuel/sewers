@@ -352,6 +352,7 @@ fn execute(
     let mut wasi = WasiCtxBuilder::new();
     wasi.arg(program)
         .args(&spec.args)
+        .envs(&ctx.identity_env(Path::new(GUEST_SCRATCH)))
         .envs(&spec.env.iter().collect::<Vec<_>>())
         .envs(&ctx.env())
         .env("TMPDIR", GUEST_SCRATCH)
@@ -560,6 +561,7 @@ mod tests {
                 partition: None,
                 params: Default::default(),
                 assets: Default::default(),
+                identity: None,
             }
         }
     }
@@ -639,6 +641,35 @@ mod tests {
         assert_eq!(env.get("TMPDIR"), Some(&"/sewers"), "{env:?}");
         assert_eq!(env.get("SEWERS_CONTEXT"), Some(&"/sewers/context.json"));
         assert_eq!(env.get("SEWERS_TASK_ID"), Some(&"t"));
+        assert_eq!(
+            env.get("SEWERS_IDENTITY_TOKEN_FILE"),
+            None,
+            "no identity, no token"
+        );
+
+        // With an identity, its files are in the scratch directory.
+        let mut with_identity = f.ctx(None);
+        with_identity.identity = Some(sewers_core::identity::testing::credentials(
+            "https://sewers.example.com",
+        ));
+        let out = f
+            .runner
+            .run_config(&f.spec("env", ENV), &with_identity)
+            .await;
+        assert_eq!(out, TaskOutcome::Success);
+        let log = std::fs::read_to_string(&with_identity.log_path).unwrap();
+        let env: BTreeMap<&str, &str> = log
+            .split('\0')
+            .filter_map(|kv| kv.split_once('='))
+            .collect();
+        assert_eq!(
+            env.get("SEWERS_IDENTITY_TOKEN_FILE"),
+            Some(&"/sewers/identity/token.jwt")
+        );
+        assert_eq!(
+            env.get("AWS_WEB_IDENTITY_TOKEN_FILE"),
+            Some(&"/sewers/identity/aws.jwt")
+        );
 
         let out = f.runner.run_config(&f.spec("cat", CAT_CONTEXT), &ctx).await;
         assert_eq!(

@@ -47,6 +47,10 @@ pub struct TaskContext {
     /// The assets the task writes, and those its run consumed, with where
     /// each lives (see [`crate::location`]).
     pub assets: AttemptAssets,
+    /// The attempt's identity, when the environment issues tokens (see
+    /// [`crate::identity`]): runners hand its files to the task, in the
+    /// attempt's `identity/` directory, and its variables.
+    pub identity: Option<crate::identity::Credentials>,
 }
 
 /// The assets an attempt deals with, each with where it lives for the
@@ -163,6 +167,20 @@ impl TaskContext {
             .join(self.attempt_id())
     }
 
+    /// The variables of the attempt's identity, if it has one: its files
+    /// are in `identity/` under `seen_as`, where the task sees the
+    /// attempt's directory.
+    pub fn identity_env(&self, seen_as: &Path) -> Vec<(String, String)> {
+        match &self.identity {
+            Some(identity) => identity.env(
+                &seen_as
+                    .join(crate::identity::IDENTITY_DIR)
+                    .to_string_lossy(),
+            ),
+            None => Vec::new(),
+        }
+    }
+
     /// Creates (truncating) the attempt's log file and its directory.
     pub fn create_log_file(&self) -> std::io::Result<File> {
         if let Some(dir) = self.log_path.parent() {
@@ -201,6 +219,17 @@ pub fn dispatch_record(kind: &str, config: &RunConfig) -> serde_json::Value {
 #[derive(Debug)]
 pub struct Scratch {
     dir: PathBuf,
+    /// Keeps the attempt's token files fresh, if it has an identity.
+    refresher: Option<RefresherHandle>,
+}
+
+/// A [`crate::identity::Refresher`], debug-printable.
+struct RefresherHandle(#[allow(dead_code)] crate::identity::Refresher);
+
+impl fmt::Debug for RefresherHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Refresher")
+    }
 }
 
 impl Scratch {
@@ -221,10 +250,24 @@ impl Scratch {
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         builder.create(&dir)?;
-        let scratch = Self { dir };
+        let mut scratch = Self {
+            dir,
+            refresher: None,
+        };
         let mut context = ctx.context();
         context["scratch_dir"] = seen_as.to_string_lossy().into_owned().into();
         std::fs::write(scratch.context_file(), context.to_string())?;
+        if let Some(identity) = &ctx.identity {
+            let host = scratch.dir.join(crate::identity::IDENTITY_DIR);
+            let seen = seen_as.join(crate::identity::IDENTITY_DIR);
+            let seen = seen.to_string_lossy();
+            identity.write(&host, &seen)?;
+            scratch.refresher = Some(RefresherHandle(crate::identity::Refresher::start(
+                identity.clone(),
+                &host,
+                &seen,
+            )));
+        }
         Ok(scratch)
     }
 
@@ -240,6 +283,8 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
+        // Stopped first, so it doesn't write into a directory being removed.
+        self.refresher = None;
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -627,7 +672,34 @@ mod tests {
             partition: None,
             params: Default::default(),
             assets: Default::default(),
+            identity: None,
         }
+    }
+
+    #[test]
+    fn the_scratch_directory_holds_the_attempts_identity() {
+        let mut c = ctx();
+        c.run_id = format!("identity-{}", std::process::id());
+        c.identity = Some(crate::identity::tests::credentials(
+            crate::identity::tests::just_an_issuer(),
+        ));
+        let seen = Path::new("/sewers");
+        let scratch = Scratch::create(&c, seen).unwrap();
+        let token = scratch.path().join("identity").join("token.jwt");
+        let claims = crate::identity::testing::claims_of(&std::fs::read_to_string(&token).unwrap());
+        assert_eq!(claims["sub"], "dag:orders:task:load");
+        assert_eq!(
+            c.identity_env(seen),
+            [(
+                "SEWERS_IDENTITY_TOKEN_FILE".to_owned(),
+                "/sewers/identity/token.jwt".to_owned()
+            )]
+        );
+        let dir = scratch.path().to_owned();
+        drop(scratch);
+        assert!(!dir.exists());
+        // Without an identity there is nothing to point at.
+        assert_eq!(ctx().identity_env(seen), []);
     }
 
     #[test]

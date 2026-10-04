@@ -1,0 +1,19 @@
+[package]
+name = "sewers-identity"
+description = "Signing keys and RS256 signatures for the tokens sewers issues to tasks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+aws-lc-rs = "1.18"
+base64.workspace = true
+chrono.workspace = true
+serde_json.workspace = true
+sewers-core = { path = "../sewers-core" }
+sha2.workspace = true
+
+[dev-dependencies]
+jsonwebtoken = { version = "11", default-features = false, features = ["aws_lc_rs"] }

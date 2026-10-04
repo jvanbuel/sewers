@@ -291,6 +291,7 @@ mod tests {
             partition: None,
             params: Default::default(),
             assets: Default::default(),
+            identity: None,
         };
         let a = Attempt::new(&RunConfig::new(), &ctx);
         assert_eq!(a.context.sewers_context, ctx.context());

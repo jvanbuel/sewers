@@ -17,6 +17,7 @@ pub mod dag;
 pub mod diff;
 pub mod duration;
 pub mod environment;
+pub mod identity;
 pub mod location;
 pub mod logs;
 mod memory;
@@ -40,6 +41,9 @@ pub use dag::{
     AssetSchedule, Dag, DagError, DagSpec, Mapping, RunSpec, ScheduleSpec, TaskDefaults, TaskSpec,
 };
 pub use environment::{Environment, NotificationEvent, NotificationFormat, NotificationTarget};
+pub use identity::{
+    AttemptClaims, Credentials, IdentityConfig, IdentityKey, KeyAddition, Refresher, TokenSigner,
+};
 pub use logs::{AttemptRef, LogError, LogFuture, LogStore, MemoryLogs};
 pub use memory::MemoryStore;
 pub use partition::{Partition, PartitionError, Partitions, PartitionsDef, Window};
@@ -58,6 +62,6 @@ pub use store::{
     RunTrigger, SessionRevocation, SlotGrant, SlotRequest, StoreError, TaskInstance, TaskProducer,
     User, check_location_claims, check_materializations, check_pool, check_pool_name,
     check_user_name, dag_hash, dag_inputs, dag_locations, dag_outputs, dag_pools, lease_expiry,
-    registration_order, token_hash,
+    newest_first, registration_order, token_hash, with_identity_key,
 };
 pub use trigger::{Readiness, TriggerRule, UpstreamCounts};

@@ -283,6 +283,16 @@ impl MetadataStore for Stealable {
     async fn session_revocations(&self) -> Result<Vec<sewers_core::SessionRevocation>, StoreError> {
         self.inner.session_revocations().await
     }
+    async fn identity_keys(&self) -> Result<Vec<sewers_core::IdentityKey>, StoreError> {
+        self.inner.identity_keys().await
+    }
+    async fn add_identity_key(
+        &self,
+        key: sewers_core::IdentityKey,
+        how: sewers_core::KeyAddition,
+    ) -> Result<Vec<sewers_core::IdentityKey>, StoreError> {
+        self.inner.add_identity_key(key, how).await
+    }
     async fn prune_notification_claims(
         &self,
         before: chrono::DateTime<chrono::Utc>,

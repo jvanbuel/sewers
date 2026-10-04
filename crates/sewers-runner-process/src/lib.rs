@@ -135,7 +135,10 @@ async fn run_process(spec: &ProcessConfig, ctx: &TaskContext) -> TaskOutcome {
             cmd.env(name, value);
         }
     }
+    // The identity's variables first, so a task's own (another role, say)
+    // win.
     cmd.args(args)
+        .envs(ctx.identity_env(scratch.path()))
         .envs(&spec.env)
         .envs(ctx.env())
         .env("TMPDIR", scratch.path())
@@ -510,6 +513,7 @@ mod tests {
             partition: None,
             params: Default::default(),
             assets: Default::default(),
+            identity: None,
         }
     }
 
@@ -636,6 +640,26 @@ mod tests {
         let mut expected = c.context();
         expected["scratch_dir"] = c.scratch_dir().to_string_lossy().into_owned().into();
         assert_eq!(context, expected);
+    }
+
+    #[tokio::test]
+    async fn a_task_gets_its_identity_as_files_and_variables() {
+        use sewers_core::identity::testing::{claims_of, credentials};
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = ctx(dir.path(), None);
+        c.identity = Some(credentials("https://sewers.example.com"));
+        let script = "echo \"$AWS_ROLE_ARN\"; echo \"$AWS_WEB_IDENTITY_TOKEN_FILE\"; \
+                      cat \"$AWS_WEB_IDENTITY_TOKEN_FILE\"; echo; cat \"$SEWERS_IDENTITY_TOKEN_FILE\"";
+        let out = run_process(&sh(script), &c).await;
+        assert_eq!(out, TaskOutcome::Success);
+        let log = std::fs::read_to_string(&c.log_path).unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines[0], "arn:aws:iam::1:role/orders");
+        let identity = c.scratch_dir().join("identity");
+        assert_eq!(lines[1], identity.join("aws.jwt").to_string_lossy());
+        assert_eq!(claims_of(lines[2])["aud"], "sts.amazonaws.com");
+        assert_eq!(claims_of(lines[3])["aud"], "https://sewers.example.com");
+        assert!(!identity.exists(), "removed with the scratch directory");
     }
 
     #[tokio::test]

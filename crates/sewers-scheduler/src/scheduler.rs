@@ -80,6 +80,8 @@ pub struct Scheduler<S> {
     lease_ttl: Duration,
     log_store: Option<Arc<dyn LogStore>>,
     log_flush: Duration,
+    /// Issues attempts' tokens, when the environment says to.
+    identity: Option<Arc<crate::identity::Issuer>>,
 }
 
 /// `host:pid:start-nanos:n`: unique per scheduler value in this process, and
@@ -113,6 +115,7 @@ impl<S: MetadataStore> Scheduler<S> {
             lease_ttl: DEFAULT_LEASE_TTL,
             log_store: None,
             log_flush: Duration::from_secs(5),
+            identity: None,
         }
     }
 
@@ -136,6 +139,14 @@ impl<S: MetadataStore> Scheduler<S> {
     /// attempt's outcome is committed), so they can be read elsewhere.
     pub fn with_log_store(mut self, logs: Arc<dyn LogStore>) -> Self {
         self.log_store = Some(logs);
+        self
+    }
+
+    /// Issues each attempt tokens as `config` says (see
+    /// `sewers_core::identity`), signed with the store's newest key (one is
+    /// made if the store has none).
+    pub fn with_identity(mut self, config: sewers_core::IdentityConfig) -> Self {
+        self.identity = Some(Arc::new(crate::identity::Issuer::new(config)));
         self
     }
 
@@ -731,6 +742,7 @@ impl<S: MetadataStore> RunDriver<S> {
             self.claim_slots().await?;
             self.start_ready()?;
             self.flush().await?;
+            self.load_identity().await?;
             self.dispatch();
 
             if self.unfinished == 0 {
@@ -1223,7 +1235,7 @@ impl<S: MetadataStore> RunDriver<S> {
         started_at: chrono::DateTime<Utc>,
     ) -> TaskContext {
         let spec = &self.dag.spec().tasks[pos];
-        TaskContext {
+        let mut ctx = TaskContext {
             logical_time: self.logical_time,
             run_id: self.run_id.clone(),
             task_id: spec.id.clone(),
@@ -1258,7 +1270,21 @@ impl<S: MetadataStore> RunDriver<S> {
                     })
                     .collect(),
             },
+            identity: None,
+        };
+        if let Some(issuer) = &self.sched.identity {
+            let claims = sewers_core::AttemptClaims {
+                dag: self.dag.name().to_owned(),
+                task: spec.id.clone(),
+                run: self.run_id.clone(),
+                attempt: ctx.attempt_id(),
+                try_number,
+                partition: self.partition.as_ref().map(|p| p.key.clone()),
+                outputs: spec.outputs.iter().map(|o| o.key.clone()).collect(),
+            };
+            ctx.identity = Some(issuer.credentials(claims));
         }
+        ctx
     }
 
     /// The task's settings with the environment's filled in, as they are
@@ -1277,7 +1303,11 @@ impl<S: MetadataStore> RunDriver<S> {
         // it: where it ran is then a fact, whatever the environment file
         // says later.
         let config = self.resolved(pos);
-        let record = sewers_core::dispatch_record(&self.dag.spec().tasks[pos].run.kind, &config);
+        let mut record =
+            sewers_core::dispatch_record(&self.dag.spec().tasks[pos].run.kind, &config);
+        if let Some(identity) = &ctx.identity {
+            record["identity"] = identity.summary();
+        }
         self.transition(pos, TaskState::Running, move |ti| {
             ti.try_number = try_number;
             ti.started_at = Some(now);
@@ -1310,11 +1340,24 @@ impl<S: MetadataStore> RunDriver<S> {
         Ok(())
     }
 
+    /// Before attempts are dispatched with credentials, makes them sign with
+    /// the store's newest key.
+    async fn load_identity(&self) -> Result<(), SchedulerError> {
+        match &self.sched.identity {
+            Some(issuer) if !self.to_dispatch.is_empty() => issuer.load(&self.sched.store).await,
+            _ => Ok(()),
+        }
+    }
+
     /// Hands tasks marked `running` by the last commit to their runners.
     fn dispatch(&mut self) {
         for (pos, ctx, config) in std::mem::take(&mut self.to_dispatch) {
             let try_number = ctx.try_number;
             tracing::info!(run = %ctx.run_id, task = %ctx.task_id, try_number = ctx.try_number, "task started");
+            if let Some(identity) = &ctx.identity {
+                tracing::info!(run = %ctx.run_id, task = %ctx.task_id, try_number,
+                    subject = %identity.subject(), "issuing the attempt's tokens");
+            }
             let runner = self.runner(pos).clone();
             let context = ctx.clone();
             let tx = self.tx.clone();

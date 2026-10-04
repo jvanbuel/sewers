@@ -576,6 +576,9 @@ async fn with_store<S: MetadataStore>(
     if let Some(logs) = &log_store {
         sched = sched.with_log_store(logs.clone());
     }
+    if let Some(identity) = &environment.identity {
+        sched = sched.with_identity(identity.clone());
+    }
     match &cli.command {
         Command::Validate { .. }
         | Command::Graph { .. }
@@ -716,6 +719,7 @@ async fn with_store<S: MetadataStore>(
                 log_store,
                 sched.runners().clone(),
                 plan,
+                environment.identity.clone(),
                 stop.wait(),
             )
             .await?;
@@ -751,6 +755,7 @@ async fn with_store<S: MetadataStore>(
                         Some(logs),
                         sched.runners().clone(),
                         plan,
+                        environment.identity.clone(),
                         stop.wait(),
                     );
                     // An API that can't listen (or fails) stops the rest,
@@ -1169,6 +1174,7 @@ async fn serve_api<S: MetadataStore>(
     logs: Option<Arc<dyn LogStore>>,
     runners: RunnerRegistry,
     plan: ApiPlan,
+    identity: Option<sewers::IdentityConfig>,
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
     let auth = match plan.token {
@@ -1179,6 +1185,7 @@ async fn serve_api<S: MetadataStore>(
         sewers_api::ApiConfig::new(auth).with_dags(Arc::new(runners), plan.dag_root.clone());
     config.secure_cookies = plan.secure_cookies;
     config.logs = logs;
+    config.identity = identity;
     if let Some(sso) = plan.sso {
         let providers: Vec<String> = sso.providers.iter().map(|p| p.id().to_owned()).collect();
         config = config
@@ -1203,6 +1210,7 @@ async fn serve_api<S: MetadataStore>(
     _: Option<Arc<dyn LogStore>>,
     _: RunnerRegistry,
     _: ApiPlan,
+    _: Option<sewers::IdentityConfig>,
     _: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
     anyhow::bail!("this sewers was built without the `api` feature")

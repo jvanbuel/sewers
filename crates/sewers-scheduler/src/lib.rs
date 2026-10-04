@@ -7,6 +7,7 @@
 mod assets;
 mod daemon;
 mod error;
+mod identity;
 mod scheduler;
 mod ship;
 

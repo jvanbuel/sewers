@@ -77,6 +77,7 @@ fn ctx(dir: &Path, timeout: Option<Duration>) -> TaskContext {
         partition: None,
         params: Default::default(),
         assets: Default::default(),
+        identity: None,
     }
 }
 

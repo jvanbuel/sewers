@@ -55,6 +55,7 @@ impl Cluster {
             partition: None,
             params: Default::default(),
             assets: Default::default(),
+            identity: None,
         }
     }
 

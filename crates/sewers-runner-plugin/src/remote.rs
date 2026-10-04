@@ -472,6 +472,7 @@ mod tests {
             partition: None,
             params: Default::default(),
             assets: Default::default(),
+            identity: None,
         }
     }
 
@@ -521,6 +522,7 @@ mod tests {
             partition: None,
             params: Default::default(),
             assets: Default::default(),
+            identity: None,
         };
         let config = RunConfig::new();
         let slow = runner.backend();

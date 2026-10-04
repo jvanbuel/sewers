@@ -50,6 +50,7 @@ fn ctx(dir: &std::path::Path, task: &str, timeout: Option<Duration>) -> TaskCont
         partition: None,
         params: Default::default(),
         assets: Default::default(),
+        identity: None,
     }
 }
 

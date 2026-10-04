@@ -1688,6 +1688,45 @@ pub trait MetadataStore: Clone + Send + Sync + 'static {
     fn session_revocations(
         &self,
     ) -> impl Future<Output = Result<Vec<SessionRevocation>, StoreError>> + Send;
+
+    /// The keys tasks' tokens are signed with (see [`crate::identity`]),
+    /// newest first: the first signs, all are published.
+    fn identity_keys(
+        &self,
+    ) -> impl Future<Output = Result<Vec<crate::identity::IdentityKey>, StoreError>> + Send;
+
+    /// Adds `key` as `how` says ([`crate::identity::KeyAddition`]), and
+    /// returns the keys as they are then, newest first.
+    fn add_identity_key(
+        &self,
+        key: crate::identity::IdentityKey,
+        how: crate::identity::KeyAddition,
+    ) -> impl Future<Output = Result<Vec<crate::identity::IdentityKey>, StoreError>> + Send;
+}
+
+/// What is left of `keys` after `key` is added as `how` says, newest first:
+/// the same for every store.
+pub fn with_identity_key(
+    mut keys: Vec<crate::identity::IdentityKey>,
+    key: crate::identity::IdentityKey,
+    how: crate::identity::KeyAddition,
+) -> Vec<crate::identity::IdentityKey> {
+    if how == crate::identity::KeyAddition::IfNone && !keys.is_empty() {
+        return newest_first(keys);
+    }
+    keys.retain(|k| k.kid != key.kid);
+    keys.push(key);
+    let mut keys = newest_first(keys);
+    keys.truncate(2);
+    keys
+}
+
+/// `keys`, newest first (ties by `kid`, the larger first).
+pub fn newest_first(
+    mut keys: Vec<crate::identity::IdentityKey>,
+) -> Vec<crate::identity::IdentityKey> {
+    keys.sort_by(|a, b| (b.created_at, &b.kid).cmp(&(a.created_at, &a.kid)));
+    keys
 }
 
 #[cfg(test)]

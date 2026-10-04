@@ -36,6 +36,8 @@ struct Inner {
     notification_claims: BTreeMap<String, chrono::DateTime<Utc>>,
     /// What sessions are signed with (see `session_secret`).
     session_secret: Option<[u8; 32]>,
+    /// What tasks' tokens are signed with, newest first.
+    identity_keys: Vec<crate::identity::IdentityKey>,
     /// Session key -> (revoked at, kept until).
     session_revocations: BTreeMap<String, (chrono::DateTime<Utc>, chrono::DateTime<Utc>)>,
     /// Per DAG, its definitions, oldest first.
@@ -858,6 +860,21 @@ impl MetadataStore for MemoryStore {
     }
     async fn session_secret(&self, fresh: [u8; 32]) -> Result<[u8; 32], StoreError> {
         Ok(*self.lock().session_secret.get_or_insert(fresh))
+    }
+
+    async fn identity_keys(&self) -> Result<Vec<crate::identity::IdentityKey>, StoreError> {
+        Ok(self.lock().identity_keys.clone())
+    }
+
+    async fn add_identity_key(
+        &self,
+        key: crate::identity::IdentityKey,
+        how: crate::identity::KeyAddition,
+    ) -> Result<Vec<crate::identity::IdentityKey>, StoreError> {
+        let mut inner = self.lock();
+        let keys = std::mem::take(&mut inner.identity_keys);
+        inner.identity_keys = crate::store::with_identity_key(keys, key, how);
+        Ok(inner.identity_keys.clone())
     }
     async fn session_revocations(
         &self,

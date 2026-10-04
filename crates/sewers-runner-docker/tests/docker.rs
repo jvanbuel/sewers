@@ -102,6 +102,7 @@ impl Docker {
             partition: None,
             params: Default::default(),
             assets: Default::default(),
+            identity: None,
         }
     }
 

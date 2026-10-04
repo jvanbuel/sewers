@@ -3351,6 +3351,7 @@ dependencies = [
  "serde_json",
  "serde_yaml_ng",
  "sewers-core",
+ "sewers-identity",
  "sha2 0.11.0",
  "thiserror 2.0.20",
  "tokio",
@@ -3379,6 +3380,19 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
+]
+
+[[package]]
+name = "sewers-identity"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "chrono",
+ "jsonwebtoken",
+ "serde_json",
+ "sewers-core",
+ "sha2 0.11.0",
 ]
 
 [[package]]
@@ -3493,10 +3507,12 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "futures-util",
+ "jsonwebtoken",
  "serde",
  "serde_json",
  "serde_yaml_ng",
  "sewers-core",
+ "sewers-identity",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",

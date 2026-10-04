@@ -20,6 +20,7 @@ where
     adds_and_removes_policy_rules(fresh().await).await;
     keeps_session_revocations_until_they_expire(fresh().await).await;
     keeps_one_session_secret(fresh().await).await;
+    keeps_identity_keys(fresh().await).await;
 }
 
 fn user(name: &str, token: &str) -> User {
@@ -190,4 +191,75 @@ async fn keeps_one_session_secret(store: impl MetadataStore) {
     let first = store.session_secret([1; 32]).await.unwrap();
     assert_eq!(first, [1; 32]);
     assert_eq!(store.session_secret([2; 32]).await.unwrap(), [1; 32]);
+}
+
+fn identity_key(kid: &str, minutes_ago: i64) -> crate::identity::IdentityKey {
+    crate::identity::IdentityKey {
+        kid: kid.into(),
+        created_at: Utc::now() - TimeDelta::minutes(minutes_ago),
+        private_der: kid.as_bytes().to_vec(),
+        public_jwk: serde_json::json!({ "kty": "RSA", "kid": kid }),
+    }
+}
+
+async fn keeps_identity_keys(store: impl MetadataStore) {
+    use crate::identity::KeyAddition::{IfNone, Rotate};
+    let kids = |keys: Vec<crate::identity::IdentityKey>| {
+        keys.into_iter().map(|k| k.kid).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        kids(store.identity_keys().await.unwrap()),
+        Vec::<String>::new()
+    );
+    // The first scheduler's key wins; later ones get it.
+    let first = store
+        .add_identity_key(identity_key("a", 30), IfNone)
+        .await
+        .unwrap();
+    assert_eq!(kids(first.clone()), ["a"]);
+    assert_eq!(first[0].private_der, b"a");
+    assert_eq!(
+        kids(
+            store
+                .add_identity_key(identity_key("b", 20), IfNone)
+                .await
+                .unwrap()
+        ),
+        ["a"]
+    );
+    // Rotating adds a key that signs from now on (the newest, first),
+    // keeps the one before it for the tokens it signed, and drops older
+    // ones.
+    assert_eq!(
+        kids(
+            store
+                .add_identity_key(identity_key("c", 10), Rotate)
+                .await
+                .unwrap()
+        ),
+        ["c", "a"]
+    );
+    assert_eq!(
+        kids(
+            store
+                .add_identity_key(identity_key("d", 0), Rotate)
+                .await
+                .unwrap()
+        ),
+        ["d", "c"]
+    );
+    let keys = store.identity_keys().await.unwrap();
+    assert_eq!(kids(keys.clone()), ["d", "c"]);
+    assert_eq!(keys[0].private_der, b"d");
+    assert_eq!(keys[0].public_jwk["kid"], "d");
+    // Added again by an IfNone, nothing changes.
+    assert_eq!(
+        kids(
+            store
+                .add_identity_key(identity_key("e", 0), IfNone)
+                .await
+                .unwrap()
+        ),
+        ["d", "c"]
+    );
 }

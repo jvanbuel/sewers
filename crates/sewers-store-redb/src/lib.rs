@@ -57,6 +57,9 @@ fn from_micros(micros: i64) -> Result<chrono::DateTime<Utc>, StoreError> {
 /// Secrets by name (`session`: what sessions are signed with).
 const SECRETS: TableDefinition<&str, &[u8]> = TableDefinition::new("secrets");
 
+/// Keys tasks' tokens are signed with: kid -> the key as JSON.
+const IDENTITY_KEYS: TableDefinition<&str, &str> = TableDefinition::new("identity_keys");
+
 /// Session key -> (revoked at, kept until), in microseconds.
 const SESSION_REVOCATIONS: TableDefinition<&str, (i64, i64)> =
     TableDefinition::new("session_revocations");
@@ -586,6 +589,7 @@ impl RedbStore {
         db!(txn.open_table(NOTIFICATION_CLAIMS))?;
         db!(txn.open_table(SESSION_REVOCATIONS))?;
         db!(txn.open_table(SECRETS))?;
+        db!(txn.open_table(IDENTITY_KEYS))?;
         migrate_producers(&txn)?;
         migrate_versions(&txn)?;
         index_pools(&txn)?;
@@ -917,6 +921,38 @@ impl MetadataStore for RedbStore {
             };
             db!(txn.commit())?;
             Ok(secret)
+        })
+        .await
+    }
+    async fn identity_keys(&self) -> Result<Vec<sewers_core::IdentityKey>, StoreError> {
+        self.blocking(|db| {
+            let txn = db!(db.db.begin_read())?;
+            let table = db!(txn.open_table(IDENTITY_KEYS))?;
+            read_identity_keys(&table)
+        })
+        .await
+    }
+    async fn add_identity_key(
+        &self,
+        key: sewers_core::IdentityKey,
+        how: sewers_core::KeyAddition,
+    ) -> Result<Vec<sewers_core::IdentityKey>, StoreError> {
+        self.blocking(move |db| {
+            let txn = db!(db.db.begin_write())?;
+            let keys = {
+                let mut table = db!(txn.open_table(IDENTITY_KEYS))?;
+                let old = read_identity_keys(&table)?;
+                let keys = sewers_core::with_identity_key(old.clone(), key, how);
+                for gone in old.iter().filter(|o| !keys.iter().any(|k| k.kid == o.kid)) {
+                    db!(table.remove(gone.kid.as_str()))?;
+                }
+                for k in keys.iter().filter(|k| !old.iter().any(|o| o.kid == k.kid)) {
+                    db!(table.insert(k.kid.as_str(), ser(k)?.as_str()))?;
+                }
+                keys
+            };
+            db!(txn.commit())?;
+            Ok(keys)
         })
         .await
     }
@@ -2629,6 +2665,18 @@ fn location_claims<T: redb::ReadableTable<&'static str, &'static str>>(
         }
     }
     Ok(out)
+}
+
+/// Every stored identity key, newest first.
+fn read_identity_keys<T: ReadableTable<&'static str, &'static str>>(
+    table: &T,
+) -> Result<Vec<sewers_core::IdentityKey>, StoreError> {
+    let mut keys = Vec::new();
+    for entry in db!(table.iter())? {
+        let (_, value) = db!(entry)?;
+        keys.push(de(value.value())?);
+    }
+    Ok(sewers_core::newest_first(keys))
 }
 
 #[cfg(test)]

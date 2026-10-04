@@ -48,6 +48,9 @@ pub struct Environment {
     /// Where to send alerts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notifications: Vec<NotificationTarget>,
+    /// Tokens for tasks (see [`crate::identity`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<crate::identity::IdentityConfig>,
 }
 
 /// A webhook that is sent some events.
@@ -149,6 +152,9 @@ impl Environment {
             for value in target.headers.values_mut() {
                 *value = expand(value)?;
             }
+        }
+        if let Some(identity) = &env.identity {
+            identity.check().map_err(|e| format!("identity: {e}"))?;
         }
         Ok(env)
     }
@@ -266,6 +272,17 @@ notifications:
         assert!(billing.wants_dag(Some("etl")));
         assert!(!billing.wants_dag(Some("etl2")));
         assert!(billing.wants_dag(None), "breakers belong to no DAG");
+    }
+
+    #[test]
+    fn an_identity_section_is_read_and_checked() {
+        let yaml = "identity:\n  issuer: https://sewers.example.com\n  ttl: 10m\n  aws: { role: \"arn:aws:iam::1:role/{dag}\" }\n";
+        let env = Environment::from_yaml_str(yaml, |_| None).unwrap();
+        let identity = env.identity.unwrap();
+        assert_eq!(identity.ttl(), std::time::Duration::from_secs(600));
+        assert_eq!(identity.aws.unwrap().role, "arn:aws:iam::1:role/{dag}");
+        let err = Environment::from_yaml_str("identity: { issuer: sewers }", |_| None).unwrap_err();
+        assert!(err.starts_with("identity: "), "{err}");
     }
 
     #[test]

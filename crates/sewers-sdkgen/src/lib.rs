@@ -113,6 +113,7 @@ pub fn context_example() -> String {
                 location: Some("s3://marts/revenue/2026-09-24/".into()),
             }],
         },
+        identity: None,
     };
     let mut context = ctx.context();
     context["scratch_dir"] = "/sewers/scratch".into();

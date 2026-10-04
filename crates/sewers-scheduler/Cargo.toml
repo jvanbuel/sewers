@@ -10,11 +10,14 @@ publish.workspace = true
 [dependencies]
 chrono.workspace = true
 sewers-core = { path = "../sewers-core" }
+sewers-identity = { path = "../sewers-identity" }
+serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros", "fs", "io-util"] }
 tracing.workspace = true
 
 [dev-dependencies]
+jsonwebtoken = { version = "11", default-features = false, features = ["aws_lc_rs"] }
 serde_yaml_ng.workspace = true
 futures-util.workspace = true
 serde.workspace = true

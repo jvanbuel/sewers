@@ -45,6 +45,8 @@ pub enum SchedulerError {
     NotAssetScheduled(String),
     #[error(transparent)]
     Params(#[from] sewers_core::params::ParamError),
+    #[error("cannot issue tasks' tokens: {0}")]
+    Identity(String),
 }
 
 impl From<sewers_core::ops::OpsError> for SchedulerError {

@@ -40,6 +40,8 @@ ui = ["dep:rust-embed", "dep:mime_guess"]
 sso = ["dep:jsonwebtoken", "dep:reqwest", "dep:serde_yaml_ng", "dep:url"]
 
 [dev-dependencies]
+sewers-identity = { path = "../sewers-identity" }
+serde_yaml_ng.workspace = true
 jsonwebtoken = { version = "11", default-features = false, features = ["aws_lc_rs", "use_pem"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "form", "cookies"] }
 futures-util.workspace = true

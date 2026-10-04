@@ -262,4 +262,18 @@ async fn keeps_identity_keys(store: impl MetadataStore) {
         ),
         ["d", "c"]
     );
+    // A key held in a KMS: only its public part. Published again (by
+    // another scheduler), it's still one key.
+    let mut kms = identity_key("kms", 0);
+    kms.private_der.clear();
+    for _ in 0..2 {
+        assert_eq!(
+            kids(store.add_identity_key(kms.clone(), Rotate).await.unwrap()),
+            ["kms", "d"]
+        );
+    }
+    let keys = store.identity_keys().await.unwrap();
+    assert!(keys[0].is_held_elsewhere());
+    assert_eq!(keys[0].public_jwk["kid"], "kms");
+    assert!(!keys[1].is_held_elsewhere());
 }

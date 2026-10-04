@@ -63,6 +63,51 @@ pub struct IdentityConfig {
     pub azure: Option<AzureIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault: Option<VaultIdentity>,
+    /// Where the signing key is. Without it, keys are made and kept in the
+    /// store; with it, the private key never leaves the KMS, and the
+    /// store keeps only its public part, for the JWK set.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_yaml_ng::with::singleton_map"
+    )]
+    pub signing: Option<SigningConfig>,
+}
+
+/// A signing key held outside the store.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SigningConfig {
+    /// An RSA key in Vault's Transit engine (`type=rsa-2048` or larger),
+    /// signing with its latest version.
+    VaultTransit(VaultTransit),
+    /// Any other KMS, through a program: sewers runs it with `public`
+    /// appended (it prints the current public key, PEM) and with `sign`
+    /// (it reads what to sign on stdin and prints the RS256 signature,
+    /// base64). See `examples/signers`.
+    Command(Vec<String>),
+}
+
+/// Vault Transit, as the scheduler itself (not as a task).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VaultTransit {
+    pub address: String,
+    /// The Transit key's name.
+    pub key: String,
+    /// Where Transit is mounted (default `transit`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount: Option<String>,
+    /// A file with the scheduler's Vault token, read at each signature
+    /// (a Vault agent keeps it fresh). Default: `VAULT_TOKEN`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_file: Option<std::path::PathBuf>,
+}
+
+impl VaultTransit {
+    pub fn mount(&self) -> &str {
+        self.mount.as_deref().unwrap_or("transit")
+    }
 }
 
 /// AWS: `AssumeRoleWithWebIdentity`, which the SDKs do by themselves.
@@ -184,6 +229,20 @@ impl IdentityConfig {
         for (name, template) in templates {
             check_template(template).map_err(|e| format!("{name}: {e}"))?;
         }
+        match &self.signing {
+            Some(SigningConfig::Command(argv)) if argv.is_empty() => {
+                return Err("signing.command must name a program".into());
+            }
+            Some(SigningConfig::VaultTransit(t))
+                if !(t.address.starts_with("https://") || t.address.starts_with("http://")) =>
+            {
+                return Err(format!(
+                    "signing.vault_transit.address `{}` must start with https:// or http://",
+                    t.address
+                ));
+            }
+            _ => {}
+        }
         Ok(())
     }
 
@@ -215,11 +274,20 @@ pub struct IdentityKey {
     /// Names the key in a token's header (`kid`) and in the JWK set.
     pub kid: String,
     pub created_at: DateTime<Utc>,
-    /// The private key, PKCS#8 DER.
+    /// The private key, PKCS#8 DER; empty when it is held elsewhere
+    /// ([`IdentityConfig::signing`]).
     #[serde(with = "hex_bytes")]
     pub private_der: Vec<u8>,
     /// The public key as a JWK (with `kid`, `alg` and `use`).
     pub public_jwk: serde_json::Value,
+}
+
+impl IdentityKey {
+    /// Whether the private key is held elsewhere (a KMS), the store
+    /// keeping only the public one.
+    pub fn is_held_elsewhere(&self) -> bool {
+        self.private_der.is_empty()
+    }
 }
 
 impl std::fmt::Debug for IdentityKey {
@@ -653,6 +721,7 @@ pub(crate) mod tests {
             gcp: None,
             azure: None,
             vault: None,
+            signing: None,
         }
     }
 
@@ -680,6 +749,43 @@ vault: { address: "https://vault.internal", role: "sewers-{dag}" }
         let config = just_an_issuer();
         assert_eq!(config.ttl(), Duration::from_secs(DEFAULT_TTL_SECS));
         assert_eq!(config.check(), Ok(()));
+    }
+
+    #[test]
+    fn signing_keys_can_be_held_elsewhere() {
+        let config: IdentityConfig = serde_yaml_ng::from_str(
+            "issuer: https://sewers.example.com\n\
+             signing: { vault_transit: { address: https://vault.internal, key: sewers } }\n",
+        )
+        .unwrap();
+        let Some(SigningConfig::VaultTransit(transit)) = &config.signing else {
+            panic!("{config:?}")
+        };
+        assert_eq!(transit.mount(), "transit");
+        assert_eq!(config.check(), Ok(()));
+        let config: IdentityConfig = serde_yaml_ng::from_str(
+            "issuer: https://sewers.example.com\nsigning: { command: [/opt/sign, arn:key] }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config.signing,
+            Some(SigningConfig::Command(vec![
+                "/opt/sign".into(),
+                "arn:key".into()
+            ]))
+        );
+        // Without it, keys are made and kept in the store.
+        assert_eq!(just_an_issuer().signing, None);
+        // A key held elsewhere is in the store without its private part.
+        let mut key = IdentityKey {
+            kid: "k".into(),
+            created_at: Utc::now(),
+            private_der: Vec::new(),
+            public_jwk: serde_json::json!({ "kid": "k" }),
+        };
+        assert!(key.is_held_elsewhere());
+        key.private_der = vec![1];
+        assert!(!key.is_held_elsewhere());
     }
 
     #[test]
@@ -711,6 +817,21 @@ vault: { address: "https://vault.internal", role: "sewers-{dag}" }
             (
                 Box::new(|c| c.vault.as_mut().unwrap().address = "vault".into()),
                 "vault",
+            ),
+            (
+                Box::new(|c| c.signing = Some(SigningConfig::Command(Vec::new()))),
+                "signing.command",
+            ),
+            (
+                Box::new(|c| {
+                    c.signing = Some(SigningConfig::VaultTransit(VaultTransit {
+                        address: "vault".into(),
+                        key: "k".into(),
+                        mount: None,
+                        token_file: None,
+                    }))
+                }),
+                "signing.vault_transit.address",
             ),
         ];
         for (change, needle) in cases {

@@ -990,7 +990,29 @@ sewers --environment env/prod.yaml identity rotate          # sign with a new ke
 ```
 
 `rotate` keeps the previous key published (its tokens are still valid
-for a while) and drops older ones; publish again after rotating. Then
+for a while) and drops older ones; publish again after rotating.
+
+The signing key can also stay out of the store, in a KMS: sewers then
+only ever sees its public part (published as above) and signatures.
+
+```yaml
+identity:
+  issuer: https://sewers.example.com
+  signing:
+    vault_transit: { address: https://vault.internal:8200, key: sewers-tokens }  # an rsa-2048 key
+    # or any KMS, through a program:
+    # command: [/opt/sewers/signers/aws-kms, alias/sewers-tokens]
+```
+
+With Vault Transit, the scheduler signs as itself (`VAULT_TOKEN`, or
+`token_file:` kept fresh by a Vault agent), with the key's latest
+version, and `sewers identity rotate` adds a version. A signer program is
+run with `public` (it prints the public key, PEM) or `sign` (it signs
+stdin with RS256 and prints the signature, base64); see
+[`examples/signers`](examples/signers): `openssl` (a key in a file) and
+`aws-kms`. Rotate those in the KMS itself. Either way, schedulers check
+a key's signatures against its public part before publishing it, look
+for a new version every minute, and keep the previous one published. Then
 trust the issuer once per target: an IAM OIDC identity provider for the
 issuer with audience `sts.amazonaws.com` and a role trust policy on
 `sub` (AWS); a workload identity pool provider (GCP, which also takes the

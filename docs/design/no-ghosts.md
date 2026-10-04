@@ -304,8 +304,12 @@ Each test-first, as usual.
    a real-cluster twin) runners; the API's `tests/identity.rs`; the
    CLI's `tasks_get_tokens_the_published_keys_verify` (a process task's
    token verified against what `identity publish` wrote, before and
-   after a rotation). Not done: a per-issuance log beyond the dispatch
-   record and the scheduler's log line, and KMS-held keys.
+   after a rotation). Keys can be held in a KMS
+   (`identity.signing`: Vault Transit through `sewers-vault`, or a signer
+   program, `examples/signers`), the store keeping only their public part
+   (an `IdentityKey` with no private part); tested against the fake Vault,
+   OpenSSL and a fake `aws`, and a real Vault (`scripts/vault-test.sh`:
+   Transit-signed tokens accepted by Vault's own JWT auth).
 5. **Secret references** for Kubernetes and Vault.
 
 ## Open questions

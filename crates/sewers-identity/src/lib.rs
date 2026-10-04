@@ -1,6 +1,8 @@
 //! Signing keys and signatures for the tokens sewers issues to tasks (see
 //! `sewers_core::identity`): RSA keys (RS256, what every cloud provider's
-//! federation accepts), generated here and kept in the store.
+//! federation accepts), generated here and kept in the store, or held
+//! elsewhere ([`HeldKey`]: Vault Transit, or a signer program for any
+//! KMS), the store then keeping only their public part.
 
 use std::sync::Arc;
 
@@ -12,18 +14,32 @@ use sewers_core::{IdentityKey, TokenSigner};
 
 /// A new key, named by its JWK thumbprint (RFC 7638).
 pub fn generate_key() -> Result<IdentityKey, String> {
-    use sha2::Digest;
     let key = aws_lc_rs::rsa::KeyPair::generate(aws_lc_rs::rsa::KeySize::Rsa2048)
         .map_err(|_| "cannot generate an RSA key".to_owned())?;
     let der = AsDer::<aws_lc_rs::encoding::Pkcs8V1Der>::as_der(&key)
         .map_err(|_| "cannot encode the RSA key".to_owned())?;
     let public = key.public_key();
-    let n = URL_SAFE_NO_PAD.encode(public.modulus().big_endian_without_leading_zero());
-    let e = URL_SAFE_NO_PAD.encode(public.exponent().big_endian_without_leading_zero());
+    let mut key = public_key(
+        public.modulus().big_endian_without_leading_zero(),
+        public.exponent().big_endian_without_leading_zero(),
+    );
+    key.private_der = der.as_ref().to_vec();
+    Ok(key)
+}
+
+/// A key with only its public part, named by its JWK thumbprint (RFC 7638).
+fn public_key(modulus: &[u8], exponent: &[u8]) -> IdentityKey {
+    use sha2::Digest;
+    let strip = |b: &[u8]| -> Vec<u8> {
+        let first = b.iter().position(|&x| x != 0).unwrap_or(b.len());
+        b[first..].to_vec()
+    };
+    let n = URL_SAFE_NO_PAD.encode(strip(modulus));
+    let e = URL_SAFE_NO_PAD.encode(strip(exponent));
     // The members RFC 7638 hashes, in its order.
     let thumbprint = format!(r#"{{"e":"{e}","kty":"RSA","n":"{n}"}}"#);
     let kid = URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(thumbprint));
-    Ok(IdentityKey {
+    IdentityKey {
         public_jwk: serde_json::json!({
             "kty": "RSA",
             "alg": "RS256",
@@ -34,8 +50,25 @@ pub fn generate_key() -> Result<IdentityKey, String> {
         }),
         kid,
         created_at: chrono::Utc::now(),
-        private_der: der.as_ref().to_vec(),
-    })
+        private_der: Vec::new(),
+    }
+}
+
+/// A JWT with `claims`, its header naming `kid`, signed by `sign` (RS256
+/// over the header and claims).
+fn jwt(
+    kid: &str,
+    claims: &serde_json::Map<String, serde_json::Value>,
+    sign: impl FnOnce(&[u8]) -> Result<Vec<u8>, String>,
+) -> Result<String, String> {
+    let header = serde_json::json!({ "alg": "RS256", "typ": "JWT", "kid": kid });
+    let message = format!(
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode(header.to_string()),
+        URL_SAFE_NO_PAD.encode(serde_json::Value::Object(claims.clone()).to_string())
+    );
+    let signature = sign(message.as_bytes())?;
+    Ok(format!("{message}.{}", URL_SAFE_NO_PAD.encode(signature)))
 }
 
 /// Signs tokens with one key.
@@ -66,24 +99,23 @@ impl RsaSigner {
 
 impl TokenSigner for RsaSigner {
     fn sign(&self, claims: &serde_json::Map<String, serde_json::Value>) -> Result<String, String> {
-        let header = serde_json::json!({ "alg": "RS256", "typ": "JWT", "kid": self.kid });
-        let message = format!(
-            "{}.{}",
-            URL_SAFE_NO_PAD.encode(header.to_string()),
-            URL_SAFE_NO_PAD.encode(serde_json::Value::Object(claims.clone()).to_string())
-        );
-        let mut signature = vec![0; self.key.public_modulus_len()];
-        self.key
-            .sign(
-                &aws_lc_rs::signature::RSA_PKCS1_SHA256,
-                &aws_lc_rs::rand::SystemRandom::new(),
-                message.as_bytes(),
-                &mut signature,
-            )
-            .map_err(|_| "cannot sign the token".to_owned())?;
-        Ok(format!("{message}.{}", URL_SAFE_NO_PAD.encode(signature)))
+        jwt(&self.kid, claims, |message| {
+            let mut signature = vec![0; self.key.public_modulus_len()];
+            self.key
+                .sign(
+                    &aws_lc_rs::signature::RSA_PKCS1_SHA256,
+                    &aws_lc_rs::rand::SystemRandom::new(),
+                    message,
+                    &mut signature,
+                )
+                .map_err(|_| "cannot sign the token".to_owned())?;
+            Ok(signature)
+        })
     }
 }
+
+mod held;
+pub use held::HeldKey;
 
 #[cfg(test)]
 mod tests {
@@ -155,6 +187,17 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_key_is_named_by_its_thumbprint() {
+        // RFC 7638's example key.
+        let n = URL_SAFE_NO_PAD
+            .decode("0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx4cbbfAAtVT86zwu1RK7aPFFxuhDR1L6tSoc_BJECPebWKRXjBZCiFV4n3oknjhMstn64tZ_2W-5JsGY4Hc5n9yBXArwl93lqt7_RN5w6Cf0h4QyQ5v-65YGjQR0_FDW2QvzqY368QQMicAtaSqzs8KJZgnYb9c7d0zgdAZHzu6qMQvRL5hajrn1n91CbOpbISD08qNLyrdkt-bFTWhAI4vMQFh6WeZu0fM4lFd2NcRwr3XPksINHaQ-G_xBniIqbw0Ls1jF44-csFCur-kEgU8awapJzKnqDKgw")
+            .unwrap();
+        let key = public_key(&n, &[1, 0, 1]);
+        assert_eq!(key.kid, "NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs");
+        assert!(key.is_held_elsewhere());
     }
 
     #[test]

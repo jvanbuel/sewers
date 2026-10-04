@@ -113,7 +113,15 @@ async fn run_process(spec: &ProcessConfig, ctx: &TaskContext) -> TaskOutcome {
 
     // Dropped after `attempt` (declared before it), so the processes are
     // signalled before their directory goes.
-    let scratch = match Scratch::create(ctx, &ctx.scratch_dir()) {
+    // Off the async threads: signing the attempt's tokens may be a call to
+    // a KMS.
+    let created = {
+        let ctx = ctx.clone();
+        tokio::task::spawn_blocking(move || Scratch::create(&ctx, &ctx.scratch_dir()))
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+    };
+    let scratch = match created {
         Ok(s) => s,
         Err(e) => {
             return TaskOutcome::failed(format!(

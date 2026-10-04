@@ -1,0 +1,18 @@
+#!/bin/sh
+# A sewers signer (identity.signing.command) with a key in a PEM file: the
+# reference for the protocol, and a way to keep the key off the store's
+# database (on an HSM-backed filesystem, a tmpfs, a mounted secret).
+#
+#   identity:
+#     signing: { command: [/opt/sewers/signers/openssl, /etc/sewers/token-key.pem] }
+#
+# sewers appends `public` (print the public key, PEM) or `sign` (sign
+# stdin with RS256, print the signature in base64). Make a key with
+#   openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out token-key.pem
+set -eu
+key=$1
+case $2 in
+    public) openssl pkey -in "$key" -pubout ;;
+    sign) openssl dgst -sha256 -sign "$key" | openssl base64 -A ;;
+    *) echo "usage: $0 <key.pem> public|sign" >&2; exit 2 ;;
+esac

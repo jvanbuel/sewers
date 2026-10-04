@@ -14,6 +14,7 @@ mod ship;
 pub use assets::{Evaluation, PartitionStatus};
 pub use daemon::{Daemon, MAX_CATCHUP_TICKS};
 pub use error::SchedulerError;
+pub use identity::{published_identity_keys, rotate_identity_key};
 pub use scheduler::{
     Backfill, BackfillRequest, BackfillSkip, RunReport, RunStats, Scheduler,
     scheduled_partition_run_id,

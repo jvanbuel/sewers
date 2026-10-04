@@ -124,7 +124,7 @@ impl<B: Backend> RemoteRunner<B> {
         let mut attempt = Attempt::new(config, ctx);
         let mut refresh = None;
         if self.identity {
-            attempt = match attempt.with_identity(ctx) {
+            attempt = match with_identity(attempt, ctx).await {
                 Ok(a) => a,
                 Err(e) => return TaskOutcome::failed(format!("cannot issue its tokens: {e}")),
             };
@@ -388,10 +388,19 @@ async fn poll<B: Backend>(
     }
 }
 
+/// `attempt` with `ctx`'s identity, its tokens signed off the async
+/// threads (a signature may be a call to a KMS).
+pub(crate) async fn with_identity(attempt: Attempt, ctx: &TaskContext) -> Result<Attempt, String> {
+    let ctx = ctx.clone();
+    tokio::task::spawn_blocking(move || attempt.with_identity(&ctx))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 /// Hands attempts whose identity files are due fresh ones, in one call.
 async fn refresh_due<B: Backend>(backend: &B, watched: &Registry, limit: Duration) {
     let now = tokio::time::Instant::now();
-    let due: Vec<Attempt> = {
+    let due: Vec<(Attempt, sewers_core::Credentials)> = {
         let mut w = watched.lock().unwrap();
         w.values_mut()
             .filter_map(|entry| {
@@ -400,31 +409,47 @@ async fn refresh_due<B: Backend>(backend: &B, watched: &Registry, limit: Duratio
                     return None;
                 }
                 *next = now + creds.refresh_every();
-                let mut fresh = entry.attempt.clone();
-                match crate::protocol::AttemptIdentity::of(creds) {
-                    Ok(identity) => {
-                        fresh.context.identity = Some(identity);
-                        Some(fresh)
-                    }
-                    Err(e) => {
-                        let _ = entry
-                            .events
-                            .send(Event::Trouble(format!("cannot refresh its tokens: {e}")));
-                        None
-                    }
-                }
+                Some((entry.attempt.clone(), creds.clone()))
             })
             .collect()
     };
     if due.is_empty() {
         return;
     }
-    let result = tokio::time::timeout(limit, backend.refresh(&due))
+    // Signed off the async threads, without the registry's lock.
+    let signed = tokio::task::spawn_blocking(move || {
+        due.into_iter()
+            .map(|(mut attempt, creds)| {
+                let signed = crate::protocol::AttemptIdentity::of(&creds).map(|identity| {
+                    attempt.context.identity = Some(identity);
+                });
+                (attempt, signed)
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
+    let mut fresh = Vec::new();
+    for (attempt, signed) in signed {
+        match signed {
+            Ok(()) => fresh.push(attempt),
+            Err(e) => {
+                let id = attempt.context.attempt_id;
+                broadcast(watched, |each| {
+                    (each == id).then(|| Event::Trouble(format!("cannot refresh its tokens: {e}")))
+                });
+            }
+        }
+    }
+    if fresh.is_empty() {
+        return;
+    }
+    let result = tokio::time::timeout(limit, backend.refresh(&fresh))
         .await
         .unwrap_or_else(|_| Err(format!("refreshing tokens took too long (over {limit:?})")));
     if let Err(e) = result {
         let ids: std::collections::HashSet<_> =
-            due.iter().map(|a| a.context.attempt_id.clone()).collect();
+            fresh.iter().map(|a| a.context.attempt_id.clone()).collect();
         broadcast(watched, |id| {
             ids.contains(id)
                 .then(|| Event::Trouble(format!("cannot refresh its tokens: {e}")))

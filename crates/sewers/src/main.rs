@@ -907,13 +907,7 @@ async fn with_store<S: MetadataStore>(
             let store = sched.store();
             match command {
                 IdentityCommand::Publish { dir } => {
-                    let mut keys = store.identity_keys().await?;
-                    if keys.is_empty() {
-                        let fresh = sewers_identity::generate_key().map_err(anyhow::Error::msg)?;
-                        keys = store
-                            .add_identity_key(fresh, sewers::KeyAddition::IfNone)
-                            .await?;
-                    }
+                    let keys = sewers_scheduler::published_identity_keys(store, identity).await?;
                     let well_known = dir.join(".well-known");
                     std::fs::create_dir_all(&well_known)
                         .with_context(|| format!("cannot create {}", well_known.display()))?;
@@ -932,14 +926,11 @@ async fn with_store<S: MetadataStore>(
                     );
                 }
                 IdentityCommand::Rotate => {
-                    let fresh = sewers_identity::generate_key().map_err(anyhow::Error::msg)?;
-                    let kid = fresh.kid.clone();
-                    let keys = store
-                        .add_identity_key(fresh, sewers::KeyAddition::Rotate)
-                        .await?;
+                    let keys = sewers_scheduler::rotate_identity_key(store, identity).await?;
                     let published: Vec<&str> = keys.iter().map(|k| k.kid.as_str()).collect();
                     println!(
-                        "signing with {kid}; published: {} (publish them again if the issuer's documents are static files)",
+                        "signing with {}; published: {} (publish them again if the issuer's documents are static files)",
+                        published[0],
                         published.join(", ")
                     );
                 }

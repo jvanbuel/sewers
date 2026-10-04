@@ -1,0 +1,27 @@
+#!/bin/sh
+# A sewers signer (identity.signing.command) for a key in AWS KMS: an RSA
+# key (2048 bits or more) with usage SIGN_VERIFY. The scheduler's own AWS
+# credentials need kms:GetPublicKey and kms:Sign on it.
+#
+#   identity:
+#     signing: { command: [/opt/sewers/signers/aws-kms, alias/sewers-tokens] }
+#
+# Needs the aws CLI and openssl. To rotate, point the alias at a new key:
+# schedulers publish its public key when they next sign, keeping the old
+# one published.
+set -eu
+key=$1
+case $2 in
+    public)
+        aws kms get-public-key --key-id "$key" --query PublicKey --output text |
+            openssl base64 -d -A | openssl pkey -pubin -inform DER
+        ;;
+    sign)
+        input=$(mktemp)
+        trap 'rm -f "$input"' EXIT
+        cat >"$input"
+        aws kms sign --key-id "$key" --message "fileb://$input" --message-type RAW \
+            --signing-algorithm RSASSA_PKCS1_V1_5_SHA_256 --query Signature --output text
+        ;;
+    *) echo "usage: $0 <key id or alias> public|sign" >&2; exit 2 ;;
+esac

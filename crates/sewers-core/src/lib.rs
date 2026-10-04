@@ -42,7 +42,8 @@ pub use dag::{
 };
 pub use environment::{Environment, NotificationEvent, NotificationFormat, NotificationTarget};
 pub use identity::{
-    AttemptClaims, Credentials, IdentityConfig, IdentityKey, KeyAddition, Refresher, TokenSigner,
+    AttemptClaims, Credentials, IdentityConfig, IdentityKey, KeyAddition, Refresher, SigningConfig,
+    TokenSigner, VaultTransit,
 };
 pub use logs::{AttemptRef, LogError, LogFuture, LogStore, MemoryLogs};
 pub use memory::MemoryStore;

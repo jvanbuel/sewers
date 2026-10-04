@@ -154,3 +154,46 @@ async fn without_an_identity_attempts_get_none() {
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn tokens_are_signed_by_a_key_vault_holds() {
+    let fake = sewers_vault::testing::FakeVault::start();
+    fake.transit_key("transit", "tokens");
+    let dir = tempfile::tempdir().unwrap();
+    let token_file = dir.path().join("vault-token");
+    std::fs::write(&token_file, sewers_vault::testing::ROOT_TOKEN).unwrap();
+    let mut config = config();
+    config.signing = Some(sewers_core::SigningConfig::VaultTransit(
+        sewers_core::VaultTransit {
+            address: fake.address().to_owned(),
+            key: "tokens".into(),
+            mount: None,
+            token_file: Some(token_file),
+        },
+    ));
+    let env = Env::new();
+    let dag = env.dag("name: d\ntasks:\n  - { id: t, run: { type: fake } }\n");
+    let sched = env
+        .scheduler("a", std::time::Duration::from_secs(30))
+        .with_identity(config.clone());
+    let run_id = sched.create_run(&dag).await.unwrap();
+    assert_eq!(sched.drive(&run_id).await.unwrap(), RunState::Success);
+
+    // The store has the key's public part only, and tokens verify with it.
+    let keys = env.store().identity_keys().await.unwrap();
+    assert_eq!(keys.len(), 1);
+    assert!(keys[0].is_held_elsewhere());
+    let ctx = env.probe.contexts().last().unwrap().clone();
+    let claims = verified(env.store(), &token_of(&ctx)).await;
+    assert_eq!(claims["sub"], "dag:d:task:t");
+    assert!(fake.signs() >= 2);
+
+    // A scheduler that can't reach the key doesn't make one of its own.
+    let without = env
+        .scheduler("b", std::time::Duration::from_secs(30))
+        .with_identity(self::config());
+    let run_id = without.create_run(&dag).await.unwrap();
+    let e = without.drive(&run_id).await.unwrap_err().to_string();
+    assert!(e.contains("held") && e.contains("signing"), "{e}");
+    assert_eq!(env.store().identity_keys().await.unwrap().len(), 1);
+}

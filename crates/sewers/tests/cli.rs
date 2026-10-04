@@ -1658,3 +1658,84 @@ fn the_example_environment_files_load() {
         );
     }
 }
+
+/// identity.signing: the key stays with a signer program; the published
+/// keys verify tasks' tokens, and rotating is the KMS's business.
+#[cfg(all(unix, feature = "process"))]
+#[test]
+fn a_held_signing_key_never_reaches_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("key.pem");
+    assert!(
+        Command::new("openssl")
+            .args(["genpkey", "-algorithm", "RSA", "-out"])
+            .arg(&key)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let signer =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/signers/openssl");
+    std::fs::write(
+        dir.path().join("env.yaml"),
+        format!(
+            "identity:\n  issuer: http://127.0.0.1:9\n  signing: {{ command: ['{}', '{}'] }}\n",
+            signer.display(),
+            key.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("d.yaml"),
+        "name: d\ntasks:\n  - { id: t, run: { type: process, command: [sh, -c, 'cat \"$SEWERS_IDENTITY_TOKEN_FILE\" > token'], cwd: . } }\n",
+    )
+    .unwrap();
+    let with_env = |args: &[&str]| {
+        sewers(dir.path())
+            .env("SEWERS_ENVIRONMENT", dir.path().join("env.yaml"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let out = with_env(&["run", "d.yaml"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = with_env(&["identity", "publish", "site"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let jwks: jsonwebtoken::jwk::JwkSet = serde_json::from_str(
+        &std::fs::read_to_string(dir.path().join("site/.well-known/jwks.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(jwks.keys.len(), 1);
+    let token = std::fs::read_to_string(dir.path().join("token")).unwrap();
+    let kid = jsonwebtoken::decode_header(&token).unwrap().kid.unwrap();
+    let jwk = jwks.find(&kid).expect("the held key is published");
+    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
+    validation.set_audience(&["http://127.0.0.1:9"]);
+    jsonwebtoken::decode::<serde_json::Value>(
+        &token,
+        &jsonwebtoken::DecodingKey::from_jwk(jwk).unwrap(),
+        &validation,
+    )
+    .unwrap();
+    // The private key isn't in the database.
+    let db = std::fs::read(dir.path().join("meta.redb")).unwrap();
+    let pem = std::fs::read_to_string(&key).unwrap();
+    let body: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
+    assert!(
+        !db.windows(32)
+            .any(|w| body.as_bytes().windows(32).any(|b| b == w))
+    );
+
+    let out = with_env(&["identity", "rotate"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("rotate it there"), "{err}");
+}

@@ -76,7 +76,8 @@ Workspace crates (see `docs/design/crate-split.md`):
 | `crates/sewers-store-redb` | `RedbStore`. |
 | `crates/sewers-store-postgres` | `PgStore` (sqlx; migrations in `migrations/`). |
 | `crates/sewers-logs` | `LogStore` backends: `LocalLogs` (attempt files) and `ObjectStoreLogs` (object_store; S3/GCS/Azure behind features). Runs `sewers_core::conformance::logs::run_all`. |
-| `crates/sewers-identity` | RSA signing keys and RS256 signatures for tasks' tokens (`generate_key`, `RsaSigner`); the scheduler and CLI use it. |
+| `crates/sewers-identity` | RSA signing keys and RS256 signatures for tasks' tokens (`generate_key`, `RsaSigner`), and keys held elsewhere (`HeldKey`: Vault Transit, signer programs); the scheduler uses it. |
+| `crates/sewers-vault` | A small blocking Vault client (JWT login, reads, Transit) for the scheduler, runners and plugins; `testing::FakeVault` (feature `testing`). No tokio. |
 | `crates/sewers-api` | REST API (axum + utoipa) over any `MetadataStore`; depends on core only. `openapi.json` is committed and checked by a test (regenerate with `cargo run -p sewers-api --example openapi > crates/sewers-api/openapi.json`). |
 | `crates/sewers-runner-process`, `crates/sewers-runner-wasm` | Runners; each owns its config schema and `prepare()`. |
 | `crates/sewers-runner-plugin` | The plugin protocol (`protocol`, no tokio), and (feature `host`) `PluginRunner`/`discover` and `remote` (the `Backend` trait and `RemoteRunner`, one poll loop per plugin). |
@@ -250,7 +251,13 @@ Tests:
   `a_pod_gets_its_identity_from_a_secret_its_job_owns` (fake) and its
   real-cluster twin; the API's `tests/identity.rs` (discovery and JWKS);
   the CLI's `tasks_get_tokens_the_published_keys_verify`; the UI's
-  `DispatchedWith`.
+  `DispatchedWith`. Keys held elsewhere (`identity.signing`):
+  `crates/sewers-identity/tests/held.rs` (fake Vault, the `examples/signers`
+  programs), the scheduler's `tokens_are_signed_by_a_key_vault_holds`, the
+  CLI's `a_held_signing_key_never_reaches_the_store`, and against a real
+  Vault `crates/sewers-identity/tests/vault.rs`, skipped unless
+  `SEWERS_TEST_VAULT` is set (`scripts/vault-test.sh` runs one in Docker;
+  here pass `VAULT_IMAGE=mirror.gcr.io/hashicorp/vault:1.20`; CI runs it).
 - The examples: every DAG in `examples/` is validated by the CLI's
   `example_dags_are_valid` (`examples/env` holds environment files,
   loaded by `the_example_environment_files_load`); `examples/lake` runs

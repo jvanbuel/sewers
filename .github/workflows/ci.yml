@@ -114,6 +114,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: scripts/keycloak-test.sh
 
+  # Tokens signed by a key Vault holds, accepted by Vault's own JWT auth.
+  vault:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: scripts/vault-test.sh
+
   # The Lean models and their proofs, and the differential tests holding
   # the Rust to them.
   proofs:

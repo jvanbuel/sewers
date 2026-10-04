@@ -18,7 +18,6 @@ serde.workspace = true
 serde_json.workspace = true
 sewers-api = { path = "../sewers-api", optional = true }
 sewers-core = { path = "../sewers-core" }
-sewers-identity = { path = "../sewers-identity" }
 sewers-logs = { path = "../sewers-logs" }
 sewers-notify = { path = "../sewers-notify", optional = true }
 sewers-runner-plugin = { path = "../sewers-runner-plugin" }

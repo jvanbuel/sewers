@@ -148,7 +148,7 @@ impl PluginRunner {
         let mut group = GroupKillGuard(child.id());
         let mut attempt = Attempt::new(config, ctx);
         if self.identity {
-            attempt = match attempt.with_identity(ctx) {
+            attempt = match crate::remote::with_identity(attempt, ctx).await {
                 Ok(a) => a,
                 Err(e) => return TaskOutcome::failed(format!("cannot issue its tokens: {e}")),
             };

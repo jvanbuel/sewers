@@ -14,6 +14,10 @@ chrono.workspace = true
 serde_json.workspace = true
 sewers-core = { path = "../sewers-core" }
 sha2.workspace = true
+sewers-vault = { path = "../sewers-vault" }
 
 [dev-dependencies]
+sewers-vault = { path = "../sewers-vault", features = ["testing"] }
+tempfile.workspace = true
+ureq = { version = "3.4", default-features = false, features = ["json"] }
 jsonwebtoken = { version = "11", default-features = false, features = ["aws_lc_rs"] }

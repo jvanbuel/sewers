@@ -114,6 +114,7 @@ pub fn context_example() -> String {
             }],
         },
         identity: None,
+        secrets: Default::default(),
     };
     let mut context = ctx.context();
     context["scratch_dir"] = "/sewers/scratch".into();

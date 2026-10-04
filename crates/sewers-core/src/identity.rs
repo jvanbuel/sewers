@@ -496,6 +496,21 @@ impl Credentials {
         env
     }
 
+    /// How the attempt logs in to Vault, with a fresh token: `None` if the
+    /// identity has no `vault`.
+    pub fn vault_login(&self) -> Result<Option<crate::secrets::VaultLogin>, String> {
+        let Some(vault) = &self.config.vault else {
+            return Ok(None);
+        };
+        let audience = vault.audience.as_deref().unwrap_or("vault");
+        Ok(Some(crate::secrets::VaultLogin {
+            address: vault.address.clone(),
+            mount: vault.mount.clone().unwrap_or_else(|| "jwt".to_owned()),
+            role: self.fill(&vault.role),
+            jwt: self.token(audience, Utc::now())?,
+        }))
+    }
+
     /// How often the files are rewritten: at half a token's life.
     pub fn refresh_every(&self) -> Duration {
         self.config.ttl() / 2
@@ -661,8 +676,9 @@ impl Drop for Refresher {
 pub mod testing {
     use super::*;
 
-    /// "Signs" by writing the claims as JSON after a counter, so tests can
-    /// read them back and tell tokens apart.
+    /// "Signs" without a key: JWT-shaped (base64url header, claims and a
+    /// dummy signature), the header counting tokens so each differs, so
+    /// tests can read the claims back and fakes can log in with them.
     pub struct FakeSigner(pub std::sync::atomic::AtomicU64);
 
     impl TokenSigner for FakeSigner {
@@ -671,20 +687,80 @@ pub mod testing {
             claims: &serde_json::Map<String, serde_json::Value>,
         ) -> Result<String, String> {
             let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(format!("{n}.{}", serde_json::Value::Object(claims.clone())))
+            let header = serde_json::json!({ "alg": "none", "n": n });
+            Ok(format!(
+                "{}.{}.fake",
+                base64url(header.to_string().as_bytes()),
+                base64url(
+                    serde_json::Value::Object(claims.clone())
+                        .to_string()
+                        .as_bytes()
+                )
+            ))
         }
+    }
+
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+    fn base64url(bytes: &[u8]) -> String {
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let n = (u32::from(chunk[0]) << 16)
+                | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+                | u32::from(*chunk.get(2).unwrap_or(&0));
+            for i in 0..=chunk.len() {
+                out.push(ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char);
+            }
+        }
+        out
+    }
+
+    fn unbase64url(text: &str) -> Vec<u8> {
+        let (mut acc, mut bits, mut out) = (0u32, 0, Vec::new());
+        for c in text.bytes() {
+            let v = ALPHABET.iter().position(|&a| a == c).expect("base64url") as u32;
+            acc = (acc << 6) | v;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push((acc >> bits) as u8);
+                acc &= (1 << bits) - 1;
+            }
+        }
+        out
     }
 
     /// The claims of a token [`FakeSigner`] made.
     pub fn claims_of(token: &str) -> serde_json::Value {
-        let (_, json) = token.split_once('.').expect("a fake token");
-        serde_json::from_str(json).expect("claims")
+        let claims = token.split('.').nth(1).expect("a fake token");
+        serde_json::from_slice(&unbase64url(claims)).expect("claims")
     }
 
     /// Credentials of an attempt of task `load` of DAG `orders`, from
     /// `issuer` with an AWS role, signed by a [`FakeSigner`].
     pub fn credentials(issuer: &str) -> Credentials {
         living(issuer, DEFAULT_TTL_SECS)
+    }
+
+    /// [`credentials`] with Vault at `address` (role `sewers-{dag}`).
+    pub fn credentials_with_vault(address: &str) -> Credentials {
+        let config: IdentityConfig = serde_yaml_ng::from_str(&format!(
+            "issuer: https://sewers.example.com\nvault: {{ address: \"{address}\", role: \"sewers-{{dag}}\" }}\n"
+        ))
+        .expect("an identity");
+        Credentials::new(
+            Arc::new(config),
+            Arc::new(FakeSigner(0.into())),
+            AttemptClaims {
+                dag: "orders".into(),
+                task: "load".into(),
+                run: "r1".into(),
+                attempt: "sewers-0123456789abcdef".into(),
+                try_number: 1,
+                partition: None,
+                outputs: Vec::new(),
+            },
+        )
     }
 
     /// [`credentials`] whose tokens live `ttl` seconds (and are refreshed

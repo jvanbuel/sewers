@@ -246,6 +246,28 @@ plugin puts them in a Secret per attempt (`<attempt_id>-identity`), owned
 by the Job, mounted at `/sewers/identity`, which `refresh` patches (so
 its account needs to create, patch and delete Secrets).
 
+## Secrets
+
+A task may name where its secrets are (`secrets:`, see the README's
+"Secrets that can't federate"). A plugin that resolves some kinds says
+which in `describe`, `"secrets": ["vault", "k8s"]`; a DAG naming a kind
+its plugin doesn't list is refused when it's loaded. The attempt then
+carries the references, never values:
+
+```json
+"secrets": {"DB_PASSWORD": {"vault": "secret/data/etl/db#password"},
+            "API_KEY": {"k8s": "etl-creds/api-key"}}
+```
+
+Give the task each as a variable, read where the task runs: `k8s` as a
+`secretKeyRef`; `vault` by logging in with the attempt's identity (its
+`vault.jwt`, `VAULT_ADDR`, `SEWERS_VAULT_ROLE` and `SEWERS_VAULT_MOUNT`;
+`sewers_vault::tasks::vault_values` does it, with
+`sewers_core::secrets::VaultLogin::from_identity`). Never put a value on
+a command line, in a log or in an answer; if one can't be read, answer
+`failed` with kind `user` (refused, not there) or `external` (Vault
+down).
+
 ## Work that outlives the scheduler: `reattach`
 
 If `run` starts work somewhere else (a Kubernetes Job, a batch service,

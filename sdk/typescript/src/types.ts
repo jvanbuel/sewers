@@ -142,6 +142,22 @@ export interface LocatedOutput {
 /** How an output is written in a DAG file. */
 export type Output = string | LocatedOutput;
 
+/** Where a secret's value is: exactly one of the fields. */
+export interface SecretRef {
+  /**
+   * A key of a Kubernetes Secret in the pod's namespace:
+   * `<secret>/<key>`. Resolved by the kubelet.
+   */
+  k8s?: string | null;
+  /**
+   * A field of a Vault secret: `<path>#<field>`, the path as `vault read`
+   * takes it (`secret/data/etl/db` for version 2 of the key-value
+   * engine, `database/creds/etl` for dynamic credentials). Read with the
+   * attempt's own Vault login (the environment's `identity.vault`).
+   */
+  vault?: string | null;
+}
+
 /** When a task may run, given how its upstreams ended. */
 export type TriggerRule =
   /** Every upstream succeeded (the default). */
@@ -189,6 +205,12 @@ export interface Task {
    * `max_retry_delay`), waiting between half and all of it.
    */
   retryExponentialBackoff?: boolean | null;
+  /**
+   * Variables whose values are secrets, by where each is: `{ vault:
+   * "<path>#<field>" }` or `{ k8s: "<secret>/<key>" }`. Resolved where
+   * the task runs; never stored or logged by sewers.
+   */
+  secrets?: Record<string, SecretRef>;
   /** How long an attempt may run before it fails as `timeout`. */
   timeout?: Duration | null;
   /** When the task may run given its upstreams' outcomes. */
@@ -413,7 +435,8 @@ const RECORDS: Record<string, RecordShape> = {
   WasmRunPreopen: { fields: { host: ["host", null], guest: ["guest", null], readOnly: ["read_only", null] } },
   WasmRun: { fields: { type: ["type", null], module: ["module", null], args: ["args", null], env: ["env", null], fuel: ["fuel", null], maxMemoryMb: ["max_memory_mb", null], preopens: ["preopens", { list: "WasmRunPreopen" }] }, tag: ["type", "wasm"] },
   LocatedOutput: { fields: { key: ["key", null], location: ["location", null] } },
-  Task: { fields: { id: ["id", null], run: ["run", "Run"], dependsOn: ["depends_on", null], maxRetryDelay: ["max_retry_delay", null], outputs: ["outputs", { list: "Output" }], pool: ["pool", null], priority: ["priority", null], retries: ["retries", null], retryDelay: ["retry_delay", null], retryExponentialBackoff: ["retry_exponential_backoff", null], timeout: ["timeout", null], triggerRule: ["trigger_rule", null] } },
+  SecretRef: { fields: { k8s: ["k8s", null], vault: ["vault", null] } },
+  Task: { fields: { id: ["id", null], run: ["run", "Run"], dependsOn: ["depends_on", null], maxRetryDelay: ["max_retry_delay", null], outputs: ["outputs", { list: "Output" }], pool: ["pool", null], priority: ["priority", null], retries: ["retries", null], retryDelay: ["retry_delay", null], retryExponentialBackoff: ["retry_exponential_backoff", null], secrets: ["secrets", { map: "SecretRef" }], timeout: ["timeout", null], triggerRule: ["trigger_rule", null] } },
   TaskDefaults: { fields: { maxRetryDelay: ["max_retry_delay", null], pool: ["pool", null], retries: ["retries", null], retryDelay: ["retry_delay", null], retryExponentialBackoff: ["retry_exponential_backoff", null], timeout: ["timeout", null] } },
   Param: { fields: { allowed: ["allowed", null], default: ["default", null], description: ["description", null] } },
   Daily: { fields: { start: ["start", null] } },
@@ -434,7 +457,7 @@ const ALIASES: Record<string, Shape> = {
 };
 
 /** The types `toWire` knows. */
-export type TypeName = "DockerRun" | "EmptyRun" | "K8sRunResources" | "K8sRun" | "ProcessRun" | "WasmRunPreopen" | "WasmRun" | "LocatedOutput" | "Task" | "TaskDefaults" | "Param" | "Daily" | "DailyPartitions" | "Hourly" | "HourlyPartitions" | "Cron" | "CronPartitions" | "StaticPartitions" | "AssetSchedule" | "Dag" | "Run" | "Output" | "Partitions" | "Schedule";
+export type TypeName = "DockerRun" | "EmptyRun" | "K8sRunResources" | "K8sRun" | "ProcessRun" | "WasmRunPreopen" | "WasmRun" | "LocatedOutput" | "SecretRef" | "Task" | "TaskDefaults" | "Param" | "Daily" | "DailyPartitions" | "Hourly" | "HourlyPartitions" | "Cron" | "CronPartitions" | "StaticPartitions" | "AssetSchedule" | "Dag" | "Run" | "Output" | "Partitions" | "Schedule";
 
 const isObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);

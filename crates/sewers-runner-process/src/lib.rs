@@ -69,6 +69,10 @@ impl TaskRunner for ProcessRunner {
         Some(sewers_core::schema::config_schema_of::<ProcessConfig>())
     }
 
+    fn secret_kinds(&self) -> &[sewers_core::SecretKind] {
+        &[sewers_core::SecretKind::Vault]
+    }
+
     fn prepare(&self, config: &mut RunConfig, base_dir: &Path) -> Result<(), ConfigError> {
         let mut spec: ProcessConfig = parse_config(config)?;
         if spec.command.is_empty() {
@@ -131,6 +135,18 @@ async fn run_process(spec: &ProcessConfig, ctx: &TaskContext) -> TaskOutcome {
         }
     };
 
+    // Read as the attempt itself, off the async threads.
+    let secrets = {
+        let ctx = ctx.clone();
+        tokio::task::spawn_blocking(move || sewers_vault::tasks::attempt_values(&ctx))
+            .await
+            .unwrap_or_else(|e| Err((FailureKind::Unknown, e.to_string())))
+    };
+    let secrets = match secrets {
+        Ok(values) => values,
+        Err((kind, reason)) => return TaskOutcome::failed_as(kind, reason),
+    };
+
     let (program, args) = spec
         .command
         .split_first()
@@ -148,6 +164,7 @@ async fn run_process(spec: &ProcessConfig, ctx: &TaskContext) -> TaskOutcome {
     cmd.args(args)
         .envs(ctx.identity_env(scratch.path()))
         .envs(&spec.env)
+        .envs(&secrets)
         .envs(ctx.env())
         .env("TMPDIR", scratch.path())
         .env("SEWERS_CONTEXT", scratch.context_file())
@@ -435,6 +452,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+    use sewers_core::SecretRef;
 
     fn cfg(yaml: &str) -> RunConfig {
         serde_yaml_ng::from_str(yaml).unwrap()
@@ -522,6 +540,7 @@ mod tests {
             params: Default::default(),
             assets: Default::default(),
             identity: None,
+            secrets: Default::default(),
         }
     }
 
@@ -668,6 +687,83 @@ mod tests {
         assert_eq!(claims_of(lines[2])["aud"], "sts.amazonaws.com");
         assert_eq!(claims_of(lines[3])["aud"], "https://sewers.example.com");
         assert!(!identity.exists(), "removed with the scratch directory");
+    }
+
+    #[tokio::test]
+    async fn a_task_gets_its_vault_secrets_read_as_itself() {
+        use sewers_vault::testing::FakeVault;
+        let fake = FakeVault::start();
+        // The DAG's role may read its own secrets only.
+        fake.role(
+            "jwt",
+            "sewers-orders",
+            "dag:orders:task:load",
+            "vault",
+            &["secret/data/orders/"],
+        );
+        fake.kv2(
+            "secret",
+            "orders/db",
+            serde_json::json!({ "password": "s3cret" }),
+        );
+        fake.kv2(
+            "secret",
+            "billing/db",
+            serde_json::json!({ "password": "not yours" }),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = ctx(dir.path(), None);
+        c.identity = Some(sewers_core::identity::testing::credentials_with_vault(
+            fake.address(),
+        ));
+        c.secrets = [(
+            "DB_PASSWORD".to_owned(),
+            SecretRef::vault("secret/data/orders/db#password"),
+        )]
+        .into();
+        let out_file = dir.path().join("seen");
+        let script = format!("printf %s \"$DB_PASSWORD\" > '{}'", out_file.display());
+        assert_eq!(run_process(&sh(&script), &c).await, TaskOutcome::Success);
+        assert_eq!(std::fs::read_to_string(&out_file).unwrap(), "s3cret");
+        assert_eq!(fake.logins().len(), 1);
+
+        // Another DAG's secret: refused, saying which, not retried.
+        let mut c = ctx(&dir.path().join("b"), None);
+        c.identity = Some(sewers_core::identity::testing::credentials_with_vault(
+            fake.address(),
+        ));
+        c.secrets = [(
+            "X".to_owned(),
+            SecretRef::vault("secret/data/billing/db#password"),
+        )]
+        .into();
+        match run_process(&sh("true"), &c).await {
+            TaskOutcome::Failed(f) => {
+                assert_eq!(f.kind, FailureKind::User, "{f:?}");
+                assert!(f.reason.contains("`X`"), "{}", f.reason);
+                assert!(!f.reason.contains("not yours"));
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // Without Vault in the environment's identity, it can't be read.
+        let mut c = ctx(&dir.path().join("c"), None);
+        c.secrets = [(
+            "X".to_owned(),
+            SecretRef::vault("secret/data/orders/db#password"),
+        )]
+        .into();
+        match run_process(&sh("true"), &c).await {
+            TaskOutcome::Failed(f) => {
+                assert_eq!(f.kind, FailureKind::User);
+                assert!(
+                    f.reason.contains("identity") && f.reason.contains("vault"),
+                    "{}",
+                    f.reason
+                );
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[tokio::test]

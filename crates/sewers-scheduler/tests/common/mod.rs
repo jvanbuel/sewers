@@ -90,6 +90,10 @@ impl TaskRunner for FakeRunner {
         parse_config::<FakeConfig>(config).map(|_| ())
     }
 
+    fn secret_kinds(&self) -> &[sewers_core::SecretKind] {
+        &[sewers_core::SecretKind::K8s, sewers_core::SecretKind::Vault]
+    }
+
     fn run<'a>(&'a self, config: &'a RunConfig, ctx: &'a TaskContext) -> RunFuture<'a> {
         Box::pin(async move {
             let cfg: FakeConfig = parse_config(config).expect("validated by prepare");

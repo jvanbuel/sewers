@@ -463,6 +463,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     return Ok(ExitCode::SUCCESS);
                 }
             };
+            warn_plaintext_secrets(dag.spec());
             println!("DAG `{}` is valid ({} tasks)", dag.name(), dag.len());
             if let Some(schedule) = &dag.spec().schedule {
                 if let Some(assets) = dag.asset_schedule() {
@@ -1365,9 +1366,22 @@ fn load_for_push(
             Ok(spec)
         };
         let spec = check().with_context(|| format!("{}", path.display()))?;
+        warn_plaintext_secrets(&spec);
         loaded.push((path.clone(), spec));
     }
     Ok(loaded)
+}
+
+/// Points out variables in `env` that look like secrets: they work, but
+/// are stored with the DAG and seen by whoever reads it.
+fn warn_plaintext_secrets(spec: &sewers::DagSpec) {
+    for (task, name) in sewers::secrets::plaintext_secrets(spec) {
+        eprintln!(
+            "warning: DAG `{}`, task `{task}`: `{name}` in env looks like a secret, in plain text; \
+             name where it is with `secrets:` instead (vault or k8s)",
+            spec.name
+        );
+    }
 }
 
 fn report_push(name: &str, before: Option<&str>, after: &str) {

@@ -1760,3 +1760,73 @@ fn a_held_signing_key_never_reaches_the_store() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("rotate it there"), "{err}");
 }
+
+/// Secret references: a process task gets its Vault secret, read as the
+/// attempt itself; the value is nowhere in the database. And plaintext
+/// secrets in `env` get a nudge.
+#[cfg(all(unix, feature = "process"))]
+#[test]
+fn a_task_reads_its_vault_secret_and_sewers_keeps_none() {
+    let fake = sewers_vault::testing::FakeVault::start();
+    fake.role(
+        "jwt",
+        "sewers-etl",
+        "dag:etl:task:load",
+        "vault",
+        &["secret/data/etl/"],
+    );
+    fake.kv2(
+        "secret",
+        "etl/db",
+        serde_json::json!({ "password": "s3cret-value" }),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("env.yaml"),
+        format!(
+            "identity:\n  issuer: http://127.0.0.1:9\n  vault: {{ address: '{}', role: 'sewers-{{dag}}' }}\n",
+            fake.address()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("etl.yaml"),
+        format!(
+            "name: etl\ntasks:\n  - id: load\n    secrets: {{ DB_PASSWORD: {{ vault: 'secret/data/etl/db#password' }} }}\n    run:\n      type: process\n      command: [sh, -c, 'printf %s \"$DB_PASSWORD\" > {}/seen']\n      env: {{ API_TOKEN: plain-text }}\n",
+            dir.path().display()
+        ),
+    )
+    .unwrap();
+    let with_env = |args: &[&str]| {
+        sewers(dir.path())
+            .env("SEWERS_ENVIRONMENT", dir.path().join("env.yaml"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let validated = with_env(&["validate", "etl.yaml"]);
+    assert!(validated.status.success());
+    let warning = String::from_utf8_lossy(&validated.stderr);
+    assert!(
+        warning.contains("API_TOKEN") && warning.contains("secrets:"),
+        "{warning}"
+    );
+    assert!(!warning.contains("DB_PASSWORD"), "{warning}");
+
+    let out = with_env(&["run", "etl.yaml"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("seen")).unwrap(),
+        "s3cret-value"
+    );
+    let db = std::fs::read(dir.path().join("meta.redb")).unwrap();
+    let db = String::from_utf8_lossy(&db);
+    assert!(!db.contains("s3cret-value"));
+    // What the attempt was dispatched with names the reference.
+    assert!(db.contains("vault secret/data/etl/db#password"));
+    assert_eq!(fake.logins()[0].1["sub"], "dag:etl:task:load");
+}

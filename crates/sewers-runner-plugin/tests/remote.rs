@@ -64,6 +64,7 @@ impl Fake {
             params: Default::default(),
             assets: Default::default(),
             identity: None,
+            secrets: Default::default(),
         }
     }
 

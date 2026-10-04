@@ -96,8 +96,8 @@ exports (the default export, or a single named one). Properties are
 `camelCase` (`maxActiveRuns`, `dependsOn`, `imagePullPolicy`); `toJSON()`
 writes them as DAG files spell them, leaving the keys of maps (`env`,
 `labels`) as you wrote them. Durations are seconds or strings like
-`"1h30m"`. `onAssets(keys, mapping?)`, `cronWindows`, `staticKeys` are
-the camel-cased helpers.
+`"1h30m"`. `onAssets(keys, mapping?)`, `cronWindows`, `staticKeys`,
+`vaultSecret`, `k8sSecret` are the camel-cased helpers.
 
 ## Inside a task
 

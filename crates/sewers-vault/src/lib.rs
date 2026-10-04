@@ -10,6 +10,9 @@ use std::time::Duration;
 #[cfg(feature = "testing")]
 pub mod testing;
 
+#[cfg(feature = "tasks")]
+pub mod tasks;
+
 /// How long one call to Vault may take.
 const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -39,6 +42,45 @@ impl std::fmt::Display for VaultError {
 }
 
 impl std::error::Error for VaultError {}
+
+impl VaultError {
+    /// Whether trying again later may help: Vault was down, or answered
+    /// oddly. Being refused, or a secret that isn't there, won't change by
+    /// itself.
+    pub fn is_retryable(&self) -> bool {
+        matches!(self, Self::Unavailable(_) | Self::Invalid(_))
+    }
+}
+
+/// Logs in once (JWT auth at `mount` as `role`, with `jwt`) and reads each
+/// `(name, path, field)`, each path once: the values by name. A field
+/// that's a string is given as is; any other value as JSON.
+pub fn resolve(
+    address: &str,
+    mount: &str,
+    role: &str,
+    jwt: &str,
+    fields: &[(String, String, String)],
+) -> Result<BTreeMap<String, String>, VaultError> {
+    let vault = Vault::new(address);
+    let token = vault.login_jwt(mount, role, jwt)?;
+    let mut read: BTreeMap<&str, serde_json::Map<String, serde_json::Value>> = BTreeMap::new();
+    let mut values = BTreeMap::new();
+    for (name, path, field) in fields {
+        if !read.contains_key(path.as_str()) {
+            read.insert(path, vault.read(&token, path)?);
+        }
+        let value = read[path.as_str()].get(field).ok_or_else(|| {
+            VaultError::NotFound(format!("{path} has no field `{field}` (for {name})"))
+        })?;
+        let value = match value {
+            serde_json::Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        values.insert(name.clone(), value);
+    }
+    Ok(values)
+}
 
 /// A Vault token. Its `Debug` doesn't show it.
 #[derive(Clone, PartialEq, Eq)]

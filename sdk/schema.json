@@ -623,6 +623,27 @@
       ],
       "description": "A DAG's `schedule`: a cron expression, `partitions`, or the assets\nwhose new materializations trigger a run."
     },
+    "SecretRef": {
+      "additionalProperties": false,
+      "description": "Where a secret's value is: exactly one of the fields.",
+      "properties": {
+        "k8s": {
+          "description": "A key of a Kubernetes Secret in the pod's namespace:\n`<secret>/<key>`. Resolved by the kubelet.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "vault": {
+          "description": "A field of a Vault secret: `<path>#<field>`, the path as `vault read`\ntakes it (`secret/data/etl/db` for version 2 of the key-value\nengine, `database/creds/etl` for dynamic credentials). Read with the\nattempt's own Vault login (the environment's `identity.vault`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "Task": {
       "additionalProperties": false,
       "description": "A task: what it runs, what it waits for, and how it is retried.",
@@ -701,6 +722,13 @@
         "run": {
           "$ref": "#/$defs/Run",
           "description": "How the task runs: a runner `type`, and its settings."
+        },
+        "secrets": {
+          "additionalProperties": {
+            "$ref": "#/$defs/SecretRef"
+          },
+          "description": "Variables whose values are secrets, by where each is: `{ vault:\n\"<path>#<field>\" }` or `{ k8s: \"<secret>/<key>\" }`. Resolved where\nthe task runs; never stored or logged by sewers.",
+          "type": "object"
         },
         "timeout": {
           "anyOf": [

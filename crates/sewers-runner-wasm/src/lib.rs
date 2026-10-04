@@ -289,6 +289,10 @@ impl WasmRunner {
 }
 
 impl TaskRunner for WasmRunner {
+    fn secret_kinds(&self) -> &[sewers_core::SecretKind] {
+        &[sewers_core::SecretKind::Vault]
+    }
+
     fn kind(&self) -> &str {
         "wasm"
     }
@@ -335,6 +339,11 @@ fn execute(
     stop: Arc<AtomicBool>,
 ) -> anyhow::Result<TaskOutcome> {
     let log = OutputFile::new(ctx.create_log_file().context("cannot open log file")?);
+    // Read as the attempt itself, before the guest exists.
+    let secrets = match sewers_vault::tasks::attempt_values(ctx) {
+        Ok(values) => values,
+        Err((kind, reason)) => return Ok(TaskOutcome::failed_as(kind, reason)),
+    };
     // The attempt's own directory, the guest's first preopen; removed when
     // this returns, however the guest ended.
     let scratch = Scratch::create(ctx, Path::new(GUEST_SCRATCH)).with_context(|| {
@@ -354,6 +363,7 @@ fn execute(
         .args(&spec.args)
         .envs(&ctx.identity_env(Path::new(GUEST_SCRATCH)))
         .envs(&spec.env.iter().collect::<Vec<_>>())
+        .envs(&secrets.iter().collect::<Vec<_>>())
         .envs(&ctx.env())
         .env("TMPDIR", GUEST_SCRATCH)
         .env("SEWERS_CONTEXT", format!("{GUEST_SCRATCH}/context.json"))
@@ -562,6 +572,7 @@ mod tests {
                 params: Default::default(),
                 assets: Default::default(),
                 identity: None,
+                secrets: Default::default(),
             }
         }
     }
@@ -684,6 +695,54 @@ mod tests {
         expected["scratch_dir"] = "/sewers".into();
         assert_eq!(context, expected);
         assert!(!ctx.scratch_dir().exists(), "removed when the attempt ends");
+    }
+
+    #[tokio::test]
+    async fn a_guest_gets_its_vault_secrets() {
+        let fake = sewers_vault::testing::FakeVault::start();
+        fake.role(
+            "jwt",
+            "sewers-orders",
+            "dag:orders:task:load",
+            "vault",
+            &["secret/data/orders/"],
+        );
+        fake.kv2(
+            "secret",
+            "orders/db",
+            serde_json::json!({ "password": "s3cret" }),
+        );
+        let f = Fixture::new();
+        let mut ctx = f.ctx(None);
+        ctx.identity = Some(sewers_core::identity::testing::credentials_with_vault(
+            fake.address(),
+        ));
+        ctx.secrets = [(
+            "DB_PASSWORD".to_owned(),
+            sewers_core::SecretRef::vault("secret/data/orders/db#password"),
+        )]
+        .into();
+        let out = f.runner.run_config(&f.spec("env", ENV), &ctx).await;
+        assert_eq!(out, TaskOutcome::Success);
+        let log = std::fs::read_to_string(&ctx.log_path).unwrap();
+        let env: BTreeMap<&str, &str> = log
+            .split('\0')
+            .filter_map(|kv| kv.split_once('='))
+            .collect();
+        assert_eq!(env.get("DB_PASSWORD"), Some(&"s3cret"));
+
+        // One it may not read fails the attempt before the guest starts.
+        ctx.secrets = [(
+            "X".to_owned(),
+            sewers_core::SecretRef::vault("secret/data/billing/db#password"),
+        )]
+        .into();
+        match f.runner.run_config(&f.spec("env", ENV), &ctx).await {
+            TaskOutcome::Failed(failure) => {
+                assert_eq!(failure.kind, sewers_core::FailureKind::User, "{failure:?}");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[tokio::test]

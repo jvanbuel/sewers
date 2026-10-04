@@ -15,9 +15,11 @@ from sewers import (
     empty,
     hourly,
     k8s,
+    k8s_secret,
     on_assets,
     process,
     static_keys,
+    vault_secret,
 )
 
 
@@ -51,6 +53,24 @@ class DagTest(unittest.TestCase):
                         "retries": 5,
                     },
                 ],
+            },
+        )
+
+    def test_secrets_are_references(self) -> None:
+        d = dag("etl")
+        d.task(
+            "load",
+            k8s("etl:1.4"),
+            secrets={
+                "DB_PASSWORD": vault_secret("secret/data/etl/db", "password"),
+                "apiKey": k8s_secret("etl-creds", "api-key"),
+            },
+        )
+        self.assertEqual(
+            d.to_dict()["tasks"][0]["secrets"],
+            {
+                "DB_PASSWORD": {"vault": "secret/data/etl/db#password"},
+                "apiKey": {"k8s": "etl-creds/api-key"},
             },
         )
 

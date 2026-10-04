@@ -122,3 +122,63 @@ fn transit_signs_with_the_latest_version_and_rotates() {
         Err(VaultError::Denied(_))
     ));
 }
+
+#[test]
+fn an_attempts_fields_are_read_with_one_login() {
+    let (fake, _) = fake();
+    let fields = [
+        (
+            "DB_PASSWORD".to_owned(),
+            "secret/data/etl/db".to_owned(),
+            "password".to_owned(),
+        ),
+        (
+            "DB_USER".to_owned(),
+            "secret/data/etl/db".to_owned(),
+            "user".to_owned(),
+        ),
+        (
+            "DYN".to_owned(),
+            "database/creds/etl".to_owned(),
+            "password".to_owned(),
+        ),
+    ];
+    let values = sewers_vault::resolve(
+        fake.address(),
+        "jwt",
+        "sewers-etl",
+        &jwt("dag:etl:task:load", "vault"),
+        &fields,
+    )
+    .unwrap();
+    assert_eq!(values["DB_PASSWORD"], "s3cret");
+    assert_eq!(values["DB_USER"], "etl");
+    assert_eq!(values["DYN"], "dyn");
+    assert_eq!(fake.logins().len(), 1);
+    assert_eq!(
+        fake.reads(),
+        ["secret/data/etl/db", "database/creds/etl"],
+        "each path once"
+    );
+
+    // A field that isn't there names the variable, and isn't worth a retry.
+    let missing = [(
+        "X".to_owned(),
+        "secret/data/etl/db".to_owned(),
+        "nope".to_owned(),
+    )];
+    let e = sewers_vault::resolve(
+        fake.address(),
+        "jwt",
+        "sewers-etl",
+        &jwt("dag:etl:task:load", "vault"),
+        &missing,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(e, VaultError::NotFound(ref m) if m.contains("nope")),
+        "{e:?}"
+    );
+    assert!(!e.is_retryable());
+    assert!(VaultError::Unavailable("down".into()).is_retryable());
+}

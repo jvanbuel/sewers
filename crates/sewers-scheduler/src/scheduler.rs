@@ -1276,6 +1276,7 @@ impl<S: MetadataStore> RunDriver<S> {
                     .collect(),
             },
             identity: None,
+            secrets: spec.secrets.clone(),
         };
         if let Some(issuer) = &self.sched.identity {
             let claims = sewers_core::AttemptClaims {
@@ -1312,6 +1313,14 @@ impl<S: MetadataStore> RunDriver<S> {
             sewers_core::dispatch_record(&self.dag.spec().tasks[pos].run.kind, &config);
         if let Some(identity) = &ctx.identity {
             record["identity"] = identity.summary();
+        }
+        if !ctx.secrets.is_empty() {
+            record["secrets"] = ctx
+                .secrets
+                .iter()
+                .map(|(name, r)| (name.clone(), r.describe().into()))
+                .collect::<serde_json::Map<_, _>>()
+                .into();
         }
         self.transition(pos, TaskState::Running, move |ti| {
             ti.try_number = try_number;

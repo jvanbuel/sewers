@@ -79,6 +79,10 @@ pub struct Describe {
     /// `refresh` calls). Without it, attempts get none.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub identity: bool,
+    /// The kinds of secret references it resolves for its tasks (see
+    /// [`AttemptContext::secrets`]); a DAG naming another kind is refused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secrets: Vec<sewers_core::SecretKind>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -129,6 +133,13 @@ pub struct AttemptContext {
     /// The attempt's identity, for plugins that deliver one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<AttemptIdentity>,
+    /// The task's secrets, by variable: where each value is (never the
+    /// value). Resolve them where the task runs: `k8s` as a
+    /// `secretKeyRef`, `vault` with the attempt's own login
+    /// (`sewers_vault::tasks::vault_values`, with
+    /// `sewers_core::secrets::VaultLogin::from_identity`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secrets: BTreeMap<String, sewers_core::SecretRef>,
 }
 
 /// An attempt's tokens, and the variables pointing at them.
@@ -173,6 +184,7 @@ impl Attempt {
                 env: ctx.env().into_iter().collect(),
                 sewers_context: ctx.context(),
                 identity: None,
+                secrets: ctx.secrets.clone(),
             },
         }
     }
@@ -339,6 +351,7 @@ mod tests {
             params: Default::default(),
             assets: Default::default(),
             identity: None,
+            secrets: Default::default(),
         };
         let a = Attempt::new(&RunConfig::new(), &ctx);
         assert_eq!(a.context.sewers_context, ctx.context());
@@ -366,6 +379,7 @@ mod tests {
             params: Default::default(),
             assets: Default::default(),
             identity: None,
+            secrets: Default::default(),
         };
         // None to give.
         let a = Attempt::new(&RunConfig::new(), &ctx)

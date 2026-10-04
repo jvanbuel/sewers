@@ -314,7 +314,21 @@ Each test-first, as usual.
    scheduler's signer hands each to a writer that logs them in batches,
    flushed before a run's driver returns), shown by the API
    (`/runs/{run}/tokens`), the CLI (`identity tokens`) and the run page.
-5. **Secret references** for Kubernetes and Vault.
+5. **Secret references.** Done. A task's `secrets:` names each value's
+   place (`sewers_core::secrets::SecretRef`: `vault: <path>#<field>` or
+   `k8s: <secret>/<key>`), checked at load against what its runner
+   resolves (`TaskRunner::secret_kinds`, plugins' `describe`), never
+   alongside a same-named `env` variable. Runners get the references
+   (`TaskContext::secrets`, the protocol's `AttemptContext::secrets`)
+   and read Vault's as the attempt (`Credentials::vault_login`,
+   `sewers_vault::tasks`): process and Wasm in the scheduler's runner,
+   Docker and Kubernetes in their plugins (a private env file; the
+   attempt's identity Secret, not the Job). The attempt's record names
+   the references. `validate` and `push` warn about plaintext
+   secret-looking `env` variables. Decided: Vault is read by the runner
+   with the attempt's own login rather than by a Vault agent beside the
+   task: no sidecar to run, the same for every runner, and the value
+   reaches only the task's environment.
 
 ## Open questions
 

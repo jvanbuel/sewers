@@ -56,6 +56,7 @@ impl Cluster {
             params: Default::default(),
             assets: Default::default(),
             identity: None,
+            secrets: Default::default(),
         }
     }
 
@@ -302,6 +303,78 @@ async fn a_pod_gets_its_identity_from_a_secret_its_job_owns() {
         "{} patches",
         c.counter("patched")
     );
+}
+
+#[tokio::test]
+async fn a_pod_gets_secrets_from_kubernetes_and_vault_none_in_its_job() {
+    let fake = sewers_vault::testing::FakeVault::start();
+    fake.role(
+        "jwt",
+        "sewers-orders",
+        "dag:orders:task:load",
+        "vault",
+        &["secret/data/orders/"],
+    );
+    fake.kv2(
+        "secret",
+        "orders/db",
+        serde_json::json!({ "password": "s3cret-value" }),
+    );
+    let c = Cluster::new();
+    let mut ctx = c.ctx(Some(Duration::from_secs(600)));
+    ctx.identity = Some(sewers_core::identity::testing::credentials_with_vault(
+        fake.address(),
+    ));
+    ctx.secrets = [
+        (
+            "API_KEY".to_owned(),
+            sewers_core::SecretRef::k8s("etl-creds/api-key"),
+        ),
+        (
+            "DB_PASSWORD".to_owned(),
+            sewers_core::SecretRef::vault("secret/data/orders/db#password"),
+        ),
+    ]
+    .into();
+    let config = c.config(r#"{"image":"fake/ok"}"#);
+    assert_eq!(c.plugin.run(&config, &ctx).await, TaskOutcome::Success);
+    let job = c.job(&ctx).unwrap();
+    assert!(
+        !job.to_string().contains("s3cret-value"),
+        "never in the Job"
+    );
+    let pod = &job["manifest"]["spec"]["template"]["spec"];
+    let env = pod["containers"][0]["env"].as_array().unwrap();
+    let var = |name: &str| env.iter().find(|e| e["name"] == name).unwrap().clone();
+    assert_eq!(
+        var("API_KEY")["valueFrom"],
+        serde_json::json!({ "secretKeyRef": { "name": "etl-creds", "key": "api-key" } })
+    );
+    let identity = format!("{}-identity", ctx.attempt_id());
+    assert_eq!(
+        var("DB_PASSWORD")["valueFrom"],
+        serde_json::json!({ "secretKeyRef": { "name": identity, "key": "secret-DB_PASSWORD" } })
+    );
+    // The value is in the attempt's own Secret, which the Job owns...
+    let secret: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(c.kube(&format!("secrets/{identity}.json"))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(secret["stringData"]["secret-DB_PASSWORD"], "s3cret-value");
+    // ...but not among the files mounted at /sewers/identity.
+    let volume = pod["volumes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["name"] == "sewers-identity")
+        .unwrap();
+    let mounted: Vec<&str> = volume["secret"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(mounted, ["token.jwt", "vault.jwt"]);
 }
 
 #[tokio::test]

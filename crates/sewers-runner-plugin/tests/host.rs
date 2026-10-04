@@ -78,6 +78,7 @@ fn ctx(dir: &Path, timeout: Option<Duration>) -> TaskContext {
         params: Default::default(),
         assets: Default::default(),
         identity: None,
+        secrets: Default::default(),
     }
 }
 
@@ -211,6 +212,53 @@ async fn a_run_gets_the_attempt_and_its_log_is_stderr() {
     assert_eq!(request["context"]["attempt_id"], ctx.attempt_id());
     assert_eq!(request["context"]["env"]["SEWERS_TASK_ID"], "load");
     assert_eq!(request["config"]["mode"], "ok");
+}
+
+#[tokio::test]
+async fn a_plugin_resolves_the_kinds_of_secrets_it_says() {
+    let dir = tempfile::tempdir().unwrap();
+    let load = |plugin: &PluginRunner| {
+        let mut registry = sewers_core::RunnerRegistry::new();
+        registry.register_arc(std::sync::Arc::new(plugin.clone()));
+        sewers_core::Dag::from_yaml_str(
+            "name: d\ntasks:\n  - { id: t, secrets: { DB: { vault: 'kv/data/db#pw' } }, run: { type: echo, mode: ok } }\n",
+            dir.path(),
+            &registry,
+        )
+    };
+    // Not unless it says so.
+    let err = load(&echo(dir.path())).unwrap_err().to_string();
+    assert!(err.contains("can't resolve `vault` secrets"), "{err}");
+
+    let script = ECHO.replace(
+        r#"{"protocol":1,"reattach":true}"#,
+        r#"{"protocol":1,"secrets":["vault","k8s"]}"#,
+    );
+    let path = write_plugin(dir.path(), "sewers-runner-echo", &script);
+    let plugin = unbusy(|| PluginRunner::load("echo", &path)).unwrap();
+    assert_eq!(
+        plugin.secret_kinds(),
+        [sewers_core::SecretKind::Vault, sewers_core::SecretKind::K8s]
+    );
+    load(&plugin).unwrap();
+    // The attempt carries the references, for the plugin to resolve.
+    let mut c = ctx(dir.path(), None);
+    c.secrets = [(
+        "DB".to_owned(),
+        sewers_core::SecretRef::vault("kv/data/db#pw"),
+    )]
+    .into();
+    assert_eq!(
+        plugin.run(&config(r#"{"mode":"ok"}"#), &c).await,
+        TaskOutcome::Success
+    );
+    let request: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join("run.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        request["context"]["secrets"],
+        serde_json::json!({ "DB": { "vault": "kv/data/db#pw" } })
+    );
 }
 
 #[tokio::test]

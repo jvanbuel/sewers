@@ -27,7 +27,7 @@ for plugin in sewers-runner-k8s sewers-runner-docker; do
     forbid "$plugin" 'sewers-scheduler|sewers-api|tokio|clap' || status=1
 done
 # The Vault client is blocking, for plugins without a runtime.
-forbid sewers-vault 'tokio|sewers-core|sewers-scheduler' || status=1
+forbid sewers-vault 'tokio|sewers-scheduler' || status=1
 # Signing is pure: keys in, tokens out.
 forbid sewers-identity 'tokio|sewers-scheduler|sewers-api|redb|sqlx|clap' || status=1
 # Notifications only need the store and an HTTP client.

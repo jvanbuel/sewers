@@ -584,6 +584,7 @@ mod tests {
             params: Default::default(),
             assets: Default::default(),
             identity: None,
+            secrets: Default::default(),
         }
     }
 
@@ -634,6 +635,7 @@ mod tests {
             params: Default::default(),
             assets: Default::default(),
             identity: None,
+            secrets: Default::default(),
         };
         let config = RunConfig::new();
         let slow = runner.backend();

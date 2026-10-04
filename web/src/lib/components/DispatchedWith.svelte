@@ -46,6 +46,12 @@
 		if (key === 'env' && value && typeof value === 'object' && !Array.isArray(value)) {
 			return `${Object.keys(value).join(', ')} (values not recorded)`;
 		}
+		// Where each secret was: sewers never had their values.
+		if (key === 'secrets' && value && typeof value === 'object' && !Array.isArray(value)) {
+			return Object.entries(value)
+				.map(([name, from]) => `${name} from ${from}`)
+				.join(', ');
+		}
 		return typeof value === 'string' ? value : JSON.stringify(value);
 	}
 </script>

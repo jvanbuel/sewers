@@ -48,6 +48,7 @@ remote = ["dep:reqwest", "dep:sewers-notify"]
 ui = ["api", "sewers-api/ui"]
 
 [dev-dependencies]
+sewers-vault = { path = "../sewers-vault", features = ["testing"] }
 jsonwebtoken = { version = "11", default-features = false, features = ["aws_lc_rs"] }
 serde_json.workspace = true
 sqlx.workspace = true

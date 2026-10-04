@@ -66,6 +66,8 @@ pub struct PluginRunner {
     schema: Option<serde_json::Value>,
     /// Whether it hands attempts their identity.
     identity: bool,
+    /// The kinds of secrets it resolves.
+    secrets: Vec<sewers_core::SecretKind>,
     /// Version 2: the plugin submits, the scheduler waits.
     remote: Option<Arc<RemoteRunner<ProcessBackend>>>,
 }
@@ -113,6 +115,7 @@ impl PluginRunner {
             reattach: d.reattach || remote.is_some(),
             schema: d.schema,
             identity: d.identity,
+            secrets: d.secrets,
             remote,
         })
     }
@@ -347,6 +350,10 @@ fn call_sync<T: DeserializeOwned>(
 impl TaskRunner for PluginRunner {
     fn kind(&self) -> &str {
         &self.kind
+    }
+
+    fn secret_kinds(&self) -> &[sewers_core::SecretKind] {
+        &self.secrets
     }
 
     fn reattaches(&self) -> bool {

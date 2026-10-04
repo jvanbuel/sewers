@@ -1028,6 +1028,36 @@ shared host run as one Unix user and can read each other's token files:
 there the host is the boundary (see `docs/design/no-ghosts.md`);
 Docker, Kubernetes and Wasm keep each task's tokens its own.
 
+### Secrets that can't federate
+
+A database password or an API key that no token can replace stays where
+it is, in Vault or a Kubernetes Secret, and a task names where:
+
+```yaml
+tasks:
+  - id: load
+    secrets:
+      DB_PASSWORD: { vault: "secret/data/etl/db#password" }   # <path>#<field>
+      API_KEY: { k8s: "etl-creds/api-key" }                   # <secret>/<key>
+    run: { type: k8s, image: ghcr.io/acme/etl:1.4 }
+```
+
+The value is read **where the task runs**, as the task: `vault` with the
+attempt's own Vault login (its token, the environment's `identity.vault`
+role, so the DAG's Vault policy decides what it may read), `k8s` by the
+kubelet from a `secretKeyRef`. sewers stores and logs only where each
+secret is (the run page shows `DB_PASSWORD from vault …`), never a
+value. Each runner resolves the kinds it can: `process`, `wasm` and
+`docker` read Vault (Docker through a private env file, never on a
+command line); `k8s` reads both, keeping Vault's values in the attempt's
+own Secret beside its tokens, so they're never in the Job. A DAG naming
+a kind its runner can't resolve, or a variable that is also in its
+`env`, is refused when it's loaded. Reading fails the attempt before the
+task starts: as the task's fault (not retried) when Vault refuses or the
+field isn't there, as external when Vault is down. Plain text in `env:`
+keeps working; `validate` and `push` warn about variables whose names
+look like secrets (`*_PASSWORD`, `*TOKEN`, `*_SECRET`, `API_KEY`, …).
+
 ### No orphaned task processes
 
 On timeout or cancellation sewers stops the task's whole process group,
@@ -1096,9 +1126,6 @@ to `run()` for each attempt. A store implementation should pass
 
 ## Not yet implemented
 
-- Secret references resolved at the target (a Kubernetes `secretKeyRef`,
-  Vault), for systems that can't federate: proposed in
-  docs/design/no-ghosts.md.
 - Killing task processes that both leave their process group and clear
   their environment (or change user), on a timeout or cancellation, or
   any on macOS; on scheduler death the service's control group or

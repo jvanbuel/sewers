@@ -31,6 +31,7 @@ import type {
   HourlyPartitions,
   Mapping,
   Run,
+  SecretRef,
   StaticPartitions,
   Task,
   TaskOptions,
@@ -148,6 +149,17 @@ export function cronWindows(schedule: string, start: string): CronPartitions {
 /** A fixed list of partitions. */
 export function staticKeys(...keys: string[]): StaticPartitions {
   return { static: keys };
+}
+
+/** A secret in Vault: `field` of the secret at `path` (as `vault read`
+ *  takes it), read where the task runs with its own Vault login. */
+export function vaultSecret(path: string, field: string): SecretRef {
+  return { vault: `${path}#${field}` };
+}
+
+/** A key of a Kubernetes Secret in the pod's namespace, read by the kubelet. */
+export function k8sSecret(secret: string, key: string): SecretRef {
+  return { k8s: `${secret}/${key}` };
 }
 
 /** A schedule: a run when all of `assets` have new materializations. */

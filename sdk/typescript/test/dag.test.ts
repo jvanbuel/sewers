@@ -9,9 +9,11 @@ import {
   empty,
   hourly,
   k8s,
+  k8sSecret,
   onAssets,
   process,
   staticKeys,
+  vaultSecret,
 } from "../src/index.ts";
 
 test("a DAG is its tasks and options", () => {
@@ -126,4 +128,18 @@ test("the JSON is a copy", () => {
   d.task("t", empty());
   d.toJSON().tasks.length = 0;
   assert.equal(d.toJSON().tasks.length, 1);
+});
+
+test("secrets are references, their names kept as written", () => {
+  const d = dag("etl");
+  d.task("load", k8s({ image: "etl:1.4" }), {
+    secrets: {
+      DB_PASSWORD: vaultSecret("secret/data/etl/db", "password"),
+      apiKey: k8sSecret("etl-creds", "api-key"),
+    },
+  });
+  assert.deepEqual(d.toJSON().tasks[0].secrets, {
+    DB_PASSWORD: { vault: "secret/data/etl/db#password" },
+    apiKey: { k8s: "etl-creds/api-key" },
+  });
 });

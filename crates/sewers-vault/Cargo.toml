@@ -10,12 +10,15 @@ publish.workspace = true
 [features]
 # `testing::FakeVault`, a Vault in a thread, for other crates' tests.
 testing = ["dep:aws-lc-rs", "dep:base64"]
+# Resolving tasks' Vault secrets (`secrets`), for runners and plugins.
+tasks = ["dep:sewers-core"]
 
 [dependencies]
 aws-lc-rs = { version = "1.18", optional = true }
 base64 = { workspace = true, optional = true }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 serde_json.workspace = true
+sewers-core = { path = "../sewers-core", optional = true }
 ureq = { version = "3.4", default-features = false, features = ["json", "rustls-no-provider", "platform-verifier"] }
 
 [dev-dependencies]

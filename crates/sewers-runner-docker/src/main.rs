@@ -58,6 +58,7 @@ fn main() {
         "describe" => answer(&Describe {
             protocol: 2,
             identity: true,
+            secrets: vec![sewers_core::SecretKind::Vault],
             schema: Some(config_schema()),
             reattach: true,
             poll_ms: std::env::var("SEWERS_DOCKER_POLL_MS")
@@ -154,7 +155,40 @@ const CONTEXT_FILE: &str = "/sewers/context/context.json";
 const SCRATCH: &str = "/sewers/scratch";
 
 /// `docker create` arguments for the attempt.
-fn create_args(c: &Config, a: &Attempt) -> Vec<String> {
+/// The attempt's Vault secrets, read with its own login.
+fn secret_values(a: &Attempt) -> Result<BTreeMap<String, String>, (FailureKind, String)> {
+    let login = a
+        .context
+        .identity
+        .as_ref()
+        .and_then(|i| sewers_core::secrets::VaultLogin::from_identity(&i.env, &i.files));
+    sewers_vault::tasks::vault_values(&a.context.secrets, login)
+}
+
+/// Writes `values` as a docker env file only its owner can read.
+fn write_env_file(values: &BTreeMap<String, String>, path: &Path) -> Result<(), String> {
+    use std::io::Write;
+    let mut text = String::new();
+    for (name, value) in values {
+        if value.contains('\n') {
+            return Err(format!(
+                "secret `{name}` spans lines, which docker can't pass as a variable"
+            ));
+        }
+        text += &format!("{name}={value}\n");
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options
+        .open(path)
+        .map_err(|e| format!("cannot write the secrets' env file: {e}"))?;
+    file.write_all(text.as_bytes())
+        .map_err(|e| format!("cannot write the secrets' env file: {e}"))
+}
+
+fn create_args(c: &Config, a: &Attempt, env_file: Option<&Path>) -> Vec<String> {
     let ctx = &a.context;
     let mut args: Vec<String> = vec!["create".into(), "--name".into(), ctx.attempt_id.clone()];
     for label in [
@@ -179,8 +213,14 @@ fn create_args(c: &Config, a: &Attempt) -> Vec<String> {
     if !ctx.sewers_context.is_null() {
         env.insert("SEWERS_CONTEXT".into(), CONTEXT_FILE.into());
     }
+    // Secrets come from the env file (`-e` would win over it).
     for (k, v) in env {
-        args.extend(["-e".into(), format!("{k}={v}")]);
+        if !a.context.secrets.contains_key(&k) {
+            args.extend(["-e".into(), format!("{k}={v}")]);
+        }
+    }
+    if let Some(file) = env_file {
+        args.extend(["--env-file".into(), file.display().to_string()]);
     }
     let mut flag = |name: &str, value: Option<String>| {
         if let Some(v) = value {
@@ -213,9 +253,30 @@ fn submit(attempt: Attempt) -> SubmitResult {
     };
     sweep();
     let name = &attempt.context.attempt_id;
-    let args = create_args(&c, &attempt);
+    let secrets = match secret_values(&attempt) {
+        Ok(values) => values,
+        Err((kind, reason)) => return refused(kind, reason),
+    };
+    // The values go in a file only this user reads, gone once the
+    // container is created: never on a command line.
+    let env_file =
+        std::env::temp_dir().join(format!("sewers-docker-env-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_file(&env_file);
+    if !secrets.is_empty()
+        && let Err(e) = write_env_file(&secrets, &env_file)
+    {
+        let _ = std::fs::remove_file(&env_file);
+        return refused(FailureKind::User, e);
+    }
+    let args = create_args(
+        &c,
+        &attempt,
+        (!secrets.is_empty()).then_some(env_file.as_path()),
+    );
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let out = match docker(&args) {
+    let created = docker(&args);
+    let _ = std::fs::remove_file(&env_file);
+    let out = match created {
         Ok(out) => out,
         Err(e) => return refused(FailureKind::External, e),
     };

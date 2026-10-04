@@ -84,6 +84,7 @@ fn main() {
         "describe" => answer(&Describe {
             protocol: 2,
             identity: true,
+            secrets: vec![sewers_core::SecretKind::K8s, sewers_core::SecretKind::Vault],
             schema: Some(config_schema()),
             reattach: true,
             poll_ms: std::env::var("SEWERS_K8S_POLL_MS")
@@ -172,6 +173,11 @@ const CONTEXT_DIR: &str = "/sewers/context";
 const CONTEXT_ANNOTATION: &str = "sewers.dev/context";
 const IDENTITY_DIR: &str = sewers_runner_plugin::protocol::IDENTITY_DIR;
 
+/// Where a Vault secret's value is in the attempt's identity Secret.
+fn vault_key(variable: &str) -> String {
+    format!("secret-{variable}")
+}
+
 /// The Secret holding an attempt's identity files.
 fn identity_secret(attempt_id: &str) -> String {
     format!("{attempt_id}-identity")
@@ -213,10 +219,23 @@ fn manifest(c: &Config, attempt: &Attempt) -> Value {
             format!("{CONTEXT_DIR}/context.json"),
         );
     }
-    let env: Vec<Value> = env
+    // Secrets by reference: the kubelet reads them, the Job never has
+    // them. Vault's are in the attempt's own Secret.
+    let mut env: Vec<Value> = env
         .into_iter()
+        .filter(|(name, _)| !ctx.secrets.contains_key(name))
         .map(|(name, value)| json!({ "name": name, "value": value }))
         .collect();
+    for (name, reference) in &ctx.secrets {
+        let (secret, key) = match reference.k8s_parts() {
+            Some((secret, key)) => (secret.to_owned(), key.to_owned()),
+            None => (identity_secret(&ctx.attempt_id), vault_key(name)),
+        };
+        env.push(json!({
+            "name": name,
+            "valueFrom": { "secretKeyRef": { "name": secret, "key": key } },
+        }));
+    }
 
     let mut container = json!({ "name": CONTAINER, "image": c.image, "env": env });
     if !c.command.is_empty() {
@@ -253,7 +272,14 @@ fn manifest(c: &Config, attempt: &Attempt) -> Value {
             "name": "sewers-identity",
             // Readable by whichever user the task runs as: the pod is what
             // keeps them the task's own.
-            "secret": { "secretName": identity_secret(&ctx.attempt_id), "defaultMode": 0o444 },
+            // Only the token files: not the Vault secrets kept beside them.
+            "secret": {
+                "secretName": identity_secret(&ctx.attempt_id),
+                "defaultMode": 0o444,
+                "items": ctx.identity.as_ref().map(|i| {
+                    i.files.keys().map(|f| json!({ "key": f, "path": f })).collect::<Vec<_>>()
+                }),
+            },
         }));
         mounts.push(
             json!({ "name": "sewers-identity", "mountPath": IDENTITY_DIR, "readOnly": true }),
@@ -386,11 +412,23 @@ fn submit(attempt: Attempt) -> SubmitResult {
     };
     let k = Kubectl::new(&c);
     let name = &attempt.context.attempt_id;
+    // Vault's secrets read as the attempt itself, kept beside its tokens.
+    let login = attempt
+        .context
+        .identity
+        .as_ref()
+        .and_then(|i| sewers_core::secrets::VaultLogin::from_identity(&i.env, &i.files));
+    let values = match sewers_vault::tasks::vault_values(&attempt.context.secrets, login) {
+        Ok(values) => values,
+        Err((kind, reason)) => return refused(kind, reason),
+    };
     // The identity's Secret first, so the pod finds it.
-    if let Some(identity) = &attempt.context.identity
-        && let Err(e) = apply_identity(&k, name, &identity.files)
-    {
-        return refused(FailureKind::External, e);
+    if let Some(identity) = &attempt.context.identity {
+        let mut data = identity.files.clone();
+        data.extend(values.into_iter().map(|(n, v)| (vault_key(&n), v)));
+        if let Err(e) = apply_identity(&k, name, &data) {
+            return refused(FailureKind::External, e);
+        }
     }
     let body = serde_json::to_vec(&manifest(&c, &attempt)).expect("serialisable");
     match k.call(&["create", "-f", "-", "-o", "json"], Some(&body)) {

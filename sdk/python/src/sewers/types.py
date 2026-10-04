@@ -19,6 +19,7 @@ __all__ = [
     "Duration",
     "LocatedOutput",
     "Output",
+    "SecretRef",
     "TriggerRule",
     "Task",
     "TaskOptions",
@@ -187,6 +188,19 @@ Output: TypeAlias = str | LocatedOutput
 """How an output is written in a DAG file."""
 
 
+class SecretRef(TypedDict):
+    """Where a secret's value is: exactly one of the fields."""
+
+    #: A key of a Kubernetes Secret in the pod's namespace:
+    #: `<secret>/<key>`. Resolved by the kubelet.
+    k8s: NotRequired[str | None]
+    #: A field of a Vault secret: `<path>#<field>`, the path as `vault read`
+    #: takes it (`secret/data/etl/db` for version 2 of the key-value
+    #: engine, `database/creds/etl` for dynamic credentials). Read with the
+    #: attempt's own Vault login (the environment's `identity.vault`).
+    vault: NotRequired[str | None]
+
+
 TriggerRule: TypeAlias = Literal[
     "all_success",
     "all_done",
@@ -233,6 +247,10 @@ class Task(TypedDict):
     #: Double the retry delay after each failed attempt (up to
     #: `max_retry_delay`), waiting between half and all of it.
     retry_exponential_backoff: NotRequired[bool | None]
+    #: Variables whose values are secrets, by where each is: `{ vault:
+    #: "<path>#<field>" }` or `{ k8s: "<secret>/<key>" }`. Resolved where
+    #: the task runs; never stored or logged by sewers.
+    secrets: NotRequired[dict[str, SecretRef]]
     #: How long an attempt may run before it fails as `timeout`.
     timeout: NotRequired[Duration | None]
     #: When the task may run given its upstreams' outcomes.
@@ -262,6 +280,10 @@ class TaskOptions(TypedDict):
     #: Double the retry delay after each failed attempt (up to
     #: `max_retry_delay`), waiting between half and all of it.
     retry_exponential_backoff: NotRequired[bool | None]
+    #: Variables whose values are secrets, by where each is: `{ vault:
+    #: "<path>#<field>" }` or `{ k8s: "<secret>/<key>" }`. Resolved where
+    #: the task runs; never stored or logged by sewers.
+    secrets: NotRequired[dict[str, SecretRef]]
     #: How long an attempt may run before it fails as `timeout`.
     timeout: NotRequired[Duration | None]
     #: When the task may run given its upstreams' outcomes.

@@ -41,6 +41,7 @@ from .types import (
     HourlyPartitions,
     Mapping,
     Run,
+    SecretRef,
     StaticPartitions,
     Task,
     TaskDefaults,
@@ -68,8 +69,10 @@ __all__ = [
     "hourly",
     "k8s",
     "on_assets",
+    "k8s_secret",
     "process",
     "static_keys",
+    "vault_secret",
     "wasm",
 ]
 
@@ -200,6 +203,18 @@ def cron_windows(schedule: str, start: str) -> CronPartitions:
 def static_keys(*keys: str) -> StaticPartitions:
     """A fixed list of partitions."""
     return {"static": list(keys)}
+
+
+def vault_secret(path: str, field: str) -> SecretRef:
+    """A secret in Vault: ``field`` of the secret at ``path`` (as ``vault
+    read`` takes it), read where the task runs with its own Vault login."""
+    return {"vault": f"{path}#{field}"}
+
+
+def k8s_secret(secret: str, key: str) -> SecretRef:
+    """A key of a Kubernetes Secret in the pod's namespace, read by the
+    kubelet."""
+    return {"k8s": f"{secret}/{key}"}
 
 
 def on_assets(*assets: str, mapping: Mapping | None = None) -> AssetSchedule:

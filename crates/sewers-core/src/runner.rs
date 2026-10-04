@@ -51,6 +51,10 @@ pub struct TaskContext {
     /// [`crate::identity`]): runners hand its files to the task, in the
     /// attempt's `identity/` directory, and its variables.
     pub identity: Option<crate::identity::Credentials>,
+    /// The task's secrets, by variable: where each value is, for the runner
+    /// to resolve where the task runs (see [`crate::secrets`]). Never the
+    /// values.
+    pub secrets: std::collections::BTreeMap<String, crate::secrets::SecretRef>,
 }
 
 /// The assets an attempt deals with, each with where it lives for the
@@ -411,6 +415,12 @@ pub trait TaskRunner: Send + Sync + 'static {
     /// snapshotted and later passed to [`TaskRunner::run`].
     fn prepare(&self, config: &mut RunConfig, base_dir: &Path) -> Result<(), ConfigError>;
 
+    /// The kinds of [`crate::SecretRef`] it resolves where its tasks run
+    /// (default none): a DAG naming another kind is refused at load.
+    fn secret_kinds(&self) -> &[crate::SecretKind] {
+        &[]
+    }
+
     /// Executes one attempt. Must not panic on bad config; report
     /// [`TaskOutcome::Failed`] instead.
     fn run<'a>(&'a self, config: &'a RunConfig, ctx: &'a TaskContext) -> RunFuture<'a>;
@@ -553,6 +563,35 @@ impl RunnerRegistry {
     pub fn prepare(&self, spec: &mut DagSpec, base_dir: &Path) -> Result<(), DagError> {
         for task in &mut spec.tasks {
             let runner = self.lookup(&task.id, &task.run.kind)?;
+            let kinds = runner.secret_kinds();
+            for reference in task.secrets.values() {
+                if let Some(kind) = reference.kind().filter(|k| !kinds.contains(k)) {
+                    let resolves = match kinds {
+                        [] => "none".to_owned(),
+                        kinds => kinds
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    };
+                    return Err(DagError::InvalidSecrets {
+                        task: task.id.clone(),
+                        reason: format!(
+                            "runner `{}` can't resolve `{kind}` secrets (it resolves: {resolves})",
+                            task.run.kind
+                        ),
+                    });
+                }
+            }
+            let env = self.resolve(&task.run.kind, &task.run.config);
+            if let Some(serde_json::Value::Object(env)) = env.get("env")
+                && let Some(name) = task.secrets.keys().find(|n| env.contains_key(*n))
+            {
+                return Err(DagError::InvalidSecrets {
+                    task: task.id.clone(),
+                    reason: format!("`{name}` is both in secrets and in env"),
+                });
+            }
             let invalid = |e: ConfigError| DagError::InvalidRunConfig {
                 task: task.id.clone(),
                 kind: task.run.kind.clone(),
@@ -660,6 +699,68 @@ mod tests {
         }
     }
 
+    /// Resolves Vault secrets only.
+    struct VaultOnly;
+
+    impl TaskRunner for VaultOnly {
+        fn kind(&self) -> &str {
+            "vaulty"
+        }
+        fn secret_kinds(&self) -> &[crate::SecretKind] {
+            &[crate::SecretKind::Vault]
+        }
+        fn prepare(&self, _: &mut RunConfig, _: &Path) -> Result<(), ConfigError> {
+            Ok(())
+        }
+        fn run<'a>(&'a self, _: &'a RunConfig, _: &'a TaskContext) -> RunFuture<'a> {
+            Box::pin(std::future::ready(TaskOutcome::Success))
+        }
+    }
+
+    #[test]
+    fn secrets_are_checked_when_a_dag_is_loaded() {
+        let mut reg = RunnerRegistry::new();
+        reg.register(VaultOnly);
+        let load = |task: &str| {
+            Dag::from_yaml_str(
+                &format!("name: d\ntasks:\n  - {task}\n"),
+                Path::new("/"),
+                &reg,
+            )
+        };
+        let dag = load("{ id: t, secrets: { DB_PASSWORD: { vault: 'kv/data/db#pw' } }, run: { type: vaulty } }")
+            .unwrap();
+        assert_eq!(
+            dag.spec().tasks[0].secrets["DB_PASSWORD"],
+            crate::SecretRef::vault("kv/data/db#pw")
+        );
+        for (task, needle) in [
+            // A kind its runner can't resolve.
+            (
+                "{ id: t, secrets: { K: { k8s: c/k } }, run: { type: vaulty } }",
+                "can't resolve `k8s` secrets",
+            ),
+            (
+                "{ id: t, secrets: { K: { vault: 'p#f' } }, run: { type: empty } }",
+                "can't resolve `vault` secrets",
+            ),
+            // A malformed one.
+            (
+                "{ id: t, secrets: { K: { vault: nofield } }, run: { type: vaulty } }",
+                "#",
+            ),
+            // The same variable twice.
+            (
+                "{ id: t, secrets: { K: { vault: 'p#f' } }, run: { type: vaulty, env: { K: x } } }",
+                "both",
+            ),
+        ] {
+            let err = load(task).unwrap_err().to_string();
+            assert!(err.contains(needle), "{task}: {err}");
+            assert!(err.contains("`t`"), "{err}");
+        }
+    }
+
     fn ctx() -> TaskContext {
         TaskContext {
             run_id: "r".into(),
@@ -673,6 +774,7 @@ mod tests {
             params: Default::default(),
             assets: Default::default(),
             identity: None,
+            secrets: Default::default(),
         }
     }
 

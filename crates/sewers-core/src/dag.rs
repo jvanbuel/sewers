@@ -327,6 +327,11 @@ pub struct TaskSpec {
     /// Overrides the DAG's `priority` for this task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<i32>,
+    /// Variables whose values are secrets, by where each is: `{ vault:
+    /// "<path>#<field>" }` or `{ k8s: "<secret>/<key>" }`. Resolved where
+    /// the task runs; never stored or logged by sewers.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secrets: BTreeMap<String, crate::secrets::SecretRef>,
     /// How the task runs: a runner `type`, and its settings.
     pub run: RunSpec,
 }
@@ -486,6 +491,8 @@ pub enum DagError {
         kind: String,
         reason: String,
     },
+    #[error("task `{task}`: secrets: {reason}")]
+    InvalidSecrets { task: String, reason: String },
     #[error("invalid schedule `{schedule}`: {reason}")]
     InvalidSchedule { schedule: String, reason: String },
     #[error(transparent)]
@@ -634,6 +641,12 @@ impl Dag {
             ],
         )?;
         for task in &spec.tasks {
+            crate::secrets::check_secrets(&task.secrets).map_err(|reason| {
+                DagError::InvalidSecrets {
+                    task: task.id.clone(),
+                    reason,
+                }
+            })?;
             check_durations(
                 &format!("task `{}`", task.id),
                 [

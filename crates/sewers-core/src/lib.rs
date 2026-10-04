@@ -26,6 +26,7 @@ pub mod params;
 pub mod partition;
 pub mod runner;
 pub mod schema;
+pub mod secrets;
 mod signal;
 pub mod source;
 pub mod state;
@@ -53,6 +54,7 @@ pub use runner::{
     RunConfig, RunFuture, RunnerRegistry, Scratch, TaskContext, TaskOutcome, TaskRunner,
     dispatch_record,
 };
+pub use secrets::{SecretKind, SecretRef};
 pub use signal::ChangeSignal;
 pub use state::{RunState, TaskState};
 pub use store::{

@@ -1243,6 +1243,23 @@ describe("DispatchedWith", () => {
     expect(terms).toEqual(["runner", "image", "identity", "issuer", "AWS role", "Vault role"]);
   });
 
+  it("names where each secret was, never a value", () => {
+    render(DispatchedWith, {
+      tryNumber: 1,
+      settings: {
+        type: "k8s",
+        image: "etl:1.4",
+        secrets: {
+          API_KEY: "k8s etl-creds/api-key",
+          DB_PASSWORD: "vault secret/data/etl/db#password",
+        },
+      },
+    });
+    const section = screen.getByRole("region", { name: "Where attempt 1 ran" });
+    const value = within(section).getByText("secrets", { selector: "dt" }).nextElementSibling?.textContent;
+    expect(value).toBe("API_KEY from k8s etl-creds/api-key, DB_PASSWORD from vault secret/data/etl/db#password");
+  });
+
   it("shows nothing before the first attempt", () => {
     const { container } = render(DispatchedWith, { tryNumber: 0, settings: null });
     expect(container.textContent?.trim()).toBe("");

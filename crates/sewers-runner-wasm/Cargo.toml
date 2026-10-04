@@ -13,6 +13,7 @@ serde_json.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 sewers-core = { path = "../sewers-core" }
+sewers-vault = { path = "../sewers-vault", features = ["tasks"] }
 sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt"] }
@@ -20,6 +21,7 @@ wasmtime.workspace = true
 wasmtime-wasi.workspace = true
 
 [dev-dependencies]
+sewers-vault = { path = "../sewers-vault", features = ["testing"] }
 sewers-core = { path = "../sewers-core", features = ["testing"] }
 chrono.workspace = true
 serde_yaml_ng.workspace = true

@@ -21,8 +21,10 @@ serde.workspace = true
 serde_json.workspace = true
 sewers-core = { path = "../sewers-core" }
 sewers-runner-plugin = { path = "../sewers-runner-plugin", default-features = false }
+sewers-vault = { path = "../sewers-vault", features = ["tasks"] }
 
 [dev-dependencies]
+sewers-vault = { path = "../sewers-vault", features = ["testing"] }
 sewers-core = { path = "../sewers-core", features = ["testing"] }
 chrono.workspace = true
 sewers-runner-plugin = { path = "../sewers-runner-plugin" }

@@ -77,7 +77,7 @@ Workspace crates (see `docs/design/crate-split.md`):
 | `crates/sewers-store-postgres` | `PgStore` (sqlx; migrations in `migrations/`). |
 | `crates/sewers-logs` | `LogStore` backends: `LocalLogs` (attempt files) and `ObjectStoreLogs` (object_store; S3/GCS/Azure behind features). Runs `sewers_core::conformance::logs::run_all`. |
 | `crates/sewers-identity` | RSA signing keys and RS256 signatures for tasks' tokens (`generate_key`, `RsaSigner`), and keys held elsewhere (`HeldKey`: Vault Transit, signer programs); the scheduler uses it. |
-| `crates/sewers-vault` | A small blocking Vault client (JWT login, reads, Transit) for the scheduler, runners and plugins; `testing::FakeVault` (feature `testing`). No tokio. |
+| `crates/sewers-vault` | A small blocking Vault client (JWT login, reads, Transit) for the scheduler, runners and plugins; tasks' Vault secrets (`tasks`, feature `tasks`); `testing::FakeVault` (feature `testing`). No tokio. |
 | `crates/sewers-api` | REST API (axum + utoipa) over any `MetadataStore`; depends on core only. `openapi.json` is committed and checked by a test (regenerate with `cargo run -p sewers-api --example openapi > crates/sewers-api/openapi.json`). |
 | `crates/sewers-runner-process`, `crates/sewers-runner-wasm` | Runners; each owns its config schema and `prepare()`. |
 | `crates/sewers-runner-plugin` | The plugin protocol (`protocol`, no tokio), and (feature `host`) `PluginRunner`/`discover` and `remote` (the `Backend` trait and `RemoteRunner`, one poll loop per plugin). |
@@ -264,6 +264,20 @@ Tests:
   `shows_the_tokens_a_runs_attempts_were_issued`, the CLI's
   `tasks_get_tokens_the_published_keys_verify` (`identity tokens`), the
   UI's `IssuedTokens`.
+- Secret references (`sewers_core::secrets`): references and the
+  plaintext nudge in `secrets.rs` tests, load-time checks in `runner.rs`'s
+  `secrets_are_checked_when_a_dag_is_loaded`; the scheduler's
+  `tests/secrets.rs` (references reach runners and the record); reading
+  Vault with the attempt's login: `sewers-vault`'s `tests/fake.rs`, the
+  process runner's `a_task_gets_its_vault_secrets_read_as_itself`, the
+  Wasm runner's `a_guest_gets_its_vault_secrets`, the plugin host's
+  `a_plugin_resolves_the_kinds_of_secrets_it_says`, Docker's
+  `a_container_gets_its_vault_secrets_never_on_a_command_line`,
+  Kubernetes' `a_pod_gets_secrets_from_kubernetes_and_vault_none_in_its_job`
+  (fake) and `a_pod_reads_a_kubernetes_secret_by_reference_on_a_real_cluster`;
+  the SDKs' `vault_secret`/`k8s_secret`; the CLI's
+  `a_task_reads_its_vault_secret_and_sewers_keeps_none`; the UI's
+  `DispatchedWith`.
 - The examples: every DAG in `examples/` is validated by the CLI's
   `example_dags_are_valid` (`examples/env` holds environment files,
   loaded by `the_example_environment_files_load`); `examples/lake` runs

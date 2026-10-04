@@ -51,6 +51,7 @@ fn ctx(dir: &std::path::Path, task: &str, timeout: Option<Duration>) -> TaskCont
         params: Default::default(),
         assets: Default::default(),
         identity: None,
+        secrets: Default::default(),
     }
 }
 
@@ -167,6 +168,39 @@ async fn a_pod_gets_its_identity_on_a_real_cluster() {
         secret["metadata"]["ownerReferences"][0]["name"],
         ctx.attempt_id()
     );
+}
+
+#[tokio::test]
+async fn a_pod_reads_a_kubernetes_secret_by_reference_on_a_real_cluster() {
+    let Some((dir, plugin)) = cluster() else {
+        return;
+    };
+    let name = format!("sewers-test-{}", chrono::Utc::now().timestamp_micros());
+    let created = Command::new("kubectl")
+        .args([
+            "create",
+            "secret",
+            "generic",
+            &name,
+            "--from-literal=api-key=k3y-value",
+        ])
+        .output()
+        .unwrap();
+    assert!(created.status.success(), "{created:?}");
+    let mut ctx = ctx(dir.path(), "secret", Some(Duration::from_secs(300)));
+    ctx.secrets = [(
+        "API_KEY".to_owned(),
+        sewers_core::SecretRef::k8s(&format!("{name}/api-key")),
+    )]
+    .into();
+    let c = config(&plugin, dir.path(), "echo \"$API_KEY\"");
+    let outcome = plugin.run(&c, &ctx).await;
+    let _ = Command::new("kubectl")
+        .args(["delete", "secret", &name])
+        .output();
+    assert_eq!(outcome, TaskOutcome::Success);
+    let log = std::fs::read_to_string(&ctx.log_path).unwrap();
+    assert_eq!(log.trim(), "k3y-value");
 }
 
 #[tokio::test]

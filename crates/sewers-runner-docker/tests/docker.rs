@@ -103,6 +103,7 @@ impl Docker {
             params: Default::default(),
             assets: Default::default(),
             identity: None,
+            secrets: Default::default(),
         }
     }
 
@@ -275,6 +276,52 @@ async fn a_container_gets_its_identity_and_fresh_tokens() {
     assert_eq!(first["sub"], "dag:orders:task:load");
     assert_ne!(first["jti"], later["jti"], "refreshed while it ran: {log}");
     assert!(d.calls().contains("cp"), "{}", d.calls());
+}
+
+#[tokio::test]
+async fn a_container_gets_its_vault_secrets_never_on_a_command_line() {
+    let Some(d) = Docker::new("secrets", None) else {
+        return;
+    };
+    let fake = sewers_vault::testing::FakeVault::start();
+    fake.role(
+        "jwt",
+        "sewers-orders",
+        "dag:orders:task:load",
+        "vault",
+        &["secret/data/orders/"],
+    );
+    fake.kv2(
+        "secret",
+        "orders/db",
+        serde_json::json!({ "password": "s3cret-value" }),
+    );
+    let mut ctx = d.ctx("t", Some(Duration::from_secs(120)));
+    ctx.identity = Some(sewers_core::identity::testing::credentials_with_vault(
+        fake.address(),
+    ));
+    ctx.secrets = [(
+        "DB_PASSWORD".to_owned(),
+        sewers_core::SecretRef::vault("secret/data/orders/db#password"),
+    )]
+    .into();
+    let out = d.plugin.run(&d.config("echo \"$DB_PASSWORD\""), &ctx).await;
+    assert_eq!(out, TaskOutcome::Success, "{}", d.log(&ctx));
+    assert_eq!(d.log(&ctx).trim(), "s3cret-value");
+    assert!(!d.calls().contains("s3cret-value"), "{}", d.calls());
+
+    // One it may not read: the attempt fails as the task's fault.
+    let mut denied = d.ctx("u", Some(Duration::from_secs(120)));
+    denied.identity = ctx.identity.clone();
+    denied.secrets = [(
+        "X".to_owned(),
+        sewers_core::SecretRef::vault("secret/data/billing/db#password"),
+    )]
+    .into();
+    match d.plugin.run(&d.config("true"), &denied).await {
+        TaskOutcome::Failed(f) => assert_eq!(f.kind, FailureKind::User, "{f:?}"),
+        other => panic!("{other:?}"),
+    }
 }
 
 #[tokio::test]
